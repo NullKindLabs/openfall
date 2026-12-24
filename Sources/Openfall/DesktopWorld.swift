@@ -1,0 +1,641 @@
+import AppKit
+import Carbon.HIToolbox
+import ApplicationServices
+import OpenfallCore
+
+private let axTimeout: Float = 1.0
+
+/// AXUIElement is an immutable, thread-safe reference; Swift does not know that.
+struct AXRef: @unchecked Sendable { let element: AXUIElement }
+
+/// One read of a window, and the elements its control ids stand for.
+struct ScreenRead: Sendable {
+  let state: ScreenState
+  let elements: [Int: AXRef]
+  let pid: pid_t
+  let hasPage: Bool
+  /// The page says it is loaded.
+  var isLoaded = false
+  /// The controls alone: clocks and live numbers change the text around them forever.
+  var shape: [String] { state.controls.map { $0.kind.rawValue + $0.label } }
+}
+
+enum ScreenReader {
+  static let browsers: Set<String> = [
+    "com.apple.safari", "com.google.chrome", "com.brave.browser", "com.microsoft.edgemac",
+    "org.chromium.chromium", "company.thebrowser.browser", "com.vivaldi.vivaldi",
+    "com.operasoftware.opera", "org.mozilla.firefox", "app.zen-browser.zen",
+  ]
+  static func isBrowser(_ id: String?) -> Bool { browsers.contains(id?.lowercased() ?? "") }
+
+  /// Chromium and Electron build the accessibility tree of a page only when asked.
+  static func pageFlag(_ app: NSRunningApplication) -> String? {
+    let id = app.bundleIdentifier?.lowercased() ?? ""
+    if isBrowser(id), id != "com.apple.safari", !id.hasPrefix("org.mozilla"), !id.hasPrefix("app.zen")
+    {
+      return "AXEnhancedUserInterface"
+    }
+    guard
+      let electron = app.bundleURL?.appendingPathComponent(
+        "Contents/Frameworks/Electron Framework.framework"),
+      FileManager.default.fileExists(atPath: electron.path)
+    else { return nil }
+    return "AXManualAccessibility"
+  }
+
+  private static let keys =
+    [
+      kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+      kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
+      kAXEnabledAttribute, kAXPlaceholderValueAttribute, "AXVisibleChildren",
+    ] as [String]
+
+  private static func kind(_ role: String) -> ScreenControl.Kind? {
+    switch role {
+    case "AXButton", "AXDisclosureTriangle": .button
+    case "AXLink": .link
+    case "AXTextField", "AXComboBox", "AXSearchField": .field
+    case "AXTextArea": .area
+    case "AXCheckBox", "AXSwitch": .checkbox
+    case "AXRadioButton": .radio
+    case "AXPopUpButton", "AXMenuButton", "AXMenuItem": .menu
+    case "AXTab": .tab
+    default: nil
+    }
+  }
+
+  static func string(_ value: Any?) -> String {
+    if let text = value as? String { return text }
+    if let number = value as? NSNumber { return number.stringValue }
+    return ""
+  }
+  static func frame(_ position: Any?, _ size: Any?) -> CGRect? {
+    guard let position, let size,
+      CFGetTypeID(position as CFTypeRef) == AXValueGetTypeID(),
+      CFGetTypeID(size as CFTypeRef) == AXValueGetTypeID()
+    else { return nil }
+    var origin = CGPoint.zero
+    var extent = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+      AXValueGetValue(size as! AXValue, .cgSize, &extent)
+    else { return nil }
+    return CGRect(origin: origin, size: extent)
+  }
+  static func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success ? value : nil
+  }
+  static func element(_ value: CFTypeRef?) -> AXUIElement? {
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
+  }
+  static func window(of pid: pid_t) -> AXUIElement? {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, axTimeout)
+    return element(attribute(app, kAXFocusedWindowAttribute))
+      ?? element(attribute(app, kAXMainWindowAttribute))
+  }
+
+  /// Walks the front window depth first, which is reading order, keeping what is in view.
+  /// The titles of other tabs and the bookmarks bar are left out unless the task is about them.
+  static func read(pid: pid_t, app: String, browser: Bool, tabs: Bool = true) -> ScreenRead {
+    var lines: [ScreenLine] = []
+    var elements: [Int: AXRef] = [:]
+    var hasPage = false
+    var isLoaded = true
+    guard let window = window(of: pid) else {
+      return ScreenRead(
+        state: ScreenState(
+          app: app, window: "", isBrowser: browser, lines: [.text("(no window is open)")]),
+        elements: [:], pid: pid, hasPage: false)
+    }
+    let title = string(attribute(window, kAXTitleAttribute))
+    let bounds = frame(
+      attribute(window, kAXPositionAttribute), attribute(window, kAXSizeAttribute))
+    let deadline = Date().addingTimeInterval(3)
+    var visited = 0
+    var lastText = ""
+    var hiddenLinks = 0
+    var inView: (first: Int, last: Int)?
+    func see() {
+      let index = lines.count - 1
+      inView = (min(inView?.first ?? index, index), index)
+    }
+
+    func add(_ text: String) {
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, trimmed != lastText else { return }
+      lastText = trimmed
+      lines.append(.text(trimmed))
+    }
+
+    func walk(_ node: AXUIElement, depth: Int, inPage: Bool) -> String {
+      guard visited < 9000, depth < 90, elements.count < 400, Date() < deadline else { return "" }
+      visited += 1
+      var raw: CFArray?
+      guard
+        AXUIElementCopyMultipleAttributeValues(
+          node, keys as CFArray, AXCopyMultipleAttributeOptions(), &raw) == .success,
+        let values = raw as? [Any], values.count == keys.count
+      else { return "" }
+      let role = string(values[0])
+      let subrole = string(values[1])
+      if role == "AXMenuBar" || role == "AXScrollBar" { return "" }
+      // Tables list their cells by row and then all over again for every column.
+      if role == "AXColumn" { return "" }
+      if browser, !inPage, !tabs {
+        if role == "AXTabGroup" || subrole == "AXTabButton" || role == "AXTab" { return "" }
+        if role == "AXToolbar", string(values[2]).isEmpty, string(values[3]).lowercased().contains("bookmark") {
+          return ""
+        }
+      }
+      let rect = frame(values[5], values[6])
+      let page = inPage || role == "AXWebArea"
+      let isInside = bounds.map { bounds in rect.map { $0.intersects(bounds) } ?? true } ?? true
+      // Native lists are skipped where they are scrolled away, but not containers without a size.
+      if !page, let rect, rect.width > 0, rect.height > 0, !isInside { return "" }
+      if role == "AXWebArea" {
+        hasPage = true
+        // Absent in some browsers, which then count as still loading.
+        if !inPage { isLoaded = isLoaded && attribute(node, "AXLoaded") as? Bool == true }
+      }
+      let isSecure = subrole == "AXSecureTextField"
+      let titleText = string(values[2])
+      let detail = string(values[3])
+      var label = titleText.isEmpty ? detail : titleText
+      if label.isEmpty { label = string(values[9]) }
+      let children = (values[7] as? [AXUIElement]) ?? []
+
+      // Chromium gives what is scrolled away no size, other browsers a place outside the window.
+      let isVisible = isInside && (rect.map { $0.width > 1 && $0.height > 1 } ?? !page)
+      if role == "AXStaticText" {
+        guard isVisible || page else { return "" }
+        let text = string(values[4]).isEmpty ? label : string(values[4])
+        add(text)
+        if page, isVisible { see() }
+        return text
+      }
+      var kind = kind(role)
+      // Hundreds of links in a long article are plain text until they are in view.
+      if kind == .link, page, !isVisible {
+        hiddenLinks += 1
+        if hiddenLinks > 60 { kind = nil }
+      }
+      let enabled = (values[8] as? Bool) ?? true
+      if let kind, enabled, isVisible || page {
+        let id = elements.count + 1
+        let slot = lines.count
+        elements[id] = AXRef(element: node)
+        lines.append(.text(""))
+        let isText = kind == .field || kind == .area
+        var inner = ""
+        // Links and buttons are named by what is inside them when they have no name.
+        if !isText, label.isEmpty {
+          let mark = lines.count
+          inner = children.prefix(40).map { walk($0, depth: depth + 1, inPage: page) }
+            .filter { !$0.isEmpty }.joined(separator: " ")
+          // Text inside is the name now, not a line of its own.
+          let nested = lines[mark...].filter { if case .control = $0 { true } else { false } }
+          lines.replaceSubrange(mark..., with: nested)
+          label = inner
+        }
+        let value = isSecure ? "" : (isText || kind == .checkbox || kind == .radio ? string(values[4]) : "")
+        lines[slot] = .control(
+          ScreenControl(
+            id: id, kind: kind, label: label, value: value, isSecure: isSecure,
+            isAddressBar: browser && isText && !page
+              && label.lowercased().contains(/address|search|url|location/),
+            isBrowserUI: browser && !page,
+            isSearch: isText && page && (subrole == "AXSearchField" || role == "AXSearchField")))
+        if page, isVisible { inView = (min(inView?.first ?? slot, slot), max(inView?.last ?? slot, slot)) }
+        lastText = label
+        return label
+      }
+      var inner: [String] = []
+      for child in children { 
+        let text = walk(child, depth: depth + 1, inPage: page)
+        if !text.isEmpty { inner.append(text) }
+      }
+      // An image or a group that is only described by its label.
+      if inner.isEmpty, children.isEmpty, !label.isEmpty, isVisible || page { add(label) }
+      return inner.isEmpty ? label : inner.joined(separator: " ")
+    }
+    _ = walk(window, depth: 0, inPage: false)
+    return ScreenRead(
+      state: ScreenState(
+        app: app, window: title, isBrowser: browser, lines: lines,
+        inView: inView.map { $0.first..<min($0.last + 1, lines.count) }),
+      elements: elements, pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded)
+  }
+}
+
+/// The real Mac behind the agent loop.
+@MainActor final class DesktopWorld: AgentWorld {
+  /// Marks the agent's own events, so that its Escape is not taken for the user's.
+  static let eventTag: Int64 = 0x4F50_454E
+  /// The app the task works in: the last one opened, or the one in front when it started.
+  private var current: NSRunningApplication?
+  private var last: ScreenRead?
+  private var woken: [pid_t: String] = [:]
+
+  /// macOS ignores activation asked for by an app that is not in front; Accessibility is not.
+  static func bringForward(_ app: NSRunningApplication) {
+    if app.isHidden { app.unhide() }
+    _ = app.activate()
+    let element = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(element, axTimeout)
+    AXUIElementSetAttributeValue(element, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+  }
+
+  private var selected = ""
+  /// Where addresses open: the browser the request names, or the one that knows the site.
+  private var browser: URL?
+  /// What was on screen before a step that should change it.
+  private var before: ScreenState?
+  /// A page just asked for is empty at first, and calls itself loaded before its data is there.
+  private var isNewPage = false
+  private var tabs = true
+
+  /// Starts in the app selected in Openfall when the task may use it. Otherwise that app is only
+  /// mentioned, and opening it asks first.
+  func begin(with target: String, allowed: Bool, tabs: Bool = true, browser: URL? = nil) {
+    self.browser = browser
+    before = nil
+    self.tabs = tabs
+    current = allowed ? Desktop.running(target) : nil
+    selected = target
+    last = nil
+  }
+
+  func end() { last = nil }
+
+  /// Gives every app back the accessibility flag it had. Called when Openfall quits: building the
+  /// tree again takes Chromium several seconds.
+  func restore() {
+    for (pid, flag) in woken where NSRunningApplication(processIdentifier: pid) != nil {
+      AXUIElementSetAttributeValue(
+        AXUIElementCreateApplication(pid), flag as CFString, kCFBooleanFalse)
+    }
+    woken = [:]
+    last = nil
+  }
+
+  func resolveApp(_ name: String) -> String? {
+    if Desktop.apps[name] != nil { return name }
+    if case .open(let app)? = localAction("open " + name, installedApps: Array(Desktop.apps.keys)) {
+      return app
+    }
+    return nil
+  }
+
+  private func name(of app: NSRunningApplication) -> String {
+    Desktop.apps.first { $0.value.caseInsensitiveCompare(app.bundleIdentifier ?? "") == .orderedSame }?
+      .key ?? app.localizedName ?? "Unknown app"
+  }
+
+  func observe() async throws -> ScreenState {
+    guard let app = current, !app.isTerminated else {
+      last = nil
+      return ScreenState(
+        app: "Desktop", window: "", lines: [
+          .text("(no app is open for this task yet; the app selected in Openfall is \(selected))")
+        ])
+    }
+    let label = name(of: app)
+    guard !AgentPolicy.isBlocked(app: label) else {
+      last = nil
+      return ScreenState(app: label, window: "", lines: [])
+    }
+    guard AXIsProcessTrusted() else {
+      throw Problem("Openfall needs Accessibility access to read \(label). Turn it on in Settings.")
+    }
+    // A window that is covered or on another Space often has no readable page.
+    for attempt in 0..<15 where !app.isActive {
+      if attempt % 5 == 0 { Self.bringForward(app) }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    let isFirst = wake(app)
+    let browser = ScreenReader.isBrowser(app.bundleIdentifier)
+    let pid = app.processIdentifier
+    let tabs = tabs
+    func read() async -> ScreenRead {
+      await Task.detached { ScreenReader.read(pid: pid, app: label, browser: browser, tabs: tabs) }.value
+    }
+    // Settled means two equal reads in a row; a page gets longer than a window.
+    var previous = await read()
+    var retries = 0
+    let start = ContinuousClock.now
+    let before = before
+    self.before = nil
+    let shortest: Duration = .milliseconds(isNewPage ? 1500 : 0)
+    isNewPage = false
+    let end = ContinuousClock.now + .milliseconds(isFirst ? 12000 : browser ? 5000 : 1500)
+    while ContinuousClock.now < end {
+      try await Task.sleep(for: .milliseconds(browser ? 250 : 120))
+      // Another app can take the front while this one comes forward. Try again, but do not
+      // fight a user who went elsewhere.
+      if !app.isActive, retries < 3, previous.elements.isEmpty {
+        retries += 1
+        Self.bringForward(app)
+        try await Task.sleep(for: .milliseconds(400))
+      }
+      let next = await read()
+      let age = ContinuousClock.now - start
+      let isSame = next.state == previous.state
+      // A loaded page with a clock or live numbers never stands still; its controls do.
+      let isLive = next.isLoaded && age > .milliseconds(600) && next.shape == previous.shape
+      let settled = (isSame || isLive) && (!browser || next.hasPage)
+      previous = next
+      // Right after a click the old page is still there: give the new one a moment to begin.
+      if settled, age > shortest, before != next.state || age > .milliseconds(900) { break }
+      if next.isLoaded, age > .milliseconds(2500) { break }
+    }
+    last = previous
+    #if DEBUG
+      if let flag = CommandLine.arguments.firstIndex(of: "--trace"),
+        CommandLine.arguments.indices.contains(flag + 1),
+        let file = FileHandle(forWritingAtPath: CommandLine.arguments[flag + 1])
+      {
+        file.seekToEndOfFile()
+        file.write(Data("=== \(previous.state.window) loaded \(previous.isLoaded)\n\(previous.state.rendered)\n".utf8))
+      }
+    #endif
+    return previous.state
+  }
+
+  /// True when the app has only now been asked to build its page tree.
+  private func wake(_ app: NSRunningApplication) -> Bool {
+    let pid = app.processIdentifier
+    guard woken[pid] == nil, let flag = ScreenReader.pageFlag(app) else { return false }
+    let element = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(element, axTimeout)
+    // Already on for VoiceOver: not ours to turn off later.
+    if ScreenReader.attribute(element, flag) as? Bool == true { return false }
+    AXUIElementSetAttributeValue(element, flag as CFString, kCFBooleanTrue)
+    woken[pid] = flag
+    return true
+  }
+
+  func perform(_ step: AgentStep, on screen: ScreenState) async throws {
+    switch step {
+    case .click, .search, .url, .press, .type(_, _, true): before = last?.state
+    default: before = nil
+    }
+    switch step {
+    case .open(let name):
+      try await Desktop.perform(.open(name), target: "", pid: nil, expected: nil)
+      for _ in 0..<50 {
+        if let app = Desktop.running(name), app.isFinishedLaunching {
+          current = app
+          if ScreenReader.isBrowser(app.bundleIdentifier) { browser = nil }
+          Self.bringForward(app)
+          if app.isActive { return }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      guard current == Desktop.running(name), current != nil else {
+        throw Problem("\(name) did not open.")
+      }
+    case .search(let query): try await browse(to: try WebSearch.url(for: query))
+    case .url(let url): try await browse(to: url)
+    case .wait: try await Task.sleep(for: .seconds(1))
+    case .click(let id):
+      let (app, element) = try await target(id, on: screen)
+      try click(element, in: app)
+    case .type(let id, let text, let submit):
+      let (app, element) = try await target(id, on: screen)
+      try await type(text, submit: submit, into: element, of: app, screen.control(id)!)
+    case .press(let key):
+      let app = try await front(screen)
+      guard let (code, flags) = Self.codes[key] else { throw Problem("That key is not available.") }
+      try post(code, flags, to: app)
+    case .scroll(let direction):
+      let app = try await front(screen)
+      try scroll(direction, in: app)
+    case .answer, .ask: break
+    }
+  }
+
+  /// A web address opens in the browser of the task, else in the default one.
+  private func browse(to url: URL) async throws {
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = true
+    let inUse = current.flatMap { ScreenReader.isBrowser($0.bundleIdentifier) ? $0.bundleURL : nil }
+    guard let browser = browser ?? inUse ?? NSWorkspace.shared.urlForApplication(toOpen: url) else {
+      throw Problem("No browser is available.")
+    }
+    current = try await NSWorkspace.shared.open(
+      [url], withApplicationAt: browser, configuration: config)
+    isNewPage = true
+    try await Task.sleep(for: .milliseconds(150))
+  }
+
+  /// Brings the task's app forward and proves it is the one the step was decided for.
+  private func front(_ screen: ScreenState) async throws -> NSRunningApplication {
+    guard let app = current, let last, last.state == screen, last.pid == app.processIdentifier,
+      !app.isTerminated
+    else { throw Problem("The app changed since the screen was read.") }
+    for attempt in 0..<20 {
+      if app.isActive { return app }
+      if attempt % 5 == 0 { Self.bringForward(app) }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    throw Problem("\(screen.app) could not be brought to the front.")
+  }
+
+  /// Finds the control again and refuses it when it is no longer what the model saw.
+  private func target(_ id: Int, on screen: ScreenState) async throws
+    -> (NSRunningApplication, AXUIElement)
+  {
+    let app = try await front(screen)
+    guard let element = last?.elements[id]?.element, let shown = screen.control(id) else {
+      throw Problem("That control is gone.")
+    }
+    AXUIElementSetMessagingTimeout(element, axTimeout)
+    guard ScreenReader.attribute(element, kAXRoleAttribute) != nil else {
+      throw Problem("That control is gone.")
+    }
+    let title = ScreenReader.string(ScreenReader.attribute(element, kAXTitleAttribute))
+    let detail = ScreenReader.string(ScreenReader.attribute(element, kAXDescriptionAttribute))
+    let now = title.isEmpty ? detail : title
+    guard now.isEmpty || now == shown.label else {
+      throw Problem("That control changed since the screen was read.")
+    }
+    guard
+      ScreenReader.string(ScreenReader.attribute(element, kAXSubroleAttribute))
+        != "AXSecureTextField"
+    else { throw Problem("Password fields are off limits.") }
+    return (app, element)
+  }
+
+  private func click(_ element: AXUIElement, in app: NSRunningApplication) throws {
+    if AXUIElementPerformAction(element, kAXPressAction as CFString) == .success { return }
+    // No press action: click its center, only if nothing of another app covers it.
+    guard let rect = Self.frame(of: element) else { throw Problem("That control cannot be clicked.") }
+    let point = CGPoint(x: rect.midX, y: rect.midY)
+    try requireOwner(of: point, app)
+    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+      guard
+        let event = CGEvent(
+          mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
+      else { throw Problem("That control cannot be clicked.") }
+      event.post(tap: .cghidEventTap)
+    }
+  }
+
+  private static func frame(of element: AXUIElement) -> CGRect? {
+    ScreenReader.frame(
+      ScreenReader.attribute(element, kAXPositionAttribute),
+      ScreenReader.attribute(element, kAXSizeAttribute))
+  }
+
+  private func requireOwner(of point: CGPoint, _ app: NSRunningApplication) throws {
+    var hit: AXUIElement?
+    var pid: pid_t = 0
+    guard
+      AXUIElementCopyElementAtPosition(
+        AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+      let hit, AXUIElementGetPid(hit, &pid) == .success, pid == app.processIdentifier
+    else { throw Problem("Another window covers that control.") }
+  }
+
+  private func type(
+    _ text: String, submit: Bool, into element: AXUIElement, of app: NSRunningApplication,
+    _ control: ScreenControl
+  ) async throws {
+    AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    try await Task.sleep(for: .milliseconds(120))
+    if ScreenReader.attribute(element, kAXFocusedAttribute) as? Bool != true {
+      try click(element, in: app)
+      try await Task.sleep(for: .milliseconds(200))
+    }
+    // Keys go to whatever has focus, so it must be this very field.
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    guard
+      let focused = ScreenReader.element(
+        ScreenReader.attribute(root, kAXFocusedUIElementAttribute)), CFEqual(focused, element)
+    else { throw Problem("The field did not take focus.") }
+    guard !IsSecureEventInputEnabled() else { throw Problem("A password prompt is open.") }
+
+    // A single-line field is replaced; a longer text only gets more, so nothing is lost.
+    let value = { ScreenReader.string(ScreenReader.attribute(element, kAXValueAttribute)) }
+    let old = control.kind == .field ? value() : ""
+    if !old.isEmpty, old == text {
+      if submit { try post(36, [], to: app) }
+      return
+    }
+    if !old.isEmpty { try await empty(element, old, of: app) }
+    for chunk in Self.chunks(text) {
+      try Task.checkCancellation()
+      guard app.isActive else { throw Problem("Focus moved away while typing.") }
+      if chunk == "\n" {
+        try post(36, [], to: app)
+      } else {
+        let units = Array(chunk.utf16)
+        for down in [true, false] {
+          guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else {
+            throw Problem("Typing is unavailable.")
+          }
+          event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+          event.flags = []
+          event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+          event.postToPid(app.processIdentifier)
+        }
+      }
+      try await Task.sleep(for: .milliseconds(12))
+    }
+    if submit || !old.isEmpty { try await Task.sleep(for: .milliseconds(150)) }
+    // Never send or search for the old text and the new one run together.
+    if !old.isEmpty, value() == old + text {
+      throw Problem("The old text could not be replaced; the field now has “\(old + text)”.")
+    }
+    if submit { try post(36, [], to: app) }
+  }
+
+  /// Selects what a field holds, so that typing replaces it. Browsers ignore ⌘A sent to them this
+  /// way in some pages, so the selection is checked and the text deleted if need be.
+  private func empty(_ element: AXUIElement, _ old: String, of app: NSRunningApplication)
+    async throws
+  {
+    let length = old.utf16.count
+    var range = CFRange(location: 0, length: length)
+    if let all = AXValueCreate(.cfRange, &range) {
+      AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, all)
+    }
+    for _ in 0..<5 {
+      try await Task.sleep(for: .milliseconds(30))
+      var now = CFRange()
+      if let raw = ScreenReader.attribute(element, kAXSelectedTextRangeAttribute),
+        CFGetTypeID(raw) == AXValueGetTypeID(), AXValueGetValue(raw as! AXValue, .cfRange, &now),
+        now.location == 0, now.length >= length
+      {
+        return
+      }
+    }
+    guard old.count <= 200 else { throw Problem("The text in that field could not be replaced.") }
+    try post(124, .maskCommand, to: app)
+    for _ in 0..<old.count {
+      try post(51, [], to: app)
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    try await Task.sleep(for: .milliseconds(80))
+  }
+
+  /// Key events carry about 20 UTF-16 units; characters are never split.
+  static func chunks(_ text: String) -> [String] {
+    var result: [String] = []
+    var part = ""
+    for character in text {
+      if character.isNewline {
+        if !part.isEmpty { result.append(part) }
+        result.append("\n")
+        part = ""
+        continue
+      }
+      if !part.isEmpty, part.utf16.count + character.utf16.count > 18 {
+        result.append(part)
+        part = ""
+      }
+      part.append(character)
+    }
+    if !part.isEmpty { result.append(part) }
+    return result
+  }
+
+  private func scroll(_ direction: String, in app: NSRunningApplication) throws {
+    guard let window = ScreenReader.window(of: app.processIdentifier),
+      let rect = Self.frame(of: window),
+      let event = CGEvent(
+        scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+        wheel1: Int32(rect.height * 0.7) * (direction == "up" ? 1 : -1), wheel2: 0, wheel3: 0)
+    else { throw Problem("Nothing to scroll.") }
+    // Openfall itself floats over a corner, so try more than the middle.
+    let points = [(0.5, 0.5), (0.35, 0.6), (0.65, 0.75), (0.25, 0.8)].map {
+      CGPoint(x: rect.minX + rect.width * $0.0, y: rect.minY + rect.height * $0.1)
+    }
+    guard let point = points.first(where: { (try? requireOwner(of: $0, app)) != nil }) else {
+      throw Problem("Another window covers \(app.localizedName ?? "the app").")
+    }
+    event.location = point
+    event.post(tap: .cghidEventTap)
+  }
+
+  private func post(_ code: CGKeyCode, _ flags: CGEventFlags, to app: NSRunningApplication) throws {
+    guard app.isActive else { throw Problem("Focus moved away.") }
+    for down in [true, false] {
+      guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
+        throw Problem("That key is unavailable.")
+      }
+      event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+      event.flags = flags
+      event.postToPid(app.processIdentifier)
+    }
+  }
+
+  private static let codes: [AgentKey: (CGKeyCode, CGEventFlags)] = [
+    .enter: (36, []), .escape: (53, []), .tab: (48, []), .up: (126, []), .down: (125, []),
+    .left: (123, []), .right: (124, []), .newTab: (17, .maskCommand), .closeTab: (13, .maskCommand),
+    .find: (3, .maskCommand), .reload: (15, .maskCommand), .back: (33, .maskCommand),
+    .address: (37, .maskCommand), .new: (45, .maskCommand),
+  ]
+}

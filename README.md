@@ -1,0 +1,169 @@
+<div align="center">
+
+<a href="https://github.com/NullKindLabs/openfall/releases/latest">
+  <img src="assets/github/hero.svg" alt="Openfall — Say it, and your Mac does it." width="100%">
+</a>
+
+<br>
+
+[![Version](https://img.shields.io/badge/version-v0.0.1-949DFF?style=flat-square&labelColor=1A1B1F)](https://github.com/NullKindLabs/openfall/releases/tag/v0.0.1)
+[![Platform](https://img.shields.io/badge/macOS-26%2B%20Apple%20Silicon-F7F7F5?style=flat-square&labelColor=1A1B1F)](#install)
+[![Speech](https://img.shields.io/badge/speech-on%20device-55D6A0?style=flat-square&labelColor=1A1B1F)](#privacy)
+[![License](https://img.shields.io/badge/license-MIT-FFD59F?style=flat-square&labelColor=1A1B1F)](LICENSE)
+[![Swift](https://img.shields.io/badge/SwiftUI-Native-57C2FF?style=flat-square&labelColor=1A1B1F)](#architecture)
+
+<p><strong>Press ⌥Space, say what you want, and carry on.</strong><br>
+Openfall opens your apps and sites, clicks, types and searches for you, and tells you what it found.</p>
+
+<p>
+  <a href="#install"><strong>Install</strong></a> ·
+  <a href="#features"><strong>Features</strong></a> ·
+  <a href="#permissions"><strong>Permissions</strong></a> ·
+  <a href="#privacy"><strong>Privacy</strong></a> ·
+  <a href="#keyboard-and-voice"><strong>Keyboard and voice</strong></a> ·
+  <a href="#build-from-source"><strong>Build</strong></a>
+</p>
+
+<img src="assets/github/home.png" alt="Openfall's Home page: a falling funnel of dots above a microphone button and a text field" width="820">
+
+</div>
+
+> **Early release.** Openfall controls real apps and can make mistakes. Watch what it does, and keep *Ask before something serious* on.
+
+## Features
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### Works in the apps you have
+- Reads the front window through macOS Accessibility and takes **one checked step at a time**
+- Opens apps, clicks, types, presses keys, scrolls and searches
+- Answers from what is on the screen
+- Stops after 30 steps, after repeated failures, or when you say **"stop"**
+
+</td>
+<td width="50%" valign="top">
+
+### Voice, or just type
+- **⌥Space** opens a small bar over any app, full-screen ones included
+- It keeps listening from one request to the next until you say **"close"**
+- Pausing is fine: later words join the request
+- Optional **"Hey Openfall"** (off by default)
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### Knows your sites
+- "Open my CI dashboard" is matched **on your Mac** against your browser history
+- Reads Brave, Chrome, Edge, Vivaldi, Arc, Firefox and Zen
+- A clear match opens at once, without AI
+- One switch turns it off
+
+</td>
+<td width="50%" valign="top">
+
+### Few popups, firm limits
+- Everyday steps run without asking
+- Paying always asks; sending, deleting and running ask unless your request said so
+- Passwords, password managers, terminals and System Settings are **off limits**
+- The rules are in code, not in the prompt
+
+</td>
+</tr>
+</table>
+
+## Install
+
+> **You need:** an Apple silicon Mac with **macOS 26 or later**, and an [OpenCode](https://opencode.ai) key for tasks. Voice also needs [Hex](https://github.com/anomalyco/hex) in Applications; typing works without it.
+
+1. Download **`Openfall-0.0.1-arm64.dmg`** from [Releases](https://github.com/NullKindLabs/openfall/releases/latest).
+2. Open it and drag **Openfall** into **Applications**.
+3. Open Openfall. This build is **not notarized by Apple**, so macOS blocks the first launch. Go to **System Settings → Privacy & Security → Open Anyway**.
+4. In **Provider**, paste your OpenCode key and press **Save**. It is kept in your Keychain.
+5. In **Permissions**, press **Allow…** for Accessibility, and for the microphone if you want voice.
+
+To check the download, put `SHA256SUMS.txt` next to it and run:
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+## Permissions
+
+<img src="assets/github/permissions.png" alt="The Permissions page with two popup switches and the macOS access rows" width="820">
+
+| What | Why | When |
+| --- | --- | --- |
+| **Accessibility** | Read windows, click and type for you | Needed for tasks |
+| **Microphone** | Hear your request | Only for voice |
+| *Ask before each new app or site* | Asks before every new app, address and unusual step | Off by default |
+| *Ask before something serious* | Asks before paying, and before sending, deleting or running something you did not ask for | On by default |
+
+## Privacy
+
+- **Speech stays on your Mac.** Hex turns it into text locally.
+- **Tasks go to your AI provider.** The request, the steps so far, and the visible text and control names of the apps a task uses are sent to OpenCode with your key. This includes parts of a web page that are out of view.
+- **Your browser history is read in place and not copied.** For longer tasks, up to five matching page titles and addresses, without query or fragment, go to your provider.
+- **Never sent:** screenshots, password values and audio.
+- Openfall has no account and no telemetry.
+
+Text on a page can mislead an AI model. The limits above guard against mistakes; they are not a sandbox.
+
+## Keyboard and voice
+
+| Do this | To |
+| --- | --- |
+| `⌥Space` | Open or close the request bar |
+| `Return` | Run the typed request |
+| `Esc` | Drop the request, then close the bar |
+| `⌘K` | Search the settings |
+| `⌘W` | Close the bar, or hide the window |
+| Say "stop" | Stop the running task |
+| Say "never mind" | Drop the request |
+| Say "close" | Close the bar |
+
+A spoken "yes" never approves a popup.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    You["Voice or typing"] --> Bar["Request bar"]
+    Hex["Hex\non-device speech"] --> Bar
+    Bar -->|app, site, web search| Open["Opens at once"]
+    Bar -->|everything else| Loop["Agent loop"]
+    Loop --> Read["Read window\nAccessibility"]
+    Read --> Model["DeepSeek V4.1 Flash\nvia OpenCode"]
+    Model --> Policy["AgentPolicy\nallow · ask · refuse"]
+    Policy --> Act["One step"]
+    Act --> Read
+```
+
+`Sources/OpenfallCore` holds the loop, the rules and the request parsing, with no UI. `Sources/Openfall` is the SwiftUI app.
+
+## Build from source
+
+You need Swift 6.2 or later and the macOS 26 SDK.
+
+```sh
+swift run OpenfallChecks     # offline tests
+scripts/setup-signing.sh     # once: keeps the Accessibility permission across rebuilds
+scripts/build-app.sh         # .build/Openfall.app
+scripts/build-dmg.sh         # .build/Openfall-VERSION-arm64.dmg and SHA256SUMS.txt
+```
+
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers the on-screen checks and the design notes.
+
+## Limits
+
+- Apple silicon and macOS 26 only.
+- Tasks run on DeepSeek V4.1 Flash through OpenCode Go or Console. There is no other provider yet.
+- Apps that expose little to Accessibility, such as games and some canvas apps, cannot be controlled.
+- The build is not notarized.
+
+## License
+
+[MIT](LICENSE) · Copyright © 2026 [NullKindLabs](https://github.com/NullKindLabs)

@@ -1,0 +1,99 @@
+import AppKit
+import OpenfallCore
+import SQLite3
+
+/// Reads which pages the user has been to from the browsers' own files, read-only. Nothing is
+/// copied, kept or sent; the list lives in memory while Openfall runs.
+@MainActor @Observable final class BrowserHistory {
+  private(set) var book = SiteBook()
+  var isUsed: Bool {
+    didSet {
+      UserDefaults.standard.set(isUsed, forKey: "usesBrowserHistory")
+      if isUsed { refresh() } else { clear() }
+    }
+  }
+  @ObservationIgnored private var read = Date.distantPast
+  @ObservationIgnored private var task: Task<Void, Never>?
+
+  init() { isUsed = UserDefaults.standard.object(forKey: "usesBrowserHistory") as? Bool ?? true }
+
+  private func clear() {
+    task?.cancel()
+    task = nil
+    read = .distantPast
+    book = SiteBook()
+  }
+
+  /// Reads again when the last look is more than a minute old.
+  func refresh() {
+    guard isUsed, task == nil, Date().timeIntervalSince(read) > 60 else { return }
+    task = Task {
+      let found = await Task.detached(priority: .utility) { SiteBook(Self.sites()) }.value
+      guard !Task.isCancelled else { return }
+      book = found
+      read = Date()
+      task = nil
+    }
+  }
+
+  private nonisolated static let chromium: [(String, String)] = [
+    ("BraveSoftware/Brave-Browser", "com.brave.Browser"), ("Google/Chrome", "com.google.Chrome"),
+    ("Microsoft Edge", "com.microsoft.edgemac"), ("Vivaldi", "com.vivaldi.Vivaldi"),
+    ("Arc/User Data", "company.thebrowser.Browser"),
+  ]
+  private nonisolated static let mozilla: [(String, String)] = [
+    ("Firefox/Profiles", "org.mozilla.firefox"), ("zen/Profiles", "app.zen-browser.zen"),
+  ]
+
+  nonisolated static func sites(
+    in support: URL = URL.applicationSupportDirectory
+  ) -> [KnownSite] {
+    var result: [KnownSite] = []
+    func files(_ folder: String, _ name: String) -> [URL] {
+      let root = support.appendingPathComponent(folder)
+      let profiles = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+      return profiles.map { $0.appendingPathComponent(name) }
+        .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+    for (folder, browser) in chromium {
+      for file in files(folder, "History") {
+        result += rows(
+          file, browser,
+          "select url, title, visit_count from urls where hidden = 0 and url not like '%?%' "
+            + "and length(url) < 500 order by last_visit_time desc limit 20000")
+      }
+    }
+    for (folder, browser) in mozilla {
+      for file in files(folder, "places.sqlite") {
+        result += rows(
+          file, browser,
+          "select url, title, visit_count from moz_places where hidden = 0 and visit_count > 0 "
+            + "and url not like '%?%' and length(url) < 500 order by last_visit_date desc limit 20000")
+      }
+    }
+    return result
+  }
+
+  private nonisolated static func rows(_ file: URL, _ browser: String, _ query: String) -> [KnownSite] {
+    var database: OpaquePointer?
+    defer { sqlite3_close(database) }
+    // "immutable" reads past the lock a running browser holds, and never writes.
+    let path = file.absoluteString + "?mode=ro&immutable=1"
+    guard sqlite3_open_v2(path, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK
+    else { return [] }
+    var statement: OpaquePointer?
+    defer { sqlite3_finalize(statement) }
+    guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK else { return [] }
+    var result: [KnownSite] = []
+    while sqlite3_step(statement) == SQLITE_ROW {
+      guard let address = sqlite3_column_text(statement, 0),
+        let url = URL(string: String(cString: address))
+      else { continue }
+      let title = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
+      result.append(
+        KnownSite(
+          url: url, title: title, visits: Int(sqlite3_column_int(statement, 2)), browser: browser))
+    }
+    return result
+  }
+}

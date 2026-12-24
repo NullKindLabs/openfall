@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="80 80 864 864" role="img" aria-label="Openfall">
+  <defs>
+    <linearGradient id="ofBody" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#454754"/><stop offset=".42" stop-color="#2A2C36"/><stop offset=".78" stop-color="#17181D"/><stop offset="1" stop-color="#0B0C10"/></linearGradient>
+    <linearGradient id="ofArrow" x1="362" y1="250" x2="662" y2="750" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#E7E8FF"/><stop offset=".34" stop-color="#C3C7FF"/><stop offset=".68" stop-color="#949DFF"/><stop offset="1" stop-color="#6B76E6"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="210" fill="url(#ofBody)"/>
+  <rect x="103" y="103" width="818" height="818" rx="207" fill="none" stroke="#FFFFFF" stroke-opacity=".16" stroke-width="6"/>
+  <path d="M512 292V700M346 534 512 700 678 534" fill="none" stroke="url(#ofArrow)" stroke-width="94" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M465 361 559 391V431L465 401Z" fill="#0B0C11"/>
+</svg>
