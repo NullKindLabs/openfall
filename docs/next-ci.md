@@ -240,8 +240,9 @@ in `.github/workflows/ci.yml`.
   intentional static-only note) and macOS (`macos-26` has Swift, so it also compiles the real
   `OpenfallCore` sources with the offline harness). The Linux job also runs
   `scripts/check-control-offline.py` and `scripts/check-workflows-offline.py`. The script no
-  longer contains host-specific Swift/compat paths and only adds the Linux linker flag on
-  Linux, so the same command is CI-portable.
+  longer contains host-specific Swift/compat paths, only adds the Linux linker flag on
+  Linux, and mirrors the repository `Package.swift` macOS deployment target in its
+  temporary harness manifest, so the same command is CI-portable.
 - **Linux test/package contract confirmed:** `desktop/scripts/test.sh` is the canonical test
   entry point and CI calls it directly under `dbus-run-session` + `xvfb-run` with
   `QT_QPA_PLATFORM=offscreen`, provider keys removed, and `AT_SPI_BUS_ADDRESS` left unset

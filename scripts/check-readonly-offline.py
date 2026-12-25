@@ -9,6 +9,7 @@ compiles the real `OpenfallCore` sources with a small offline harness in a tempo
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -588,10 +589,37 @@ struct ReadOnlyHarness {
 
 
 def find_swift() -> str | None:
-    env = os.environ.get("SWIFT_BIN") or os.environ.get("SWIFTC")
+    env = os.environ.get("SWIFT_BIN")
     if env and Path(env).is_file():
         return env
+    compiler = os.environ.get("SWIFTC")
+    if compiler and Path(compiler).is_file():
+        # SWIFTC names the compiler, but the harness drives SwiftPM with `swift build`.
+        driver = Path(compiler).resolve().with_name("swift")
+        if driver.is_file():
+            return str(driver)
     return shutil.which("swift")
+
+
+def package_macos_deployment_target() -> tuple[str, str]:
+    """Mirror the repository Package.swift macOS deployment target in the temp package."""
+    # The repository currently declares `platforms: [.macOS(.v26)]`; if that changes, the
+    # generated manifest below follows it instead of drifting to SwiftPM's macOS 10.13 default.
+    package_swift = read("Package.swift")
+    platforms_match = re.search(r"platforms\s*:\s*(\[[^\]]*\])", package_swift)
+    if not platforms_match:
+        fail("Package.swift is missing a platforms declaration for the macOS harness")
+    platforms = platforms_match.group(1)
+    enum_match = re.search(r"\.macOS\(\s*\.v(\d+)(?:_(\d+))?\s*\)", platforms)
+    if enum_match:
+        major, minor = enum_match.groups()
+        target = f"{major}.{minor or '0'}"
+    else:
+        string_match = re.search(r'\.macOS\(\s*"([^"]+)"\s*\)', platforms)
+        if not string_match:
+            fail("Package.swift platforms is missing a macOS deployment target")
+        target = string_match.group(1)
+    return target, platforms
 
 
 def run_swift_harness() -> None:
@@ -603,15 +631,19 @@ def run_swift_harness() -> None:
     core_src = ROOT / "Sources" / "OpenfallCore"
     if not core_src.is_dir():
         fail("Sources/OpenfallCore is missing; cannot compile harness")
+    macos_target, package_platforms = package_macos_deployment_target()
     with tempfile.TemporaryDirectory(prefix="windwake-readonly-offline-") as tmp:
         base = Path(tmp)
         package = base / "Package.swift"
         package.write_text(
-            """// swift-tools-version: 6.1
+            f"""// swift-tools-version: 6.1
 import PackageDescription
 
+// Mirrors Package.swift platforms {package_platforms}. The string version form keeps this
+// temporary harness buildable with the Swift 6.1 toolchain used for local validation.
 let package = Package(
   name: "ReadOnlyOfflineChecks",
+  platforms: [.macOS("{macos_target}")],
   targets: [
     .target(
       name: "OpenfallCore",
@@ -639,8 +671,9 @@ let package = Package(
         # Optional local toolchain compatibility library directory (never required in CI).
         compat_env = os.environ.get("SWIFT_COMPAT_LIB_DIR", "").strip()
         if compat_env and Path(compat_env).is_dir():
-            existing = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = compat_env + (os.pathsep + existing if existing else "")
+            lib_var = "DYLD_FALLBACK_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+            existing = env.get(lib_var, "")
+            env[lib_var] = compat_env + (os.pathsep + existing if existing else "")
         build_cmd = [swift, "build", "--package-path", str(base)]
         if sys.platform.startswith("linux"):
             # Linux SwiftPM toolchains may need unresolved shared-library symbols at link time.
