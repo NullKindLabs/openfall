@@ -481,7 +481,10 @@ if mode == "ok":
     sys.exit(0)
 if mode == "hang":
     child = subprocess.Popen(["/bin/sleep", "30"])
-    open({str(pid_file)!r}, "w").write(str(child.pid))
+    pid_tmp = {str(pid_file)!r} + ".tmp"
+    with open(pid_tmp, "w") as f:
+        f.write(str(child.pid))
+    os.replace(pid_tmp, {str(pid_file)!r})
     time.sleep(30)
 if mode == "flood":
     sys.stdout.write("A" * (1_048_576 + 8192))
@@ -521,9 +524,24 @@ if mode == "flood":
         start_new_session=True,
     )
     deadline = time.time() + 5
-    while not pid_file.exists() and time.time() < deadline:
+    grandchild_pid = None
+    while time.time() < deadline:
+        try:
+            candidate = int(pid_file.read_text().strip())
+        except (OSError, ValueError):
+            candidate = None
+        if candidate and candidate > 0:
+            try:
+                os.kill(candidate, 0)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                grandchild_pid = candidate
+                break
+            else:
+                grandchild_pid = candidate
+                break
         time.sleep(0.05)
-    grandchild_pid = int(pid_file.read_text().strip()) if pid_file.exists() else None
     os.killpg(proc.pid, signal.SIGTERM)
     try:
         proc.wait(timeout=2)
@@ -535,14 +553,16 @@ if mode == "flood":
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    time.sleep(0.2)
-    alive = False
-    if grandchild_pid:
+    alive = grandchild_pid is not None
+    exit_deadline = time.time() + 5
+    while alive and time.time() < exit_deadline:
         try:
             os.kill(grandchild_pid, 0)
-            alive = True
         except ProcessLookupError:
             alive = False
+        except PermissionError:
+            alive = True
+        time.sleep(0.05)
     check(grandchild_pid is not None and not alive, "process-group cancel terminates mock hewn and grandchild worker")
 
     # 3. Oversized stdout exceeds 1 MiB ceiling.

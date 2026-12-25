@@ -98,6 +98,23 @@ struct WindwakeSpeechTests {
       return true
     }
 
+    func shellQuote(_ value: String) -> String {
+      "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    func processExists(_ pid: Int32) -> Bool {
+      pid > 0 && kill(pid, 0) == 0
+    }
+
+    func livePID(inFile url: URL) -> Int32? {
+      guard let raw = try? String(contentsOf: url, encoding: .utf8),
+        let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+        pid > 0,
+        processExists(pid)
+      else { return nil }
+      return pid
+    }
+
     func makeWAV(
       sampleRate: UInt32 = 16_000,
       channels: UInt16 = 1,
@@ -327,41 +344,53 @@ struct WindwakeSpeechTests {
     let mockWorker = bundleDir.appendingPathComponent("whisper-cli")
     let mockHelper = bundleDir.appendingPathComponent("hewn")
     let pidFile = tmpRoot.appendingPathComponent("grandchild.pid")
+    let silentName = shellQuote(silentURL.lastPathComponent)
+    let fixtureName = shellQuote(fixtureURL.lastPathComponent)
+    let quotedPIDFile = shellQuote(pidFile.path(percentEncoded: false))
 
     try? "#!/bin/sh\nexit 0\n".write(to: mockWorker, atomically: true, encoding: .utf8)
     chmod(mockWorker.path(percentEncoded: false), 0o755)
 
+    // Use /bin/sh so the mock helper runs under the stripped PATH even if python3 is only
+    // installed outside /usr/bin:/bin, and publish the grandchild PID atomically.
     let mockHelperScript = """
-      #!/usr/bin/env python3
-      import json, os, subprocess, sys, time
-      args = sys.argv[1:]
-      if args and args[0] == "transcribe":
-          wav = args[args.index("--wav") + 1]
-          if wav.endswith("silent-16k.wav"):
-              sys.stderr.write("transcription failed: no speech was recognized\\n")
-              sys.exit(1)
-          if "OPENCODE_API_KEY" in os.environ or "OPENAI_API_KEY" in os.environ:
-              sys.stderr.write("leaked api key\\n")
-              sys.exit(3)
-          if os.path.basename(wav) == "open-calculator.wav":
-              child = subprocess.Popen(["/bin/sleep", "30"])
-              with open("\(pidFile.path(percentEncoded: false))", "w") as f:
-                  f.write(str(child.pid))
-              time.sleep(30)
-              sys.exit(0)
-          print(json.dumps({
-              "model": "whisper-small-q5_1",
-              "language": "auto",
-              "worker": os.environ.get("HEWN_WHISPER_CLI", ""),
-              "text": "Open Calculator",
-              "detectedLanguage": "en",
-              "workerElapsedMs": 12,
-              "totalElapsedMs": 15
-          }))
-          sys.exit(0)
-      sys.exit(2)
+      #!/bin/sh
+      wav=""
+      expect_wav=0
+      for arg in "$@"; do
+        if [ "$expect_wav" = "1" ]; then
+          wav="$arg"
+          expect_wav=0
+        elif [ "$arg" = "--wav" ]; then
+          expect_wav=1
+        fi
+      done
+      name="${wav##*/}"
+      if [ "$name" = \(silentName) ]; then
+        printf '%s\\n' 'transcription failed: no speech was recognized' >&2
+        exit 1
+      fi
+      if [ -n "${OPENCODE_API_KEY+set}" ] || [ -n "${OPENAI_API_KEY+set}" ]; then
+        printf '%s\\n' 'leaked api key' >&2
+        exit 3
+      fi
+      if [ "$name" = \(fixtureName) ]; then
+        /bin/sleep 30 &
+        child=$!
+        pid_tmp=\(quotedPIDFile).tmp
+        printf '%s\\n' "$child" > "$pid_tmp"
+        mv -f "$pid_tmp" \(quotedPIDFile)
+        wait "$child"
+        exit 0
+      fi
+      printf '{"model":"whisper-small-q5_1","language":"auto","worker":"%s","text":"Open Calculator","detectedLanguage":"en","workerElapsedMs":12,"totalElapsedMs":15}\\n' "$HEWN_WHISPER_CLI"
+      exit 0
       """
-    try? mockHelperScript.write(to: mockHelper, atomically: true, encoding: .utf8)
+    do {
+      try mockHelperScript.write(to: mockHelper, atomically: true, encoding: .utf8)
+    } catch {
+      check(false, "write mock speech helper (\(error))")
+    }
     chmod(mockHelper.path(percentEncoded: false), 0o755)
 
     let paths = SpeechRuntimePaths.resolve(in: bundleDir)
@@ -389,23 +418,50 @@ struct WindwakeSpeechTests {
     let silentFinal = Flag()
     session.testFile(silentURL) { _, _ in silentFinal.value = true }
     check(!session.isRecording, "silent testFile does not start live microphone")
-    let silentDone = await wait(10) { !session.isActive && !session.message.isEmpty }
+    let silentExpected = SpeechError.noSpeech.errorDescription ?? ""
+    let silentDone = await wait(10) {
+      !session.isActive && session.message == silentExpected
+    }
+    if !silentDone {
+      print("diag: silent fixture (active=\(session.isActive), message=\(session.message))")
+    }
     check(silentDone && !silentFinal.value, "silent 16 kHz WAV emits error and no callback")
 
     let cancelFinal = Flag()
     session.testFile(fixtureURL) { _, _ in cancelFinal.value = true }
-    _ = await wait(3) { FileManager.default.fileExists(atPath: pidFile.path(percentEncoded: false)) }
-    let grandchildPID = (try? String(contentsOf: pidFile, encoding: .utf8))
-      .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    let childStarted = await wait(10) { livePID(inFile: pidFile) != nil }
+    let grandchildPID = livePID(inFile: pidFile)
+    let cancelStarted = childStarted && grandchildPID != nil && session.isActive
+    if !cancelStarted {
+      let rawPID = (try? String(contentsOf: pidFile, encoding: .utf8)) ?? "<missing>"
+      print(
+        "diag: cancel fixture start (active=\(session.isActive), message=\(session.message), pidFile=\(rawPID))"
+      )
+    }
+    check(cancelStarted, "cancel fixture starts live grandchild worker")
+
     session.cancel()
     let cancelIdle = await wait(5) { !session.isActive && !session.isRecording }
-    try? await Task.sleep(nanoseconds: 500_000_000)
-    var grandchildAlive = false
+    let exitTimeout = SpeechProcessRunner.defaultGracePeriod + 5.0
+    let grandchildExited: Bool
     if let grandchildPID, grandchildPID > 0 {
-      grandchildAlive = kill(grandchildPID, 0) == 0
+      grandchildExited = await wait(exitTimeout) { !processExists(grandchildPID) }
+    } else {
+      grandchildExited = false
+    }
+    if !(cancelStarted && grandchildExited) {
+      let stillAlive = grandchildPID.map { processExists($0) } ?? false
+      let rawPID = (try? String(contentsOf: pidFile, encoding: .utf8)) ?? "<missing>"
+      print(
+        "diag: cancel termination (pid=\(grandchildPID.map { String($0) } ?? "nil"), alive=\(stillAlive), idle=\(cancelIdle), message=\(session.message), pidFile=\(rawPID))"
+      )
     }
     check(cancelIdle && !cancelFinal.value, "cancel clears state and suppresses callback")
-    check(grandchildPID != nil && !grandchildAlive, "cancel terminates grandchild worker process group")
+    check(
+      cancelStarted && grandchildExited, "cancel terminates grandchild worker process group")
+    if let grandchildPID, processExists(grandchildPID) {
+      _ = kill(grandchildPID, SIGKILL)
+    }
 
     // Uncertain transcript routes to onUncertain rather than onFinal.
     let uncertainFinal = Flag()
