@@ -158,7 +158,7 @@ public struct AppPermissionRule: Identifiable, Equatable, Codable, Sendable {
 
   private enum CodingKeys: String, CodingKey { case id, pattern, permission }
 
-  static func normalize(_ value: String) -> String {
+  public static func normalize(_ value: String) -> String {
     value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   }
 }

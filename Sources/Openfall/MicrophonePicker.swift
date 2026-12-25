@@ -95,7 +95,7 @@ struct MicrophoneDevice: Identifiable, Equatable, Sendable {
   func apply(to engine: AVAudioEngine) -> Bool {
     guard let selectedID else { return true }
     guard let deviceID = Self.audioDeviceID(forUID: selectedID) else { return false }
-    let unit = engine.inputNode.audioUnit
+    guard let unit = engine.inputNode.audioUnit else { return false }
     var device = deviceID
     let status = AudioUnitSetProperty(
       unit,

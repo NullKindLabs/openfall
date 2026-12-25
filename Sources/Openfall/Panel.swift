@@ -1389,9 +1389,7 @@ struct Panel: View {
         if let model {
           if key != model.key {
             key = model.key
-            if cloudTask != nil, activeCloudAccount?.provider.isOpenCode == true {
-              cancelCloudRequest()
-            }
+            cancelCloudRequestIfOpenCodeAccountActive()
           }
         }
       }
@@ -1720,9 +1718,9 @@ struct Panel: View {
     voice.automaticPunctuation = true
     voice.inputMode = VoicePreferencesStore.shared.inputMode
     voice.dictationContextProvider = { VoiceAccessibility.dictationContext() }
-    voice.onDictation = { [weak self] text, _ in
+    voice.onDictation = { [self] text, _ in
       let inserted = VoiceAccessibility.insertDictation(text)
-      if inserted { self?.voiceToken = nil }
+      if inserted { voiceToken = nil }
       return inserted
     }
     voice.language = (model?.speech ?? .shared).language
@@ -2226,6 +2224,13 @@ struct Panel: View {
       }
     }
   }
+
+  private func cancelCloudRequestIfOpenCodeAccountActive() {
+    guard cloudTask != nil, let account = activeCloudAccount else { return }
+    guard account.provider.isOpenCode else { return }
+    cancelCloudRequest()
+  }
+
   @discardableResult
   private func cancelCloudRequest() -> Bool {
     guard let task = cloudTask else { return false }

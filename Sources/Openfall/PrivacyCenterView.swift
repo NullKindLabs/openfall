@@ -111,7 +111,7 @@ struct PrivacyCenterView: View {
       Toggle(
         isOn: Binding(
           get: { privacy.isPrivateMode },
-          set: { privacy.togglePrivateMode() })
+          set: { privacy.setPrivateMode($0) })
       ) {
         Text("Private mode")
         Text("Disables local memory use, hides workspace history from view, and prevents replay/screenshot persistence.")

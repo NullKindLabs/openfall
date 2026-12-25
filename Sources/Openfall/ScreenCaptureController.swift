@@ -1244,8 +1244,8 @@ import OpenfallCore
         activeTaskID: taskID,
         allowedTargetApps: allowedApps,
         privacyPolicy: privacyPolicy,
-        targetWindowTitle: visible.window,
-        observedText: visible.rendered,
+        targetWindowTitle: screen.window,
+        observedText: screen.rendered,
         redaction: frameRedaction
       )
       refreshConsentSummary()

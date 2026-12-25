@@ -1035,9 +1035,12 @@ import SwiftUI
     let app: String
     let bundleID: String?
     switch gesture {
-    case .click(_, let target), .dwell(_, let target):
+    case .click(_, let target):
       app = target?.app ?? ""
       bundleID = target?.bundleID
+    case .dwell(_, let target):
+      app = target.app
+      bundleID = target.bundleID
     case .drag(_, _, let sourceTarget, _):
       app = sourceTarget.app
       bundleID = sourceTarget.bundleID

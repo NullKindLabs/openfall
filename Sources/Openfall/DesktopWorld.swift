@@ -1562,15 +1562,11 @@ enum ControlSurveyResult {
       throw Problem("You have the mouse. Hand control back to Windwake first.")
     }
     switch gesture {
-    case .click(let point, let target), .dwell(let point, let target):
+    case .click(let point, let target):
       guard let target else { throw Problem("Nothing readable is under that point.") }
-      let app = try runningApp(for: target)
-      let live = try verifyPointerTarget(target, at: point, in: app)
-      guard !live.isSecure else { throw Problem("Password fields are off limits.") }
-      focus(at: point, frame: live.frame, label: live.label)
-      try postClick(at: point)
-      try await settleAfterAction()
-      return "Clicked \(live.spokenName) in \(live.app)."
+      return try await performGuardedClick(at: point, target: target)
+    case .dwell(let point, let target):
+      return try await performGuardedClick(at: point, target: target)
     case .drag(let from, let to, let source, let destination):
       guard source.pid == destination.pid, source.app == destination.app else {
         throw Problem("Dragging between apps is off limits.")
@@ -1584,6 +1580,18 @@ enum ControlSurveyResult {
       try await settleAfterAction()
       return "Dragged \(start.spokenName) to \(end.spokenName) in \(start.app)."
     }
+  }
+
+  private func performGuardedClick(
+    at point: ControlPoint, target: PointerTarget
+  ) async throws -> String {
+    let app = try runningApp(for: target)
+    let live = try verifyPointerTarget(target, at: point, in: app)
+    guard !live.isSecure else { throw Problem("Password fields are off limits.") }
+    focus(at: point, frame: live.frame, label: live.label)
+    try postClick(at: point)
+    try await settleAfterAction()
+    return "Clicked \(live.spokenName) in \(live.app)."
   }
 
   private func postClick(at point: ControlPoint) throws {
