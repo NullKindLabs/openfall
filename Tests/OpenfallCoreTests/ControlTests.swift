@@ -23,12 +23,16 @@ actor ControlTestBrain: AgentBrain {
 }
 
 /// Small simulated desktop; nothing real is touched.
-@MainActor final class ControlTestWorld: AgentWorld {
+@MainActor final class ControlTestWorld: AgentWorld, AgentWindowUndoWorld {
   var app = "Notes"
   var window = "Notes"
   var body = "draft"
+  var checkbox = "0"
+  var duplicatePinCheckbox = false
   var scrolls = 0
   var performed: [AgentStep] = []
+  var restoredWindowChanges: [ControlWindowUndo] = []
+  var failWindowUndo = false
   var observeFailures = 0
   var holdFirstPerform = false
 
@@ -41,15 +45,17 @@ actor ControlTestBrain: AgentBrain {
       observeFailures -= 1
       throw Problem("Temporary read failure.")
     }
-    return ScreenState(
-      app: app, window: window,
-      lines: [
-        .control(ScreenControl(id: 1, kind: .area, label: "Note body", value: body)),
-        .control(ScreenControl(id: 2, kind: .field, label: "Search")),
-        .control(ScreenControl(id: 3, kind: .checkbox, label: "Pin note")),
-        .control(ScreenControl(id: 4, kind: .button, label: "Delete")),
-        .text("Scroll \(scrolls)"),
-      ])
+    var lines: [ScreenLine] = [
+      .control(ScreenControl(id: 1, kind: .area, label: "Note body", value: body)),
+      .control(ScreenControl(id: 2, kind: .field, label: "Search")),
+      .control(ScreenControl(id: 3, kind: .checkbox, label: "Pin note", value: checkbox)),
+      .control(ScreenControl(id: 4, kind: .button, label: "Delete")),
+    ]
+    if duplicatePinCheckbox {
+      lines.append(.control(ScreenControl(id: 5, kind: .checkbox, label: "Pin note", value: "0")))
+    }
+    lines.append(.text("Scroll \(scrolls)"))
+    return ScreenState(app: app, window: window, lines: lines)
   }
 
   func perform(_ step: AgentStep, on screen: ScreenState) async throws {
@@ -59,6 +65,8 @@ actor ControlTestBrain: AgentBrain {
       app = name
     case .type(let id, let text, _):
       if id == 1 { body = text }
+    case .click(let id):
+      if id == 3 { checkbox = checkbox == "1" ? "0" : "1" }
     case .scroll(let direction):
       scrolls += direction == "down" ? 1 : -1
     default:
@@ -67,6 +75,19 @@ actor ControlTestBrain: AgentBrain {
     if holdFirstPerform, performed.count == 1 {
       holdFirstPerform = false
       try await Task.sleep(for: .milliseconds(140))
+    }
+  }
+
+  func restoreWindowChange(_ change: ControlWindowUndo) async throws -> String {
+    if failWindowUndo { throw Problem("Window restore failed.") }
+    restoredWindowChanges.append(change)
+    switch change {
+    case .restoreMinimized(let window):
+      return "Restored \(window.displayName)."
+    case .switchBack(_, let to):
+      return "Switched back to \(to.displayName)."
+    case .restoreFrame(let window, _):
+      return "Restored \(window.displayName) to its previous size."
     }
   }
 }
@@ -707,18 +728,288 @@ struct ControlTests {
     expect(!loop.canUndo)
   }
 
+  func fileDropPolicy() {
+    let sourceFrame = ControlRect(x: 40, y: 40, width: 120, height: 24)
+    let destinationFrame = ControlRect(x: 430, y: 70, width: 140, height: 24)
+    let sourceWindow = ControlWindowIdentity(
+      app: "Finder", bundleID: "com.apple.finder", pid: 91, title: "Desktop",
+      frame: ControlRect(x: 0, y: 0, width: 400, height: 400))
+    let destinationWindow = ControlWindowIdentity(
+      app: "Finder", bundleID: "com.apple.finder", pid: 91, title: "Archive",
+      frame: ControlRect(x: 410, y: 0, width: 400, height: 400))
+
+    func endpoint(
+      frame: ControlRect, role: String, label: String, window: ControlWindowIdentity,
+      app: String = "Finder", pid: Int32 = 91, secure: Bool = false, text: Bool = false,
+      blocked: Bool = false, matches: Int = 1
+    ) -> ControlFileDropTarget {
+      let pointer = PointerTarget(
+        app: app, bundleID: window.bundleID, pid: pid, role: role, label: label,
+        isSecure: secure, isText: text, frame: frame, isBlockedApp: blocked)
+      return ControlFileDropTarget(
+        point: frame.center, target: pointer, window: window, matchCount: matches)
+    }
+
+    let sourceTarget = endpoint(
+      frame: sourceFrame, role: "AXImage", label: "report.txt", window: sourceWindow)
+    let destinationTarget = endpoint(
+      frame: destinationFrame, role: "AXImage", label: "Archive", window: destinationWindow)
+
+    func makeDrop(
+      _ source: ControlFileDropTarget, _ destination: ControlFileDropTarget,
+      sourceFile: String = "/Users/tester/Desktop/report.txt",
+      destinationFolder: String = "/Users/tester/Documents/Archive",
+      operation: ControlFileDropOperation = .move
+    ) -> ControlFileDrop {
+      ControlFileDrop(
+        sourceFile: ControlFileReference(url: URL(fileURLWithPath: sourceFile)),
+        destinationFolder: ControlFileReference(url: URL(fileURLWithPath: destinationFolder)),
+        source: source, destination: destination, operation: operation)
+    }
+    func judge(
+      _ drop: ControlFileDrop, granted: Set<String> = ["Finder"], armed: Bool = true
+    ) -> AgentPolicy.Verdict {
+      AgentPolicy.judgeFileDrop(
+        drop, granted: granted, pointerArmed: armed, home: "/Users/tester")
+    }
+    func reason(_ verdict: AgentPolicy.Verdict) -> String {
+      if case .refuse(let text) = verdict { return text }
+      return ""
+    }
+
+    // A valid move across two allowed Finder windows is always confirmed with explicit paths.
+    let valid = makeDrop(sourceTarget, destinationTarget)
+    let validVerdict = judge(valid)
+    expect(isConfirm(validVerdict))
+    if case .confirm(let prompt) = validVerdict {
+      expect(prompt.contains("Move “report.txt”"))
+      expect(prompt.contains("/Users/tester/Desktop/report.txt"))
+      expect(prompt.contains("/Users/tester/Documents/Archive"))
+      expect(prompt.contains("This changes files on disk."))
+    } else {
+      expect(false)
+    }
+    let copyVerdict = judge(
+      makeDrop(sourceTarget, destinationTarget, operation: .copy))
+    expect(isConfirm(copyVerdict))
+    if case .confirm(let prompt) = copyVerdict {
+      expect(prompt.contains("Copy “report.txt”"))
+    } else {
+      expect(false)
+    }
+
+    // Armed pointer control, allowed apps and explicit unique targets are required.
+    expect(isRefuse(judge(valid, armed: false)))
+    expect(isRefuse(judge(valid, granted: [])))
+    expect(
+      reason(judge(makeDrop(sourceTarget, destinationTarget, destinationFolder: "/tmp/report")))
+        .contains("trusted"))
+    expect(
+      isRefuse(judge(makeDrop(
+        sourceTarget, destinationTarget,
+        sourceFile: "/Users/tester/Desktop/.ssh/id_rsa"))))
+    expect(
+      isRefuse(judge(makeDrop(
+        sourceTarget, destinationTarget,
+        sourceFile: "/Users/tester/Desktop/private.pem"))))
+    expect(
+      isRefuse(judge(makeDrop(sourceTarget, destinationTarget,
+        destinationFolder: "/Users/tester/Library/Archive"))))
+    expect(
+      isRefuse(judge(makeDrop(
+        sourceTarget, destinationTarget,
+        sourceFile: "/Users/tester/Documents/Archive/report.txt"))))
+    expect(
+      reason(judge(makeDrop(sourceTarget, destinationTarget,
+        sourceFile: "/Users/tester/Documents/Archive/report.txt")))
+        .contains("already in that folder"))
+
+    // Ambiguous, sensitive, text/secure, wrong-role and mismatched targets are refused.
+    let ambiguousSource = endpoint(
+      frame: sourceFrame, role: "AXImage", label: "report.txt", window: sourceWindow, matches: 2)
+    expect(isRefuse(judge(makeDrop(ambiguousSource, destinationTarget))))
+    expect(reason(judge(makeDrop(ambiguousSource, destinationTarget))).contains("ambiguous"))
+    let secureSource = endpoint(
+      frame: sourceFrame, role: "AXSecureTextField", label: "report.txt", window: sourceWindow,
+      secure: true, text: true)
+    expect(isRefuse(judge(makeDrop(secureSource, destinationTarget))))
+    let textSource = endpoint(
+      frame: sourceFrame, role: "AXTextField", label: "report.txt", window: sourceWindow,
+      text: true)
+    expect(isRefuse(judge(makeDrop(textSource, destinationTarget))))
+    let wrongRoleSource = endpoint(
+      frame: sourceFrame, role: "AXButton", label: "report.txt", window: sourceWindow)
+    expect(isRefuse(judge(makeDrop(wrongRoleSource, destinationTarget))))
+    let wrongRoleDestination = endpoint(
+      frame: destinationFrame, role: "AXButton", label: "Archive", window: destinationWindow)
+    expect(isRefuse(judge(makeDrop(sourceTarget, wrongRoleDestination))))
+    let wrongLabelSource = endpoint(
+      frame: sourceFrame, role: "AXImage", label: "other.txt", window: sourceWindow)
+    expect(isRefuse(judge(makeDrop(wrongLabelSource, destinationTarget))))
+    let wrongLabelDestination = endpoint(
+      frame: destinationFrame, role: "AXImage", label: "Other", window: destinationWindow)
+    expect(isRefuse(judge(makeDrop(sourceTarget, wrongLabelDestination))))
+    let sensitiveWindow = ControlWindowIdentity(
+      app: "Finder", bundleID: "com.apple.finder", pid: 91, title: "Passwords",
+      frame: destinationWindow.frame)
+    let sensitiveDestination = endpoint(
+      frame: destinationFrame, role: "AXImage", label: "Archive", window: sensitiveWindow)
+    expect(isRefuse(judge(makeDrop(sourceTarget, sensitiveDestination))))
+    expect(reason(judge(makeDrop(sourceTarget, sensitiveDestination))).contains("sensitive"))
+
+    // Only allowed Finder windows may participate; blocked and excluded apps are refused.
+    let terminalWindow = ControlWindowIdentity(
+      app: "Terminal", bundleID: "com.apple.Terminal", pid: 92, title: "Desktop",
+      frame: sourceWindow.frame, isBlockedApp: true)
+    let terminalTarget = endpoint(
+      frame: sourceFrame, role: "AXImage", label: "report.txt", window: terminalWindow,
+      app: "Terminal", pid: 92, blocked: true)
+    expect(isRefuse(judge(makeDrop(terminalTarget, destinationTarget))))
+    let mailWindow = ControlWindowIdentity(
+      app: "Mail", bundleID: "com.apple.mail", pid: 93, title: "Inbox",
+      frame: sourceWindow.frame)
+    let mailTarget = endpoint(
+      frame: sourceFrame, role: "AXImage", label: "report.txt", window: mailWindow,
+      app: "Mail", pid: 93)
+    expect(isRefuse(judge(makeDrop(mailTarget, destinationTarget), granted: ["Mail", "Finder"])))
+    expect(reason(judge(makeDrop(mailTarget, destinationTarget))).contains("Finder"))
+
+    // Choosing the same point for source and destination is not a drop.
+    let sameDestination = endpoint(
+      frame: sourceFrame, role: "AXImage", label: "report.txt", window: sourceWindow)
+    expect(isRefuse(judge(makeDrop(
+      sourceTarget, sameDestination,
+      destinationFolder: "/Users/tester/Documents/report.txt"))))
+
+    // Pure path and cancellation helpers.
+    expect(ControlFilePolicy.normalizedPath("../report.txt") == nil)
+    expect(ControlFilePolicy.normalizedPath("relative/report.txt") == nil)
+    expect(ControlFilePolicy.normalizedPath("/Users/tester/Desktop/../secret") == nil)
+    expect(
+      ControlFilePolicy.isTrustedPath(
+        "/Users/tester/Documents/report.txt", home: "/Users/tester"))
+    expect(
+      !ControlFilePolicy.isTrustedPath(
+        "/Users/tester/Library/report.txt", home: "/Users/tester"))
+    expect(
+      !ControlFilePolicy.isTrustedPath(
+        "/Users/tester/Desktop/.ssh/id_rsa", home: "/Users/tester"))
+    var gate = ControlFileDropGate()
+    let first = gate.begin()
+    expect(gate.isCurrent(first))
+    gate.cancel()
+    expect(!gate.isCurrent(first))
+    let second = gate.begin()
+    expect(gate.isCurrent(second))
+    let third = gate.begin()
+    expect(gate.isCurrent(third))
+    expect(!gate.isCurrent(second))
+    expect(ControlFilePolicy.isSensitiveText("Password manager"))
+    expect(!ControlFilePolicy.isSensitiveText("Project archive"))
+  }
+
+  func checkboxAndWindowUndo() async throws {
+    let world = ControlTestWorld()
+    let brain = ControlTestBrain([
+      #"{"do":"click","id":3}"#,
+      #"{"do":"answer","text":"Pinned."}"#,
+    ])
+    let loop = AgentLoop(world: world)
+    loop.start(goal: "Pin the note", granted: ["Notes"], brain: brain)
+    try await waitFinished(loop)
+    expect(world.checkbox == "1")
+    expect(loop.canUndo)
+    expect(loop.nextUndoSummary == "Undo checkbox “Pin note”")
+    let undone = await loop.undoLast()
+    expect(undone == .undone("Restored “Pin note” to off."))
+    expect(world.checkbox == "0")
+    expect(!loop.canUndo)
+    expect(world.performed == [.click(3), .click(3)])
+
+    // A checkbox changed again by hand is refused rather than toggled blindly.
+    let changedWorld = ControlTestWorld()
+    let changedBrain = ControlTestBrain([
+      #"{"do":"click","id":3}"#,
+      #"{"do":"answer","text":"Pinned."}"#,
+    ])
+    let changedLoop = AgentLoop(world: changedWorld)
+    changedLoop.start(goal: "Pin the note", granted: ["Notes"], brain: changedBrain)
+    try await waitFinished(changedLoop)
+    changedWorld.checkbox = "0"
+    let refused = await changedLoop.undoLast()
+    expect(refused == .refused("The checkbox changed since Windwake toggled it."))
+    expect(changedLoop.canUndo)
+
+    // Duplicate checkbox labels are ambiguous, so no undo is claimed.
+    let ambiguousWorld = ControlTestWorld()
+    ambiguousWorld.duplicatePinCheckbox = true
+    let ambiguousBrain = ControlTestBrain([
+      #"{"do":"click","id":3}"#,
+      #"{"do":"answer","text":"Pinned."}"#,
+    ])
+    let ambiguousLoop = AgentLoop(world: ambiguousWorld)
+    ambiguousLoop.start(goal: "Pin the note", granted: ["Notes"], brain: ambiguousBrain)
+    try await waitFinished(ambiguousLoop)
+    expect(ambiguousWorld.checkbox == "1")
+    expect(!ambiguousLoop.canUndo)
+
+    let before = ScreenControl(id: 3, kind: .checkbox, label: "Pin note", value: "0")
+    let after = ScreenState(
+      app: "Notes", window: "Notes",
+      lines: [.control(ScreenControl(id: 3, kind: .checkbox, label: "Pin note", value: "1"))])
+    let change = ControlUndoRules.checkboxChange(before: before, after: after)
+    expect(change?.previous == .off && change?.current == .on)
+    let secureBox = ScreenControl(
+      id: 3, kind: .checkbox, label: "Pin note", value: "0", isSecure: true)
+    expect(ControlUndoRules.checkboxChange(before: secureBox, after: after) == nil)
+    expect(ControlUndoRules.checkboxMatches(label: "Pin note", state: .on, in: after)?.id == 3)
+    expect(ControlUndoRules.checkboxMatches(label: "Pin note", state: .off, in: after) == nil)
+
+    // Supported window state changes are recorded only when usable, and refusal keeps the entry.
+    let snapshot = ControlWindowSnapshot(
+      app: "Notes", bundleID: nil, pid: 77, title: "Notes",
+      frame: ControlRect(x: 10, y: 20, width: 500, height: 400))
+    let windowWorld = ControlTestWorld()
+    let windowLoop = AgentLoop(world: windowWorld)
+    let windowChange = ControlWindowUndo.restoreMinimized(snapshot)
+    expect(windowLoop.recordWindowUndo(windowChange))
+    expect(windowLoop.canUndo)
+    expect(windowLoop.nextUndoSummary == "Undo minimizing “Notes” in Notes")
+    let restored = await windowLoop.undoLast()
+    expect(restored == .undone("Restored “Notes” in Notes."))
+    expect(windowWorld.restoredWindowChanges == [windowChange])
+    expect(!windowLoop.canUndo)
+    expect(!windowLoop.recordWindowUndo(.switchBack(from: snapshot, to: snapshot)))
+
+    let failWorld = ControlTestWorld()
+    failWorld.failWindowUndo = true
+    let failLoop = AgentLoop(world: failWorld)
+    let resized = ControlWindowSnapshot(
+      app: "Notes", bundleID: nil, pid: 77, title: "Notes",
+      frame: ControlRect(x: 10, y: 20, width: 600, height: 400))
+    let frameChange = ControlWindowUndo.restoreFrame(
+      resized, previous: ControlRect(x: 10, y: 20, width: 500, height: 400))
+    expect(failLoop.recordWindowUndo(frameChange))
+    let failed = await failLoop.undoLast()
+    expect(failed == .refused("Window restore failed."))
+    expect(failLoop.canUndo)
+    expect(frameChange.summary == "Undo resizing “Notes” in Notes")
+  }
+
   func all() async throws {
     paceAndGeometry()
     numberingAndExplanations()
     dwellEngine()
     voiceControlParsing()
     guardedGesturePolicy()
+    fileDropPolicy()
     try await pauseResumeHoldsStep()
     try await steeringWhilePausedRedecides()
     try await steeringDropsStaleBatch()
     try await steeringWhileConfirmingDoesNotApprove()
     try await stopWhilePausedReleasesGate()
     try await undoReversibleSteps()
+    try await checkboxAndWindowUndo()
     try await observationRecovery()
     try await newTaskClearsControlState()
   }

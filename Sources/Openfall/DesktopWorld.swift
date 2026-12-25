@@ -306,7 +306,7 @@ enum ControlSurveyResult {
 }
 
 /// The real Mac behind the agent loop.
-@MainActor final class DesktopWorld: AgentWorld {
+@MainActor final class DesktopWorld: AgentWorld, AgentWindowUndoWorld {
   /// Marks the agent's own events, so that its Escape is not taken for the user's.
   nonisolated static let eventTag: Int64 = 0x4F50_454E
   /// The app the task works in: the last one opened, or the one in front when it started.
@@ -348,6 +348,10 @@ enum ControlSurveyResult {
   /// True while the user holds the pointer; agent actions are refused until handed back.
   private(set) var pointerTakenOver = false
   private var highlightToken = 0
+  /// Cancels an in-flight file drop confirmation/validation on stop, takeover, end or new task.
+  private var fileDropGate = ControlFileDropGate()
+  /// Undo entry from the most recent window command, consumed by the controller.
+  private var lastWindowUndo: ControlWindowUndo?
 
   /// Optional truthful observation status for UI surfaces (for example, "Reading Finder controls").
   var onStatus: ((String) -> Void)?
@@ -365,6 +369,7 @@ enum ControlSurveyResult {
     oldPage = nil
     isUntouched = true
     pointerTakenOver = false
+    fileDropGate.cancel()
     highlightToken += 1
     onHighlight?(nil)
     onCursor?(nil)
@@ -373,6 +378,7 @@ enum ControlSurveyResult {
 
   func end() {
     last = nil
+    fileDropGate.cancel()
     listen(to: nil)
     onHighlight?(nil)
     onCursor?(nil)
@@ -396,6 +402,7 @@ enum ControlSurveyResult {
     woken = [:]
     last = nil
     pointerTakenOver = false
+    fileDropGate.cancel()
     highlightToken += 1
     onHighlight?(nil)
     onCursor?(nil)
@@ -996,6 +1003,7 @@ enum ControlSurveyResult {
 
   func takeOverPointer() {
     pointerTakenOver = true
+    fileDropGate.cancel()
     highlightToken += 1
     onHighlight?(nil)
     onCursor?(nil)
@@ -1003,6 +1011,313 @@ enum ControlSurveyResult {
 
   func returnPointer() {
     pointerTakenOver = false
+  }
+
+  // MARK: - Verified file drops
+
+  /// Starts a file drop ticket. Any earlier ticket, stop, takeover, task change or `end()` cancels it.
+  func beginFileDrop() -> Int { fileDropGate.begin() }
+  func cancelPendingFileDrop() { fileDropGate.cancel() }
+  func fileDropIsCurrent(_ ticket: Int) -> Bool {
+    fileDropGate.isCurrent(ticket) && !pointerTakenOver
+  }
+
+  private struct ResolvedFileDropTarget {
+    let target: ControlFileDropTarget
+    let element: AXUIElement
+  }
+
+  private static func framesMatch(_ a: ControlRect, _ b: ControlRect, tolerance: Double = 2)
+    -> Bool
+  {
+    a.isApproximatelyEqual(to: b, tolerance: tolerance)
+  }
+
+  private static func elementLabel(_ element: AXUIElement) -> String {
+    ScreenReader.label(
+      title: ScreenReader.string(ScreenReader.attribute(element, kAXTitleAttribute)),
+      detail: ScreenReader.string(ScreenReader.attribute(element, kAXDescriptionAttribute)),
+      placeholder: ScreenReader.string(ScreenReader.attribute(element, kAXPlaceholderValueAttribute)))
+  }
+
+  private static func windowBounds(from entry: [String: Any]) -> ControlRect? {
+    guard let dict = entry[kCGWindowBounds as String] as? [String: Any] else { return nil }
+    func number(_ key: String) -> Double? {
+      if let value = dict[key] as? NSNumber { return value.doubleValue }
+      if let value = dict[key] as? Double { return value }
+      if let value = dict[key] as? Int { return Double(value) }
+      return nil
+    }
+    guard let x = number("X"), let y = number("Y"), let width = number("Width"),
+      let height = number("Height")
+    else { return nil }
+    let rect = ControlRect(x: x, y: y, width: width, height: height)
+    return rect.isUsable ? rect : nil
+  }
+
+  /// Finds the single allowed, non-blocked window and accessible control under `point`, across all
+  /// on-screen eligible windows rather than only the frontmost one. Overlapping allowed windows,
+  /// covering apps, non-unique controls and off-display points are refused.
+  private func resolveFileDropTarget(at point: ControlPoint, allowedApps: Set<String>?)
+    throws -> ResolvedFileDropTarget
+  {
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access to control files. Turn it on in Settings.")
+    }
+    guard point.isFinite, Self.pointIsOnDisplay(point) else {
+      throw Problem("That point is not on an active display.")
+    }
+    guard
+      let info = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    else { throw Problem("No app window is available for that drop target.") }
+
+    var covering: [(pid: pid_t, app: NSRunningApplication, name: String, bounds: ControlRect)] = []
+    for entry in info {
+      guard entry[kCGWindowLayer as String] as? Int == 0,
+        let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
+        let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+        let bounds = Self.windowBounds(from: entry), bounds.contains(point)
+      else { continue }
+      let name = name(of: app)
+      guard !AgentPolicy.isBlocked(app: name),
+        !ControlFilePolicy.excludedAppNames.contains(name.lowercased())
+      else { continue }
+      if let allowedApps, !allowedApps.contains(name) { continue }
+      covering.append((pid, app, name, bounds))
+    }
+    guard !covering.isEmpty else {
+      throw Problem("No allowed window is under that drop target.")
+    }
+    guard covering.count == 1, let candidate = covering.first else {
+      throw Problem("More than one allowed window covers that drop target. Use non-overlapping windows.")
+    }
+    guard let hit = pointerTarget(at: point), hit.pid == candidate.pid else {
+      throw Problem("Another window covers that drop target.")
+    }
+    guard !hit.isBlockedApp, !AgentPolicy.isBlocked(app: hit.app) else {
+      throw Problem("\(hit.app) is off limits to the agent.")
+    }
+    guard !hit.isSecure else { throw Problem("Password fields are off limits.") }
+    guard let hitFrame = hit.frame, hitFrame.isUsable, hitFrame.contains(point) else {
+      throw Problem("That drop target has no usable accessible frame.")
+    }
+
+    let pid = candidate.pid
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, axTimeout)
+    let axWindows = (ScreenReader.attribute(root, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    var matched: [(element: AXUIElement, title: String, frame: ControlRect)] = []
+    for window in axWindows {
+      guard let frame = Self.frame(of: window).flatMap(Self.controlRect), frame.isUsable,
+        Self.framesMatch(frame, candidate.bounds, tolerance: 8),
+        (ScreenReader.attribute(window, kAXMinimizedAttribute) as? Bool) != true
+      else { continue }
+      let title = ScreenReader.string(ScreenReader.attribute(window, kAXTitleAttribute))
+      matched.append((element: window, title: title, frame: frame))
+    }
+    guard matched.count == 1, let window = matched.first else {
+      throw Problem(
+        matched.isEmpty
+          ? "The app window for that drop target could not be read."
+          : "More than one window matches that drop target.")
+    }
+    guard window.frame.contains(point) else {
+      throw Problem("That point is outside the app window.")
+    }
+    guard hitFrame.intersects(window.frame) else {
+      throw Problem("That control is outside the app window.")
+    }
+
+    // Count exact accessible matches in this window; anything other than one is ambiguous.
+    var queue: [AXUIElement] = [window.element]
+    var index = 0
+    var matches: [AXUIElement] = []
+    let limit = 3000
+    while index < queue.count, queue.count <= limit, matches.count <= 1 {
+      let element = queue[index]
+      index += 1
+      let role = ScreenReader.string(ScreenReader.attribute(element, kAXRoleAttribute))
+      if role == hit.role, let frame = Self.frame(of: element).flatMap(Self.controlRect),
+        Self.framesMatch(frame, hitFrame), Self.elementLabel(element) == hit.label
+      {
+        matches.append(element)
+      }
+      if queue.count < limit,
+        let children = ScreenReader.attribute(element, kAXChildrenAttribute) as? [AXUIElement]
+      {
+        queue.append(contentsOf: children.prefix(max(0, limit - queue.count)))
+      }
+    }
+    guard matches.count == 1, let element = matches.first else {
+      throw Problem(
+        matches.isEmpty
+          ? "That drop target is not a readable control."
+          : "That drop target is ambiguous: more than one control matches.")
+    }
+    let identity = ControlWindowIdentity(
+      app: hit.app, bundleID: candidate.app.bundleIdentifier, pid: pid, title: window.title,
+      frame: window.frame, isBlockedApp: false)
+    return ResolvedFileDropTarget(
+      target: ControlFileDropTarget(
+        point: point, target: hit, window: identity, matchCount: matches.count),
+      element: element)
+  }
+
+  /// Resolves one explicit accessible drop target across allowed on-screen windows.
+  func fileDropTarget(at point: ControlPoint, allowedApps: Set<String>? = nil) throws
+    -> ControlFileDropTarget
+  {
+    try resolveFileDropTarget(at: point, allowedApps: allowedApps).target
+  }
+
+  private static func elementFileURL(_ value: CFTypeRef?) -> URL? {
+    guard let value else { return nil }
+    if let url = value as? URL { return url.isFileURL ? url : nil }
+    if let url = value as? NSURL { return url.isFileURL ? url as URL : nil }
+    if let text = value as? String, let url = URL(string: text), url.isFileURL { return url }
+    return nil
+  }
+
+  /// Re-checks a stored target immediately before mutating files. Verifies the window, frame,
+  /// role, label, uniqueness and, when Finder exposes it, the exact file/folder URL.
+  private func verifyFileDropTarget(
+    _ stored: ControlFileDropTarget, file: ControlFileReference, isDestination: Bool,
+    allowedApps: Set<String>?
+  ) throws {
+    let resolved = try resolveFileDropTarget(at: stored.point, allowedApps: allowedApps)
+    let live = resolved.target
+    guard live.window.app == stored.window.app, live.window.pid == stored.window.pid,
+      live.window.title == stored.window.title,
+      Self.framesMatch(live.window.frame, stored.window.frame),
+      live.target.pid == stored.target.pid, live.target.app == stored.target.app,
+      live.target.role == stored.target.role, live.target.label == stored.target.label,
+      live.target.isSecure == stored.target.isSecure, live.target.isText == stored.target.isText,
+      let liveFrame = live.target.frame, let storedFrame = stored.target.frame,
+      Self.framesMatch(liveFrame, storedFrame), live.matchCount == 1
+    else {
+      throw Problem("The file drop target changed. Check the windows and try again.")
+    }
+    if let issue = ControlFilePolicy.targetIssue(live, file: file, isDestination: isDestination) {
+      throw Problem(issue)
+    }
+    if let url = Self.elementFileURL(
+      ScreenReader.attribute(resolved.element, kAXURLAttribute as String))
+    {
+      let expected = file.url.standardizedFileURL.path
+      guard url.standardizedFileURL.path == expected else {
+        throw Problem(
+          "The control at that point is for a different \(isDestination ? "folder" : "file").")
+      }
+    }
+  }
+
+  /// Filesystem checks that complement the pure path policy: no symlink in the path, one regular
+  /// file only, an existing plain destination folder, no collision and readable/writable access.
+  private func validatedFileDropPaths(_ drop: ControlFileDrop) throws
+    -> (source: URL, folder: URL, destination: URL)
+  {
+    if let issue = ControlFilePolicy.pathIssue(
+      source: drop.sourceFile, destinationFolder: drop.destinationFolder)
+    {
+      throw Problem(issue)
+    }
+    let fm = FileManager.default
+    let source = drop.sourceFile.url.standardizedFileURL
+    let folder = drop.destinationFolder.url.standardizedFileURL
+    guard source.resolvingSymlinksInPath().standardizedFileURL.path == source.path,
+      folder.resolvingSymlinksInPath().standardizedFileURL.path == folder.path
+    else { throw Problem("File drop paths cannot go through links or shortcuts.") }
+    func values(_ url: URL) throws -> URLResourceValues {
+      do {
+        return try url.resourceValues(
+          forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey, .isPackageKey])
+      } catch {
+        throw Problem("That file or folder is no longer there.")
+      }
+    }
+    let sourceValues = try values(source)
+    let folderValues = try values(folder)
+    guard sourceValues.isSymbolicLink != true, folderValues.isSymbolicLink != true else {
+      throw Problem("File drop paths cannot be links.")
+    }
+    guard sourceValues.isRegularFile == true, sourceValues.isDirectory != true,
+      sourceValues.isPackage != true
+    else {
+      throw Problem(
+        "Only one regular file can be dropped; folders, apps and bundles are off limits.")
+    }
+    guard folderValues.isDirectory == true, folderValues.isPackage != true else {
+      throw Problem("The destination must be a plain folder.")
+    }
+    guard fm.isReadableFile(atPath: source.path) else {
+      throw Problem("That source file cannot be read.")
+    }
+    guard fm.isWritableFile(atPath: folder.path) else {
+      throw Problem("That destination folder is not writable.")
+    }
+    let destination = folder.appendingPathComponent(source.lastPathComponent, isDirectory: false)
+    guard !fm.fileExists(atPath: destination.path) else {
+      throw Problem(
+        "A file named “\(ScreenState.clean(source.lastPathComponent, 60))” is already in that folder.")
+    }
+    return (source, folder, destination)
+  }
+
+  /// Performs one explicit, already-confirmed copy or move without using a pasteboard or synthetic
+  /// drag. Stop, takeover or a newer drop invalidates the ticket before any filesystem mutation.
+  func performFileDrop(_ drop: ControlFileDrop, ticket: Int) async throws -> String {
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access to control files. Turn it on in Settings.")
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("Secure keyboard entry is on. File drops are unavailable.")
+    }
+    guard !pointerTakenOver else {
+      throw Problem("You have the mouse. Hand control back to Windwake first.")
+    }
+    guard fileDropIsCurrent(ticket) else {
+      throw Problem("The file drop was cancelled because the task stopped or you took over.")
+    }
+    let apps = Set([drop.source.window.app, drop.destination.window.app])
+    if let issue = ControlFilePolicy.issue(
+      for: drop, granted: apps, pointerArmed: true)
+    {
+      throw Problem(issue)
+    }
+    try Task.checkCancellation()
+    let paths = try validatedFileDropPaths(drop)
+    try verifyFileDropTarget(
+      drop.source, file: drop.sourceFile, isDestination: false, allowedApps: apps)
+    try verifyFileDropTarget(
+      drop.destination, file: drop.destinationFolder, isDestination: true, allowedApps: apps)
+    guard fileDropIsCurrent(ticket) else {
+      throw Problem("The file drop was cancelled because the task stopped or you took over.")
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("Secure keyboard entry is on. File drops are unavailable.")
+    }
+    try Task.checkCancellation()
+    let checked = try validatedFileDropPaths(drop)
+    guard checked.source.path == paths.source.path,
+      checked.folder.path == paths.folder.path,
+      checked.destination.path == paths.destination.path
+    else { throw Problem("The file drop paths changed before the drop could run.") }
+    let fm = FileManager.default
+    do {
+      switch drop.operation {
+      case .move:
+        try fm.moveItem(at: checked.source, to: checked.destination)
+      case .copy:
+        try fm.copyItem(at: checked.source, to: checked.destination)
+      }
+    } catch {
+      throw Problem(
+        "The file could not be \(drop.operation == .move ? "moved" : "copied"): \(error.localizedDescription)")
+    }
+    let verb = drop.operation == .move ? "Moved" : "Copied"
+    return
+      "\(verb) “\(ScreenState.clean(checked.source.lastPathComponent, 60))” to “\(ScreenState.clean(checked.folder.lastPathComponent, 60))”."
   }
 
   /// The frontmost app other than Windwake, using window-owner metadata only (no titles, no pixels).
@@ -1290,10 +1605,51 @@ enum ControlSurveyResult {
 
   // MARK: - Window management and scroll commands
 
+  private static func windowSnapshot(
+    of window: AXUIElement, app: String, bundleID: String?, pid: pid_t
+  ) -> ControlWindowSnapshot? {
+    guard let frame = Self.frame(of: window).flatMap(Self.controlRect), frame.isUsable else {
+      return nil
+    }
+    let title = ScreenReader.string(ScreenReader.attribute(window, kAXTitleAttribute))
+    let minimized = (ScreenReader.attribute(window, kAXMinimizedAttribute) as? Bool) ?? false
+    return ControlWindowSnapshot(
+      app: app, bundleID: bundleID, pid: pid, title: title, frame: frame,
+      isMinimized: minimized)
+  }
+
+  private static func matchingWindows(
+    _ windows: [AXUIElement], snapshot: ControlWindowSnapshot, tolerance: Double = 2
+  ) -> [AXUIElement] {
+    windows.filter { window in
+      guard let live = Self.windowSnapshot(
+        of: window, app: snapshot.app, bundleID: snapshot.bundleID, pid: snapshot.pid)
+      else { return false }
+      return live.matches(snapshot, tolerance: tolerance)
+    }
+  }
+
   /// Next/previous, minimize and zoom commands for the task app (or the frontmost other app).
   func performWindowCommand(_ command: ControlWindowCommand, preferTaskApp: Bool = true) async throws
     -> String
   {
+    lastWindowUndo = nil
+    let result = try await performWindowCommandResult(command, preferTaskApp: preferTaskApp)
+    lastWindowUndo = result.undo
+    return result.message
+  }
+
+  /// Returns and clears the undo entry recorded by the most recent `performWindowCommand` call.
+  func consumeLastWindowUndo() -> ControlWindowUndo? {
+    defer { lastWindowUndo = nil }
+    return lastWindowUndo
+  }
+
+  /// Same window commands, also returning undo information only when Windwake can identify and
+  /// later verify the exact window state. Native zoom-button actions are intentionally not undoable.
+  func performWindowCommandResult(
+    _ command: ControlWindowCommand, preferTaskApp: Bool = true
+  ) async throws -> ControlWindowCommandResult {
     guard AXIsProcessTrusted() else {
       throw Problem("Windwake needs Accessibility access. Turn it on in Settings.")
     }
@@ -1313,39 +1669,174 @@ enum ControlSurveyResult {
     }
     switch command {
     case .nextWindow, .previousWindow:
-      guard windows.count > 1 else { return "\(appName) has only one window." }
+      guard windows.count > 1 else {
+        return ControlWindowCommandResult(message: "\(appName) has only one window.")
+      }
       let index = windows.firstIndex { CFEqual($0, focused) } ?? 0
       let offset = command == .nextWindow ? 1 : -1
       let next = windows[(index + offset + windows.count) % windows.count]
+      let from = Self.windowSnapshot(
+        of: focused, app: appName, bundleID: app.bundleIdentifier, pid: pid)
+      let to = Self.windowSnapshot(
+        of: next, app: appName, bundleID: app.bundleIdentifier, pid: pid)
       focus(on: next, label: command.label)
       AXUIElementSetAttributeValue(next, kAXMainAttribute as CFString, kCFBooleanTrue)
       AXUIElementSetAttributeValue(next, kAXFocusedAttribute as CFString, kCFBooleanTrue)
       _ = AXUIElementPerformAction(next, kAXRaiseAction as CFString)
       _ = try? await bringToFront(app, within: .milliseconds(600))
       clearFocusSoon()
-      return command == .nextWindow
+      var undo: ControlWindowUndo?
+      if let from, let to, Self.matchingWindows(windows, snapshot: from).count == 1,
+        Self.matchingWindows(windows, snapshot: to).count == 1,
+        let nowWindow = ScreenReader.window(of: pid),
+        let now = Self.windowSnapshot(
+          of: nowWindow, app: appName, bundleID: app.bundleIdentifier, pid: pid),
+        now.matches(to)
+      {
+        undo = .switchBack(from: now, to: from)
+      }
+      let message =
+        command == .nextWindow
         ? "Switched to the next window of \(appName)." : "Switched to the previous window of \(appName)."
+      return ControlWindowCommandResult(message: message, undo: undo)
     case .minimize:
+      let before = Self.windowSnapshot(
+        of: focused, app: appName, bundleID: app.bundleIdentifier, pid: pid)
       guard AXUIElementSetAttributeValue(focused, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
         == .success
       else { throw Problem("\(appName) did not minimize its window.") }
-      return "Minimized the front window of \(appName)."
+      var undo: ControlWindowUndo?
+      if let before, before.isUsable, Self.matchingWindows(windows, snapshot: before).count == 1 {
+        let minimized = ControlWindowSnapshot(
+          app: before.app, bundleID: before.bundleID, pid: before.pid, title: before.title,
+          frame: before.frame, isMinimized: true)
+        undo = .restoreMinimized(minimized)
+      }
+      return ControlWindowCommandResult(
+        message: "Minimized the front window of \(appName).", undo: undo)
     case .zoom:
       if let button = ScreenReader.element(ScreenReader.attribute(focused, kAXZoomButtonAttribute)),
         AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
       {
-        return "Zoomed the front window of \(appName)."
+        // The app's own zoom button is app-specific and may toggle full screen or a saved frame;
+        // never claim an undo we cannot verify.
+        return ControlWindowCommandResult(message: "Zoomed the front window of \(appName).")
       }
+      let before = Self.windowSnapshot(
+        of: focused, app: appName, bundleID: app.bundleIdentifier, pid: pid)
       guard let current = Self.frame(of: focused).flatMap({ Self.controlRect($0) }),
         let display = Self.activeDisplayBounds().first(where: { $0.contains(current.center) })
       else { throw Problem("\(appName) did not allow its window to be resized.") }
       focus(on: focused, label: command.label)
-      guard setAXFrame(display.insetBy(24), of: focused) else {
+      let target = display.insetBy(24)
+      guard setAXFrame(target, of: focused) else {
         clearFocusSoon(after: .milliseconds(100))
         throw Problem("\(appName) did not allow its window to be resized.")
       }
       clearFocusSoon()
-      return "Resized the front window of \(appName)."
+      var undo: ControlWindowUndo?
+      if let before, before.isUsable,
+        Self.matchingWindows(windows, snapshot: before).count == 1,
+        let after = Self.windowSnapshot(
+          of: focused, app: appName, bundleID: app.bundleIdentifier, pid: pid),
+        Self.framesMatch(after.frame, target, tolerance: 3),
+        Self.matchingWindows(windows, snapshot: after).count == 1
+      {
+        undo = .restoreFrame(after, previous: current)
+      }
+      return ControlWindowCommandResult(
+        message: "Resized the front window of \(appName).", undo: undo)
+    }
+  }
+
+  /// Re-verifies the exact window and restores a supported, previously recorded state change.
+  func restoreWindowChange(_ change: ControlWindowUndo) async throws -> String {
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access to undo window changes. Turn it on in Settings.")
+    }
+    guard !IsSecureEventInputEnabled() else { throw Problem("A password prompt is open.") }
+    guard !pointerTakenOver else {
+      throw Problem("You have the mouse. Hand control back to Windwake first.")
+    }
+    guard change.isUsable else { throw Problem("That window change is not usable for undo.") }
+    let snapshot: ControlWindowSnapshot
+    switch change {
+    case .restoreMinimized(let window): snapshot = window
+    case .switchBack(let from, _): snapshot = from
+    case .restoreFrame(let window, _): snapshot = window
+    }
+    guard !AgentPolicy.isBlocked(app: snapshot.app) else {
+      throw Problem("\(snapshot.app) is off limits to the agent.")
+    }
+    guard let app = NSRunningApplication(processIdentifier: snapshot.pid), !app.isTerminated,
+      name(of: app) == snapshot.app
+    else { throw Problem("The app changed since that window step.") }
+    let pid = app.processIdentifier
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, axTimeout)
+    let windows = (ScreenReader.attribute(root, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    switch change {
+    case .restoreMinimized(let target):
+      let matches = Self.matchingWindows(windows, snapshot: target)
+      guard matches.count == 1, let window = matches.first else {
+        throw Problem(
+          matches.isEmpty ? "That window is no longer open." : "That window is ambiguous now.")
+      }
+      guard ((ScreenReader.attribute(window, kAXMinimizedAttribute) as? Bool) ?? false) else {
+        throw Problem("That window is not minimized now.")
+      }
+      guard
+        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+          == .success
+      else { throw Problem("The app did not restore its window.") }
+      _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+      _ = try? await bringToFront(app, within: .milliseconds(600))
+      guard
+        ((ScreenReader.attribute(window, kAXMinimizedAttribute) as? Bool) ?? false) == false
+      else { throw Problem("Windwake could not verify the window was restored.") }
+      return "Restored \(target.displayName)."
+    case .switchBack(let from, let to):
+      guard let current = ScreenReader.window(of: pid),
+        let currentSnapshot = Self.windowSnapshot(
+          of: current, app: snapshot.app, bundleID: snapshot.bundleID, pid: pid),
+        currentSnapshot.matches(from)
+      else { throw Problem("The front window changed since Windwake switched it.") }
+      let matches = Self.matchingWindows(windows, snapshot: to)
+      guard matches.count == 1, let target = matches.first else {
+        throw Problem(
+          matches.isEmpty ? "The previous window is no longer open." : "The previous window is ambiguous now.")
+      }
+      guard
+        ((ScreenReader.attribute(target, kAXMinimizedAttribute) as? Bool) ?? false) == false
+      else { throw Problem("The previous window is minimized now.") }
+      focus(on: target, label: "Switch back")
+      AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
+      AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+      _ = AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+      _ = try? await bringToFront(app, within: .milliseconds(600))
+      guard let now = ScreenReader.window(of: pid),
+        let nowSnapshot = Self.windowSnapshot(
+          of: now, app: snapshot.app, bundleID: snapshot.bundleID, pid: pid),
+        nowSnapshot.matches(to)
+      else { throw Problem("Windwake could not verify the window switch back.") }
+      clearFocusSoon()
+      return "Switched back to \(to.displayName)."
+    case .restoreFrame(let target, let previous):
+      let matches = Self.matchingWindows(windows, snapshot: target)
+      guard matches.count == 1, let window = matches.first else {
+        throw Problem(
+          matches.isEmpty ? "That window is no longer open." : "That window is ambiguous now.")
+      }
+      guard let current = Self.frame(of: window).flatMap(Self.controlRect),
+        Self.framesMatch(current, target.frame)
+      else { throw Problem("That window moved or changed since Windwake resized it.") }
+      guard setAXFrame(previous, of: window) else {
+        throw Problem("The app did not restore its window size.")
+      }
+      guard let restored = Self.frame(of: window).flatMap(Self.controlRect),
+        Self.framesMatch(restored, previous, tolerance: 3)
+      else { throw Problem("Windwake could not verify the window size was restored.") }
+      return "Restored \(target.displayName) to its previous size."
     }
   }
 

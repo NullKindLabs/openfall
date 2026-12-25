@@ -297,10 +297,15 @@ public enum AgentPrompt {
     public let text: String
     public var outcome: Outcome
   }
-  /// A reversible step: text typed into a field, or a scroll. Values stay on this Mac.
+  /// A reversible step Windwake can verify before reverting: non-submit typed text, a scroll, a
+  /// checkbox toggle, or a supported window state change. Values stay on this Mac in memory.
   public enum UndoEntry: Equatable, Sendable {
     case text(kind: ScreenControl.Kind, label: String, previous: String, typed: String)
     case scroll(direction: String)
+    case checkbox(
+      kind: ScreenControl.Kind, label: String, previous: ControlCheckboxState,
+      current: ControlCheckboxState)
+    case window(ControlWindowUndo)
     public var summary: String {
       switch self {
       case .text(_, let label, _, _):
@@ -308,6 +313,11 @@ public enum AgentPrompt {
         return "Undo typing in \(name)"
       case .scroll(let direction):
         return "Undo scrolling \(direction)"
+      case .checkbox(_, let label, _, _):
+        let name = label.isEmpty ? "the checkbox" : "“\(ScreenState.clean(label, 60))”"
+        return "Undo checkbox \(name)"
+      case .window(let change):
+        return change.summary
       }
     }
   }
@@ -324,6 +334,8 @@ public enum AgentPrompt {
   public private(set) var log: [Entry] = []
   public private(set) var tokens = 0
   public private(set) var goal = ""
+  /// Apps allowed for this task, including ones approved while it runs. Used by file drops.
+  public private(set) var grantedApps: Set<String> = []
   public private(set) var activeTaskID = UUID()
   /// Non-nil while waiting strictly for explicit UI/sheet visual consent resolution (never plain typed text).
   public private(set) var pendingVisualConsentID: UUID?
@@ -380,6 +392,7 @@ public enum AgentPrompt {
     let taskID = UUID()
     activeTaskID = taskID
     self.goal = goal
+    grantedApps = Set(granted)
     log = []
     thinkTime = 0
     actTime = 0
@@ -419,6 +432,7 @@ public enum AgentPrompt {
     stop()
     log = []
     goal = ""
+    grantedApps = []
     isPaused = false
     pauseReason = ""
     pendingSteering = []
@@ -499,11 +513,37 @@ public enum AgentPrompt {
     return true
   }
 
-  /// Reverts the newest reversible step (typed text or scrolling) after re-reading the screen
-  /// and checking the control is still the one Windwake used. User-initiated only.
+  /// Records a supported, verified window state change for user-initiated undo. Unsupported or
+  /// ambiguous changes are refused instead of claiming they can be undone.
+  @discardableResult
+  public func recordWindowUndo(_ change: ControlWindowUndo) -> Bool {
+    guard change.isUsable else { return false }
+    recordUndo(.window(change))
+    return true
+  }
+
+  /// Reverts the newest verified reversible step (typed text, scrolling, a checkbox toggle or a
+  /// supported window state change) after checking it is still the one Windwake acted on.
+  /// User-initiated only; arbitrary actions are never reported as undoable.
   public func undoLast() async -> UndoResult {
     guard let entry = undoStack.last else { return .nothingToUndo }
     if state.isActive, !isPaused { return .busy("Pause the task first, then undo.") }
+    if case .window(let change) = entry {
+      guard change.isUsable else {
+        return .refused("That window change cannot be verified for undo.")
+      }
+      guard let windowWorld = world as? any AgentWindowUndoWorld else {
+        return .refused("Window changes cannot be undone here.")
+      }
+      do {
+        let message = try await windowWorld.restoreWindowChange(change)
+        undoStack.removeLast()
+        finishUndo(message)
+        return .undone(message)
+      } catch {
+        return .refused(error.localizedDescription)
+      }
+    }
     do {
       let screen = try await world.observe()
       guard !AgentPolicy.isBlocked(app: screen.app) else {
@@ -542,6 +582,44 @@ public enum AgentPrompt {
         let message = "Scrolled \(opposite) to undo."
         finishUndo(message)
         return .undone(message)
+      case .checkbox(let kind, let label, let previous, let current):
+        let matches = screen.controls.filter {
+          $0.kind == .checkbox && !$0.isSecure && $0.kind == kind && $0.label == label
+        }
+        guard matches.count == 1, let control = matches.first,
+          let value = ControlCheckboxState.parse(control.value), value == current
+        else {
+          return .refused("The checkbox changed since Windwake toggled it.")
+        }
+        do {
+          try await world.perform(.click(control.id), on: screen)
+        } catch {
+          return .refused(error.localizedDescription)
+        }
+        do {
+          let verified = try await world.observe()
+          guard !AgentPolicy.isBlocked(app: verified.app) else {
+            return .refused("\(verified.app) is off limits to the agent.")
+          }
+          let after = verified.controls.filter {
+            $0.kind == .checkbox && !$0.isSecure && $0.label == label
+          }
+          guard after.count == 1, let restored = after.first,
+            let restoredValue = ControlCheckboxState.parse(restored.value),
+            restoredValue == previous
+          else {
+            return .refused("Windwake could not verify the checkbox changed back.")
+          }
+        } catch {
+          return .refused(error.localizedDescription)
+        }
+        undoStack.removeLast()
+        let name = label.isEmpty ? "the checkbox" : "“\(ScreenState.clean(label, 60))”"
+        let message = "Restored \(name) to \(previous.label)."
+        finishUndo(message)
+        return .undone(message)
+      case .window:
+        return .refused("That window change cannot be undone here.")
       }
     } catch {
       return .refused(error.localizedDescription)
@@ -714,7 +792,10 @@ public enum AgentPrompt {
       var screen = try await observeScreen(run: run)
       var screenText = screen.rendered
       guard isCurrent(run) else { return }
-      if opening != nil, log[0].outcome == .done, screen.isBrowser { granted.insert(screen.app) }
+      if opening != nil, log[0].outcome == .done, screen.isBrowser {
+        granted.insert(screen.app)
+        grantedApps = granted
+      }
       actTime += seconds(since: began)
       for _ in 0..<Self.maxSteps {
         guard isCurrent(run) else { return }
@@ -965,6 +1046,7 @@ public enum AgentPrompt {
             continue
           }
           granted.insert(app)
+          grantedApps = granted
         }
 
         if isPaused { state = .thinking }
@@ -996,7 +1078,11 @@ public enum AgentPrompt {
         guard isCurrent(run) else { return }
         // Searching and browsing were approved as steps, so the browser they land in may be read.
         switch step {
-        case .search, .url: if problem == nil, next.isBrowser { granted.insert(next.app) }
+        case .search, .url:
+          if problem == nil, next.isBrowser {
+            granted.insert(next.app)
+            grantedApps = granted
+          }
         default: break
         }
         let nextText = next.rendered
@@ -1018,6 +1104,15 @@ public enum AgentPrompt {
             }
           case .scroll(let direction):
             recordUndo(.scroll(direction: direction))
+          case .click(let id):
+            if let control = screen.control(id),
+              let change = ControlUndoRules.checkboxChange(before: control, after: next)
+            {
+              recordUndo(
+                .checkbox(
+                  kind: control.kind, label: control.label, previous: change.previous,
+                  current: change.current))
+            }
           default:
             break
           }

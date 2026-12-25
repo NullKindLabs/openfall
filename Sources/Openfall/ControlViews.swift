@@ -228,7 +228,8 @@ struct ControlCenterView: View {
         .buttonStyle(WordButton())
         .disabled(!agent.loop.canUndo)
         .accessibilityLabel(agent.loop.nextUndoSummary ?? "Undo last step")
-        .accessibilityHint("Reverts the last typed text or scroll after checking the screen.")
+        .accessibilityHint(
+          "Reverts only a verified typed entry, scroll, checkbox toggle or supported window change. Other actions are never claimed as undoable.")
         .help(agent.loop.nextUndoSummary ?? "Nothing to undo yet")
       }
       HStack(spacing: 7) {

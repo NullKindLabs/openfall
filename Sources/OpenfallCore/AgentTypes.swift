@@ -326,6 +326,12 @@ public struct ControlRect: Equatable, Sendable {
       x: left, y: top, width: max(maxX, other.maxX) - left,
       height: max(maxY, other.maxY) - top)
   }
+  /// True when two frames are within `tolerance` points on every edge. Used to verify that an
+  /// accessibility target or window has not moved since it was surveyed.
+  public func isApproximatelyEqual(to other: ControlRect, tolerance: Double = 2) -> Bool {
+    abs(x - other.x) <= tolerance && abs(y - other.y) <= tolerance
+      && abs(width - other.width) <= tolerance && abs(height - other.height) <= tolerance
+  }
 }
 
 /// Converts between display (top-left) coordinates and Cocoa/panel coordinates.
@@ -459,6 +465,241 @@ public enum ControlGesture: Equatable, Sendable {
       return "Drag \(source.spokenName) to \(destination.spokenName) in \(source.app)"
     }
   }
+}
+
+/// A window identity captured immediately before a reversible window step. Matching includes the
+/// title and frame so duplicate titles stay ambiguous and are refused rather than guessed.
+public struct ControlWindowSnapshot: Equatable, Sendable {
+  public let app: String
+  public let bundleID: String?
+  public let pid: Int32
+  public let title: String
+  public let frame: ControlRect
+  public let isMinimized: Bool
+  public init(
+    app: String, bundleID: String?, pid: Int32, title: String, frame: ControlRect,
+    isMinimized: Bool = false
+  ) {
+    self.app = app
+    self.bundleID = bundleID
+    self.pid = pid
+    self.title = title
+    self.frame = frame
+    self.isMinimized = isMinimized
+  }
+  public var isUsable: Bool { !app.isEmpty && pid > 0 && frame.isUsable }
+  public var displayName: String {
+    let clean = ScreenState.clean(title, 60)
+    return clean.isEmpty ? "\(app) window" : "“\(clean)” in \(app)"
+  }
+  /// Compares identity only (title and frame); minimized state is checked separately where needed.
+  public func matches(_ other: ControlWindowSnapshot, tolerance: Double = 2) -> Bool {
+    app == other.app && pid == other.pid && title == other.title
+      && frame.isApproximatelyEqual(to: other.frame, tolerance: tolerance)
+  }
+}
+
+/// A window state change Windwake may undo only after re-reading and verifying the exact window.
+/// Unsupported or ambiguous window actions are never recorded as undoable.
+public enum ControlWindowUndo: Equatable, Sendable {
+  /// A minimized window that was visible before Windwake minimized it.
+  case restoreMinimized(ControlWindowSnapshot)
+  /// Switched from `from` (the window Windwake switched to) back to `to`.
+  case switchBack(from: ControlWindowSnapshot, to: ControlWindowSnapshot)
+  /// Restored a window resized through Accessibility to its previous frame.
+  case restoreFrame(ControlWindowSnapshot, previous: ControlRect)
+
+  public var summary: String {
+    switch self {
+    case .restoreMinimized(let window):
+      return "Undo minimizing \(window.displayName)"
+    case .switchBack(let from, _):
+      return "Undo switching to \(from.displayName)"
+    case .restoreFrame(let window, _):
+      return "Undo resizing \(window.displayName)"
+    }
+  }
+  public var isUsable: Bool {
+    switch self {
+    case .restoreMinimized(let window):
+      return window.isUsable
+    case .switchBack(let from, let to):
+      return from.isUsable && to.isUsable && !from.matches(to)
+    case .restoreFrame(let window, let previous):
+      return window.isUsable && previous.isUsable
+    }
+  }
+}
+
+/// Outcome of a window command: the user-facing message and, only when reliably reversible,
+/// an undo entry for `AgentLoop.recordWindowUndo(_:)`.
+public struct ControlWindowCommandResult: Equatable, Sendable {
+  public let message: String
+  public let undo: ControlWindowUndo?
+  public init(message: String, undo: ControlWindowUndo? = nil) {
+    self.message = message
+    self.undo = undo
+  }
+}
+
+/// A window identity validated for a file drop. File drops are limited to allowed Finder windows;
+/// source and destination may be different windows of that app.
+public struct ControlWindowIdentity: Equatable, Sendable {
+  public let app: String
+  public let bundleID: String?
+  public let pid: Int32
+  public let title: String
+  public let frame: ControlRect
+  public let isBlockedApp: Bool
+  public init(
+    app: String, bundleID: String?, pid: Int32, title: String, frame: ControlRect,
+    isBlockedApp: Bool = false
+  ) {
+    self.app = app
+    self.bundleID = bundleID
+    self.pid = pid
+    self.title = title
+    self.frame = frame
+    self.isBlockedApp = isBlockedApp
+  }
+}
+
+/// One explicit local file or folder URL named by a person for a file drop.
+public struct ControlFileReference: Equatable, Sendable {
+  public let url: URL
+  public init(url: URL) { self.url = url }
+  public var path: String { url.standardizedFileURL.path }
+  public var name: String { url.lastPathComponent }
+}
+
+public enum ControlFileDropOperation: String, Equatable, Sendable {
+  case move, copy
+  public var label: String {
+    switch self {
+    case .move: "Move"
+    case .copy: "Copy"
+    }
+  }
+}
+
+/// One accessible endpoint of a file drop: a unique control inside one validated window.
+public struct ControlFileDropTarget: Equatable, Sendable {
+  public let point: ControlPoint
+  public let target: PointerTarget
+  public let window: ControlWindowIdentity
+  /// The number of accessible elements in the window matching this role, label and frame.
+  /// Anything other than 1 is ambiguous and refused.
+  public let matchCount: Int
+  public init(
+    point: ControlPoint, target: PointerTarget, window: ControlWindowIdentity,
+    matchCount: Int = 1
+  ) {
+    self.point = point
+    self.target = target
+    self.window = window
+    self.matchCount = matchCount
+  }
+}
+
+/// An explicit, user-initiated file drop between unique accessible Finder targets. Not an
+/// `AgentStep`: the model can neither create nor see one.
+public struct ControlFileDrop: Equatable, Sendable {
+  public let sourceFile: ControlFileReference
+  public let destinationFolder: ControlFileReference
+  public let source: ControlFileDropTarget
+  public let destination: ControlFileDropTarget
+  public let operation: ControlFileDropOperation
+  public init(
+    sourceFile: ControlFileReference, destinationFolder: ControlFileReference,
+    source: ControlFileDropTarget, destination: ControlFileDropTarget,
+    operation: ControlFileDropOperation
+  ) {
+    self.sourceFile = sourceFile
+    self.destinationFolder = destinationFolder
+    self.source = source
+    self.destination = destination
+    self.operation = operation
+  }
+  public var summary: String {
+    "\(operation.label) “\(ScreenState.clean(sourceFile.name, 80))” to “\(ScreenState.clean(destinationFolder.name, 80))”"
+  }
+  /// Long, explicit prompt shown to the person before anything touches the disk.
+  public var confirmationPrompt: String {
+    let sourceName = ScreenState.clean(sourceFile.name, 80)
+    let folderName = ScreenState.clean(destinationFolder.name, 80)
+    let fromWindow = ScreenState.clean(source.window.title, 60)
+    let toWindow = ScreenState.clean(destination.window.title, 60)
+    return """
+      \(operation.label) “\(sourceName)” from \(source.window.app) window “\(fromWindow)” \
+      to “\(folderName)” in \(destination.window.app) window “\(toWindow)”? \
+      Source: \(sourceFile.path). Destination: \(destinationFolder.path). \
+      This changes files on disk.
+      """
+  }
+}
+
+/// A monotonic ticket for a pending file drop. Stop, pointer takeover, a new task or a newer drop
+/// cancels the old ticket so an in-flight confirmation can never mutate files afterward.
+public struct ControlFileDropGate: Equatable, Sendable {
+  public private(set) var token = 0
+  public init() {}
+  @discardableResult public mutating func begin() -> Int {
+    token += 1
+    return token
+  }
+  public mutating func cancel() { token += 1 }
+  public func isCurrent(_ candidate: Int) -> Bool { candidate > 0 && candidate == token }
+}
+
+/// Normalized checkbox state for verified undo. Mixed or unknown values are not undoable.
+public enum ControlCheckboxState: String, Equatable, Sendable {
+  case on, off
+  public static func parse(_ raw: String) -> ControlCheckboxState? {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "1", "true", "on", "yes", "checked": .on
+    case "0", "false", "off", "no", "unchecked": .off
+    default: nil
+    }
+  }
+  public var label: String { self == .on ? "on" : "off" }
+}
+
+/// Pure checks that decide whether a checkbox or window change is safe to offer as verified undo.
+public enum ControlUndoRules {
+  /// A checkbox click is undoable only when exactly one non-secure checkbox with the same label
+  /// remains and its value is a different, readable boolean state.
+  public static func checkboxChange(
+    before: ScreenControl, after: ScreenState
+  ) -> (previous: ControlCheckboxState, current: ControlCheckboxState)? {
+    guard before.kind == .checkbox, !before.isSecure,
+      let previous = ControlCheckboxState.parse(before.value)
+    else { return nil }
+    let matches = after.controls.filter {
+      $0.kind == .checkbox && !$0.isSecure && $0.label == before.label
+    }
+    guard matches.count == 1, let match = matches.first,
+      let current = ControlCheckboxState.parse(match.value), current != previous
+    else { return nil }
+    return (previous: previous, current: current)
+  }
+  public static func checkboxMatches(
+    label: String, state: ControlCheckboxState, in screen: ScreenState
+  ) -> ScreenControl? {
+    let matches = screen.controls.filter {
+      $0.kind == .checkbox && !$0.isSecure && $0.label == label
+    }
+    guard matches.count == 1, let control = matches.first,
+      ControlCheckboxState.parse(control.value) == state
+    else { return nil }
+    return control
+  }
+  public static func windowChangeIsUsable(_ change: ControlWindowUndo) -> Bool { change.isUsable }
+}
+
+/// Optional world support for undoing verified window state changes. A world that does not
+/// conform simply refuses window undo instead of claiming it.
+@MainActor public protocol AgentWindowUndoWorld: AnyObject {
+  func restoreWindowChange(_ change: ControlWindowUndo) async throws -> String
 }
 
 /// A control read from an app for numbering, grids and explanations.

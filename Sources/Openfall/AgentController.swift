@@ -24,6 +24,9 @@ import SwiftUI
   /// Ask the person to confirm a guarded pointer action (drag or unnamed spot). Defaults to
   /// declining, so nothing asks and nothing proceeds until a UI wires this up.
   @ObservationIgnored var confirmPointerAction: ((String) async -> Bool)?
+  /// Ask the person to confirm an explicit file drop after showing exact paths, windows and
+  /// operation. Defaults to declining; file drops never proceed without this returning true.
+  @ObservationIgnored var confirmFileDrop: ((String) async -> Bool)?
   /// Live observation status emitted by `DesktopWorld.onStatus` (empty when idle).
   private(set) var observationStatus = ""
   /// True while a spoken answer is awaited.
@@ -578,6 +581,121 @@ import SwiftUI
     return outcome
   }
 
+  /// Explicit user-confirmed copy or move of one local file to a local folder. Both points must
+  /// resolve to unique accessible controls in allowed Finder windows (the same or different
+  /// windows); blocked/excluded/sensitive targets, untrusted paths, collisions and ambiguous
+  /// windows are refused. Always asks via `confirmFileDrop`; stop or takeover cancels cleanly.
+  @discardableResult
+  func dropFile(
+    _ sourceFile: URL, from sourcePoint: ControlPoint,
+    to destinationFolder: URL, at destinationPoint: ControlPoint,
+    operation: ControlFileDropOperation = .copy
+  ) async -> ControlOutcome {
+    guard pointerControlEnabled else {
+      let outcome = ControlOutcome.refused(
+        "Guarded pointer control is off. Turn it on before dropping files.")
+      apply(outcome)
+      return outcome
+    }
+    guard !pointerTakenOver else {
+      let outcome = ControlOutcome.refused(
+        "You have the mouse. Hand control back to Windwake first.")
+      apply(outcome)
+      return outcome
+    }
+    guard AXIsProcessTrusted() else {
+      let outcome = ControlOutcome.refused(
+        "Enable Windwake in System Settings → Privacy & Security → Accessibility first.")
+      apply(outcome)
+      return outcome
+    }
+    guard !world.isSecureInputActive else {
+      let outcome = ControlOutcome.refused(
+        "Secure keyboard entry is on. File drops are unavailable.")
+      apply(outcome)
+      return outcome
+    }
+    let sourceReference = ControlFileReference(url: sourceFile)
+    let destinationReference = ControlFileReference(url: destinationFolder)
+    if let issue = ControlFilePolicy.pathIssue(
+      source: sourceReference, destinationFolder: destinationReference)
+    {
+      let outcome = ControlOutcome.refused(issue)
+      apply(outcome)
+      return outcome
+    }
+    let active = loop.state.isActive
+    let allowed: Set<String>? = active ? loop.grantedApps : nil
+    let source: ControlFileDropTarget
+    let destination: ControlFileDropTarget
+    do {
+      source = try world.fileDropTarget(at: sourcePoint, allowedApps: allowed)
+      destination = try world.fileDropTarget(at: destinationPoint, allowedApps: allowed)
+    } catch {
+      let outcome = ControlOutcome.refused(error.localizedDescription)
+      apply(outcome)
+      return outcome
+    }
+    let drop = ControlFileDrop(
+      sourceFile: sourceReference,
+      destinationFolder: destinationReference,
+      source: source, destination: destination, operation: operation)
+    let granted: Set<String>
+    if active {
+      granted = loop.grantedApps
+    } else {
+      granted = Set([source.window.app, destination.window.app])
+    }
+    switch AgentPolicy.judgeFileDrop(
+      drop, granted: granted, pointerArmed: pointerControlEnabled)
+    {
+    case .refuse(let reason):
+      let outcome = ControlOutcome.refused(reason)
+      apply(outcome)
+      return outcome
+    case .confirm(let prompt):
+      guard let confirm = confirmFileDrop else {
+        let outcome = ControlOutcome.refused(
+          "File drops need explicit confirmation, and no confirmation prompt is wired. Nothing changed on disk.")
+        apply(outcome)
+        return outcome
+      }
+      let ticket = world.beginFileDrop()
+      let approved = await confirm(prompt)
+      guard approved else {
+        world.cancelPendingFileDrop()
+        let outcome = ControlOutcome.refused(
+          "\(operation.label) file was not confirmed. Nothing changed on disk.")
+        apply(outcome)
+        return outcome
+      }
+      guard !pointerTakenOver, world.fileDropIsCurrent(ticket), !Task.isCancelled else {
+        world.cancelPendingFileDrop()
+        let outcome = ControlOutcome.refused(
+          "File drop cancelled because the task stopped or you took over the mouse. Nothing changed on disk.")
+        apply(outcome)
+        return outcome
+      }
+      do {
+        let message = try await world.performFileDrop(drop, ticket: ticket)
+        world.cancelPendingFileDrop()
+        let outcome = ControlOutcome.done(message)
+        apply(outcome)
+        return outcome
+      } catch {
+        world.cancelPendingFileDrop()
+        let outcome = ControlOutcome.refused(error.localizedDescription)
+        apply(outcome)
+        return outcome
+      }
+    case .allow:
+      // judgeFileDrop never allows without a confirmation step.
+      let outcome = ControlOutcome.refused("File drops always need explicit confirmation.")
+      apply(outcome)
+      return outcome
+    }
+  }
+
   /// Clicks the center of a shown grid cell after verifying the control under it.
   @discardableResult func clickGrid(_ label: String) async -> ControlOutcome {
     guard gridVisible else {
@@ -810,9 +928,12 @@ import SwiftUI
         "Enable Windwake in System Settings → Privacy & Security → Accessibility first.")
     }
     do {
-      return .done(
-        try await world.performWindowCommand(
-          command, preferTaskApp: loop.state.isActive))
+      let message = try await world.performWindowCommand(
+        command, preferTaskApp: loop.state.isActive)
+      if let undo = world.consumeLastWindowUndo() {
+        loop.recordWindowUndo(undo)
+      }
+      return .done(message)
     } catch {
       return .refused(error.localizedDescription)
     }
@@ -827,6 +948,7 @@ import SwiftUI
   }
 
   private func resetControlForNewTask() {
+    world.cancelPendingFileDrop()
     if pointerTakenOver {
       pointerTakenOver = false
       world.returnPointer()
@@ -847,6 +969,7 @@ import SwiftUI
   }
 
   private func cleanupTransientControl() {
+    world.cancelPendingFileDrop()
     if pointerTakenOver {
       pointerTakenOver = false
       world.returnPointer()
