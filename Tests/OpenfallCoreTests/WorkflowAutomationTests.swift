@@ -132,7 +132,7 @@ struct WorkflowAutomationTests {
     expect(saved[0].plan.steps == [.open("Safari"), .scroll("down")])
     expect(saved[0].plan.index == 0)
 
-    let plan = try require(SequencePlan.parse("open Safari then reload", target: "Finder"))
+    let plan = try require(try SequencePlan.parse("open Safari then reload", target: "Finder"))
     try store.save(name: "Second flow", target: "Finder", plan: plan)
     let library = try store.loadLibrary()
     expect(library.workflows.map(\.name) == ["Old flow", "Second flow"])

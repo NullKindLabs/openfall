@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - Drafts used by the editors
 
-private enum WorkflowActionDraftKind: String, CaseIterable, Identifiable {
+private enum WorkflowActionDraftKind: String, CaseIterable, Identifiable, Hashable {
   case openApp, search, openURL, shortcut, scroll, click, type
   var id: String { rawValue }
   var title: String {
@@ -191,7 +191,7 @@ private func parseCommaList(_ text: String) -> [String] {
 
 // MARK: - Main view
 
-enum WorkflowAutomationSection: String, CaseIterable, Identifiable {
+enum WorkflowAutomationSection: String, CaseIterable, Identifiable, Hashable {
   case workflows = "Workflows"
   case quicklinks = "Quicklinks"
   case queue = "Queue"
@@ -388,7 +388,7 @@ struct WorkflowAutomationView: View {
       Divider()
       if draft != nil {
         WorkflowEditorView(
-          draft: Binding(
+          draft: Binding<WorkflowDraft>(
             get: { draft ?? WorkflowDraft(nil) },
             set: { draft = $0 }),
           onSave: { candidate in
@@ -1243,7 +1243,7 @@ private struct QuicklinksPane: View {
 
         if draft != nil {
           quicklinkEditor(
-            Binding(
+            Binding<QuicklinkDraft>(
               get: { draft ?? QuicklinkDraft(nil) },
               set: { draft = $0 }))
         }

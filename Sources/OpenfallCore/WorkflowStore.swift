@@ -280,7 +280,7 @@ public struct WorkflowStore: Sendable {
     guard (2...5).contains(actions.count) else {
       throw Problem("Saved workflow must have 2 to 5 steps.")
     }
-    let steps = try legacySteps(from: actions)
+    let steps = try Self.legacySteps(from: actions)
     _ = try SequencePlan.validate(steps: steps, target: target)
     let definition = WorkflowDefinition(
       id: id, name: validatedName, target: target, actions: actions, parameters: [],
@@ -356,7 +356,7 @@ public struct WorkflowStore: Sendable {
 
   private static func savedWorkflow(from workflow: WorkflowDefinition) -> SavedWorkflow? {
     guard supportedApps.contains(workflow.target) else { return nil }
-    let steps = try? legacySteps(from: workflow.actions)
+    let steps = try? Self.legacySteps(from: workflow.actions)
     guard let steps, let plan = try? SequencePlan.validate(steps: steps, target: workflow.target)
     else { return nil }
     return SavedWorkflow(id: workflow.id, name: workflow.name, target: workflow.target, plan: plan)

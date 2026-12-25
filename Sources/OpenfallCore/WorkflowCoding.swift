@@ -821,8 +821,9 @@ enum WorkflowCoding {
 
   static func decodeLibrary(_ data: Data) throws -> WorkflowLibrary {
     do {
-      let first = data.first(where: { ![0x20, 0x09, 0x0A, 0x0D].contains($0) })
-      if first == 0x5B {
+      let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
+      let first = data.first(where: { !whitespace.contains($0) })
+      if first == UInt8(ascii: "[") {
         let legacy = try JSONDecoder().decode([LegacyWorkflowDTO].self, from: data)
         let workflows = try legacy.map { try $0.workflow() }
         return try WorkflowLibrary(workflows: workflows, quicklinks: []).validated()

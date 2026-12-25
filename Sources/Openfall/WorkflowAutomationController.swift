@@ -283,9 +283,13 @@ import UniformTypeIdentifiers
         guard let self else { throw Problem("Automation controller closed.") }
         try await self.performStep(step, screen)
       },
-      approvals: { [weak self] in self?.approvalsProvider() ?? Approvals() },
+      approvals: { [weak self] in
+        guard let self else { return Approvals() }
+        return self.approvalsProvider()
+      },
       safetyCheck: { [weak self] context in
-        self?.safetyCheck(context) ?? .refuse("Safety check is unavailable.")
+        guard let self else { return .refuse("Safety check is unavailable.") }
+        return self.safetyCheck(context)
       },
       requestApproval: { [weak self] request in
         guard let self else { return .deferred(reason: "Automation controller closed.") }
@@ -466,9 +470,11 @@ import UniformTypeIdentifiers
     let monitor = triggerMonitor ?? WorkflowTriggerMonitor()
     triggerMonitor = monitor
     monitor.start(
-      configuration: { [weak self] in self?.monitorConfiguration() ?? .init() },
+      configuration: {
+        [weak self] in self?.monitorConfiguration() ?? WorkflowTriggerMonitorConfiguration()
+      },
       onEvent: { [weak self] event in
-        Task { @MainActor [weak self] in
+        Task { @MainActor in
           guard let self else { return }
           let results = await self.handleTriggerEvent(event)
           if !results.isEmpty {

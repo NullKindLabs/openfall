@@ -1,7 +1,7 @@
 import Foundation
 
 /// A validated input a workflow can ask for before replay.
-public enum WorkflowParameterKind: String, Codable, Sendable, CaseIterable {
+public enum WorkflowParameterKind: String, Codable, Sendable, CaseIterable, Hashable {
   case text
   case choice
   case number
@@ -200,14 +200,14 @@ public enum WorkflowAction: Equatable, Sendable {
   }
 }
 
-public enum FileChangeKind: String, Codable, Sendable, CaseIterable {
+public enum FileChangeKind: String, Codable, Sendable, CaseIterable, Hashable {
   case created
   case modified
   case deleted
   case renamed
 }
 
-public enum CalendarTriggerEvent: String, Codable, Sendable, CaseIterable {
+public enum CalendarTriggerEvent: String, Codable, Sendable, CaseIterable, Hashable {
   case starts
   case ends
   case created
@@ -353,13 +353,13 @@ public enum WorkflowTrigger: Equatable, Sendable {
   }
 }
 
-public enum WorkflowNotificationPreference: String, Codable, Sendable, CaseIterable {
+public enum WorkflowNotificationPreference: String, Codable, Sendable, CaseIterable, Hashable {
   case always
   case onFailure
   case never
 }
 
-public enum WorkflowTrust: String, Codable, Sendable {
+public enum WorkflowTrust: String, Codable, Sendable, Hashable {
   case local
   case reviewedImport
   case untrustedImport
@@ -714,7 +714,7 @@ public enum WorkflowValidation {
 
   public static func alias(_ raw: String) throws -> String {
     let value = try text(raw, max: 60, what: "Voice phrase")
-    let normalized = normalizedInvocation(value)
+    let normalized = Self.normalizedInvocation(value)
     guard !normalized.isEmpty, !reservedCommands.contains(normalized) else {
       throw Problem("That voice phrase is reserved for a built-in command.")
     }
@@ -819,7 +819,7 @@ public enum WorkflowValidation {
 public enum WorkflowTemplate {
   public static func placeholders(in template: String) throws -> [String] {
     var keys: [String] = []
-    try scan(template) { key in
+    try Self.scan(template) { key in
       keys.append(key)
     }
     return keys

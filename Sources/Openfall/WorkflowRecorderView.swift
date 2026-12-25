@@ -217,9 +217,12 @@ import SwiftUI
     mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) {
       [weak self] event in
       let location = event.cgEvent?.location
+      let x = Float(location?.x ?? 0)
+      let y = Float(location?.y ?? 0)
+      let hasLocation = location != nil
       let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-      Task { @MainActor [weak self] in
-        _ = self?.handleMouseUp(location: location, frontPid: pid)
+      Task { @MainActor in
+        _ = self?.handleMouseUp(x: x, y: y, hasLocation: hasLocation, frontPid: pid)
       }
     }
   }
@@ -231,18 +234,17 @@ import SwiftUI
     mouseMonitor = nil
   }
 
-  private func handleMouseUp(location: CGPoint?, frontPid: pid_t?) {
+  private func handleMouseUp(x: Float, y: Float, hasLocation: Bool, frontPid: pid_t?) {
     guard recording, let consent else { return }
     guard let frontPid,
       let front = NSRunningApplication(processIdentifier: frontPid),
       matches(front, consent: consent)
     else { return }
-    guard let location else { return }
+    guard hasLocation else { return }
     let system = AXUIElementCreateSystemWide()
     var hit: AXUIElement?
     guard
-      AXUIElementCopyElementAtPosition(
-        system, Float(location.x), Float(location.y), &hit) == .success,
+      AXUIElementCopyElementAtPosition(system, x, y, &hit) == .success,
       let element = hit
     else { return }
     AXUIElementSetMessagingTimeout(element, 1.0)

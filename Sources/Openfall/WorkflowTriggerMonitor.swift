@@ -16,10 +16,10 @@ struct WorkflowTriggerMonitorConfiguration: Equatable {
 @MainActor final class WorkflowTriggerMonitor {
   private var configurationProvider: (@MainActor () -> WorkflowTriggerMonitorConfiguration)?
   private var onEvent: (@MainActor (WorkflowTriggerEvent) -> Void)?
-  private var launchObserver: NSObjectProtocol?
+  private var launchObserver: (any NSObjectProtocol)?
   private var clipboardTask: Task<Void, Never>?
   private var timeTask: Task<Void, Never>?
-  private var fileSources: [String: DispatchSourceFileSystemObject] = [:]
+  private var fileSources: [String: any DispatchSourceFileSystemObject] = [:]
   private var lastPasteboardChangeCount = 0
   private var lastFileEventAt: [String: Date] = [:]
   private(set) var isRunning = false
@@ -93,7 +93,7 @@ struct WorkflowTriggerMonitorConfiguration: Equatable {
       let source = DispatchSource.makeFileSystemObjectSource(
         fileDescriptor: descriptor, eventMask: [.write, .delete, .rename, .extend], queue: .main)
       source.setEventHandler { [weak self] in
-        Task { @MainActor [weak self] in
+        Task { @MainActor in
           guard let self, let live = self.fileSources[path] else { return }
           self.handleFileEvent(path: path, flags: live.data)
         }
