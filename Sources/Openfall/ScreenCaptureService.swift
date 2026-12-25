@@ -566,7 +566,9 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       super.init()
     }
 
-    func start(filter: SCContentFilter, width: Int, height: Int) async throws {
+    // Consume the non-Sendable filter on the caller's actor before suspending.
+    @MainActor
+    func configure(filter: SCContentFilter, width: Int, height: Int) throws {
       let recordVideo = policy.localReplayRecordingEnabled
       let config = ScreenCaptureService.makeStreamConfiguration(
         width: width,
@@ -621,7 +623,12 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         }
         throw CancellationError()
       }
+    }
 
+    func start() async throws {
+      guard let stream = lock.withLock({ isStopped ? nil : self.stream }) else {
+        throw CancellationError()
+      }
       do {
         try await stream.startCapture()
       } catch {
@@ -641,7 +648,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         throw CancellationError()
       }
 
-      if recordVideo {
+      if policy.localReplayRecordingEnabled {
         startCapMonitor()
       }
       emitStats()
@@ -977,7 +984,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
 
   /// Optional macOS system picker bridge applying Windwake's mandatory exclusions.
   @MainActor final class ContentSharingPickerBridge: NSObject, SCContentSharingPickerObserver {
-    var onPicked: ((SCContentFilter) -> Void)?
+    var onPicked: (() -> Void)?
     var onCancelled: (() -> Void)?
     var onError: ((String) -> Void)?
 
@@ -999,10 +1006,10 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       picker.isActive = false
     }
 
-    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith _: SCContentFilter, for stream: SCStream?) {
       Task { @MainActor [weak self] in
         self?.detach()
-        self?.onPicked?(filter)
+        self?.onPicked?()
       }
     }
 

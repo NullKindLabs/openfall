@@ -182,7 +182,7 @@ import OpenfallCore
   func presentSystemPicker() {
     #if canImport(ScreenCaptureKit)
       guard policy.mode.usesScreenCapture else { return }
-      pickerBridge.onPicked = { [weak self] _ in
+      pickerBridge.onPicked = { [weak self] in
         Task { @MainActor [weak self] in
           await self?.refreshTargets()
         }
@@ -550,7 +550,8 @@ import OpenfallCore
             scopeKey: resolved.meta.targetScopeKey
           )
         }
-        try await session.start(filter: resolved.filter, width: resolved.width, height: resolved.height)
+        try session.configure(filter: resolved.filter, width: resolved.width, height: resolved.height)
+        try await session.start()
         guard activeTaskID == taskID, stateGeneration == generation, liveSessionID == instanceID, !Task.isCancelled else {
           await session.stop(reason: "Task or target changed before live capture started.")
           if liveSessionID == instanceID {
