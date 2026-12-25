@@ -261,6 +261,7 @@ jobs:
           path: .ci-logs
           retention-days: 14
           if-no-files-found: ignore
+          include-hidden-files: true
 
   windows:
     name: Windows 11 compatible checks, desktop tests and test artifact
@@ -373,6 +374,7 @@ jobs:
           path: .ci-logs
           retention-days: 14
           if-no-files-found: ignore
+          include-hidden-files: true
 
   macos:
     name: macOS Apple Silicon checks, DMG and test artifact
@@ -493,6 +495,7 @@ jobs:
           path: .ci-logs
           retention-days: 14
           if-no-files-found: ignore
+          include-hidden-files: true
 
   deliver:
     name: Gate checks and deliver downloadable test artifacts
@@ -630,3 +633,4 @@ jobs:
           path: .ci-logs
           retention-days: 14
           if-no-files-found: ignore
+          include-hidden-files: true

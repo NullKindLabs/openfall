@@ -12,6 +12,24 @@ $Build = Join-Path $Desktop "build\windows"
 $Dist = Join-Path $Desktop "dist\windows"
 $Python = if ($env:PYTHON) { $env:PYTHON } else { "python" }
 
+# Hash with .NET directly (streaming, explicit disposal) so packaging does not depend
+# on Get-FileHash, which is unavailable in some Windows PowerShell 5.1 environments.
+function Get-PortableSha256 {
+    param([string]$FilePath)
+    $stream = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $digest = $sha256.ComputeHash($stream)
+        } finally {
+            $sha256.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+    return ([System.BitConverter]::ToString($digest).Replace("-", "").ToLowerInvariant())
+}
+
 if (Test-Path $Build) { Remove-Item -Recurse -Force $Build }
 if (Test-Path $Dist) { Remove-Item -Recurse -Force $Dist }
 New-Item -ItemType Directory -Force -Path $Build, $Dist | Out-Null
@@ -104,7 +122,7 @@ Filename: "{app}\Windwake.exe"; Description: "Start Windwake"; Flags: nowait pos
 Write-Host "Writing SHA256SUMS.txt"
 $sums = @()
 Get-ChildItem -Path $Dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
-    $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLower()
+    $hash = Get-PortableSha256 -FilePath $_.FullName
     $sums += "$hash  $($_.Name)"
 }
 Set-Content -Path (Join-Path $Dist "SHA256SUMS.txt") -Value $sums -Encoding ASCII

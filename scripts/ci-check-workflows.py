@@ -393,6 +393,10 @@ def validate_ci() -> None:
                 f"{platform} failure log upload collects .ci-logs",
             )
             check(
+                str(with_block.get("include-hidden-files", "")).lower() == "true",
+                f"{platform} failure log upload includes hidden .ci-logs files",
+            )
+            check(
                 retention.isdigit() and 1 <= int(retention) <= 14,
                 f"{platform} failure log retention is 1-14 days (got {retention!r})",
             )
