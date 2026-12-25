@@ -497,6 +497,8 @@ import OpenfallCore
         }
 
         let instanceID = UUID()
+        // Only the label crosses into onStats. SCContentFilter stays out of the callback.
+        let targetLabel = resolved.meta.targetLabel
         let session = LiveCaptureSession(
           policy: policy,
           meta: resolved.meta,
@@ -507,7 +509,7 @@ import OpenfallCore
             Task { @MainActor [weak self] in
               guard let self, self.activeTaskID == taskID, self.liveSessionID == instanceID else { return }
               self.status = .live(
-                target: resolved.meta.targetLabel,
+                target: targetLabel,
                 sampledFrames: stats.sampledFrames,
                 droppedIdleFrames: stats.droppedIdleFrames,
                 isRecording: stats.isRecording,
@@ -558,7 +560,7 @@ import OpenfallCore
           return
         }
         status = .live(
-          target: resolved.meta.targetLabel,
+          target: targetLabel,
           sampledFrames: 0,
           droppedIdleFrames: 0,
           isRecording: policy.localReplayRecordingEnabled,
