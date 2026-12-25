@@ -23,18 +23,20 @@
       let folder = URL(fileURLWithPath: CommandLine.arguments[flag + 1])
       try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
       AppDelegate.hide()
-      for look in [NSAppearance.Name.aqua, .darkAqua] {
+      for look in [NSAppearance.Name.darkAqua, .aqua] {
         NSApp.appearance = NSAppearance(named: look)
         let name = look == .aqua ? "light" : "dark"
         model.clearActivity()
-        await draw(HomeWindow(model: model), CGSize(width: 640, height: 600), folder, "home-empty-\(name)")
+        await draw(HomeWindow(model: model), CGSize(width: 660, height: 640), folder, "home-launch-\(name)")
+        await draw(HomeWindow(model: model), CGSize(width: 660, height: 640), folder, "home-empty-\(name)")
         model.record("Open my CI dashboard", .done, "Opened")
         model.record("Find the opening hours of the city library", .stopped, "Stopped with Esc.")
+        model.record("Open missing app", .stopped, "No installed app is called \"Ghost\".")
         model.record(
           "What is on this page about pricing?", .done,
           "Three plans are listed. The free plan has one project, Team costs 12 a month for each person, and prices for larger companies are on request.")
         model.record("Open Notes", .done, "Opened")
-        await draw(HomeWindow(model: model), CGSize(width: 640, height: 600), folder, "home-\(name)")
+        await draw(HomeWindow(model: model), CGSize(width: 660, height: 640), folder, "home-\(name)")
         await draw(HomeWindow(model: model), CGSize(width: 480, height: 420), folder, "home-small-\(name)")
         for page in SettingsPage.allCases {
           await draw(
@@ -43,7 +45,16 @@
         }
         await drawTask(folder, name)
       }
-      print("PASS pages drawn")
+      // Assert icon template properties and semantic mappings.
+      let templateIdle = MenuBarTemplateIcon.image(for: .none)
+      let templateLive = MenuBarTemplateIcon.image(for: .micLive)
+      guard templateIdle.isTemplate, templateLive.isTemplate,
+        templateLive.size.width > templateIdle.size.width
+      else { print("FAIL template icon metadata"); exit(1) }
+      guard case .failed = TaskPhase.classifyStopped("The reply was not one valid JSON step."),
+        case .cancelled = TaskPhase.classifyStopped("Stopped by user.")
+      else { print("FAIL phase classification"); exit(1) }
+      print("PASS pages drawn (dark + light) and icon/phase assertions passed")
       exit(0)
     }
 
@@ -128,6 +139,9 @@
       }
       bar.open(listens: false)
       await shot("empty")
+      bar.listen()
+      await shot("listening")
+      bar.silence()
       bar.typed("Tell Sam I am running late")
       await shot("typed")
       loop.start(goal: "Tell Sam I am running late", granted: ["Mail"], brain: DemoBrain())
@@ -142,7 +156,17 @@
       loop.answer("Sam Lee")
       await wait { !$0.isActive }
       await shot("done")
+      // Capture an honest error/failed state in the bar.
+      loop.start(goal: "Open Ghost", granted: ["Mail"], brain: ErrorDemoBrain())
+      await wait { if case .stopped = $0 { true } else { false } }
+      await shot("error")
       bar.close()
+    }
+
+    private final class ErrorDemoBrain: AgentBrain, @unchecked Sendable {
+      func reply(system: String, user: String) async throws -> (String, tokens: Int) {
+        throw Problem("No installed app is called \"Ghost\".")
+      }
     }
 
     /// `--home-task "SITE|TASK" --key-stdin`: the real window, screen and model. SITE opens from the

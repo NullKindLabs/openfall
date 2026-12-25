@@ -39,6 +39,7 @@ run_step() {
   fi
 }
 
+run_step "00-check-privacy" "$root/scripts/check-privacy.sh"
 run_step "01-openfall-checks" swift run OpenfallChecks
 run_step "02-build-openfall" swift build --product Openfall
 
@@ -65,8 +66,8 @@ speak open "Open"
 speak name "Brave"
 speak more "and search for the weather in Paris"
 speak task "Find the available MacBook Pro configurations"
-speak wake "Hey Openfall, open Notes"
-speak wakehalf "Hey Openfall, open"
+speak wake "Hey Windwake, open Notes"
+speak wakehalf "Hey Windwake, open"
 speak stop "Stop"
 run_step "11-check-agent-ui" "$exe" --check-agent-ui "$log_dir/agent-ui"
 run_step "12-check-bar" "$exe" --check-bar "$spoken"

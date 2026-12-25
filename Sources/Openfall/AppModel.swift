@@ -1,37 +1,16 @@
 import AVFoundation
 import AppKit
 import OpenfallCore
-import Security
 import SwiftUI
 
-/// The OpenCode key in the user's own Keychain, put there only when they press Save.
+/// Compatibility alias while callers migrate to `OpenCodeKeyStore`.
 enum KeyStore {
-  private static var query: [String: Any] {
-    [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: "app.openfall.desktop", kSecAttrAccount as String: "OpenCode key",
-    ]
-  }
-  static func load() -> String? {
-    var query = query
-    query[kSecReturnData as String] = true
-    var result: CFTypeRef?
-    guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-      let data = result as? Data
-    else { return nil }
-    return String(data: data, encoding: .utf8)
-  }
-  static func save(_ key: String) -> Bool {
-    let data = [kSecValueData as String: Data(key.utf8)]
-    let status = SecItemUpdate(query as CFDictionary, data as CFDictionary)
-    if status == errSecSuccess { return true }
-    guard status == errSecItemNotFound else { return false }
-    return SecItemAdd(query.merging(data) { $1 } as CFDictionary, nil) == errSecSuccess
-  }
-  static func remove() { SecItemDelete(query as CFDictionary) }
+  static func load() -> String? { OpenCodeKeyStore.load() }
+  static func save(_ key: String) -> Bool { OpenCodeKeyStore.save(key) }
+  static func remove() { OpenCodeKeyStore.remove() }
 }
 
-/// What the window, the bar and the agent share for as long as Openfall runs.
+/// What the window, the bar and the agent share for as long as Windwake runs.
 @MainActor @Observable final class AppModel {
   /// One request of this session. Kept in memory only.
   struct Activity: Identifiable {
@@ -44,62 +23,72 @@ enum KeyStore {
   }
 
   let agent = AgentController()
-  let bar = QuickBar()
+  var capture: ScreenCaptureController { agent.capture }
+  let speech = LocalSpeechService.shared
+  let bar: QuickBar
   let visited = BrowserHistory()
+  let providers = ProviderController()
   private(set) var activity: [Activity] = []
   var settingsPage = SettingsPage.general
+  @ObservationIgnored private var hasStarted = false
+  @ObservationIgnored private var openSettingsHandler: (id: UUID, action: @MainActor () -> Void)?
 
-  /// What still keeps Openfall from working, the most important first.
+  /// What still keeps Windwake from working, the most important first.
   enum Missing: Identifiable {
-    case key, control, hex, microphone
+    case key, control, speech, microphone
     var id: Self { self }
     var title: String {
       switch self {
-      case .key: "OpenCode key"
+      case .key: "AI provider"
       case .control: "Accessibility"
-      case .hex: "Hex"
+      case .speech: "Local speech"
       case .microphone: "Microphone"
       }
     }
     var detail: String {
       switch self {
-      case .key: "Needed for longer tasks. Opening apps and sites works without one."
-      case .control: "Lets Openfall read and use your apps."
-      case .hex: "A free app that turns your speech into text on this Mac. You can type without it."
+      case .key:
+        "Needed for longer tasks. Add an OpenCode key or connect ChatGPT. Opening apps and sites works without one."
+      case .control: "Lets Windwake read and use your apps."
+      case .speech:
+        "On-device speech recognition isn’t ready yet. Set it up in Voice settings; typing works without it."
       case .microphone: "Used only while the bar listens."
       }
     }
     var button: String {
       switch self {
-      case .key: "Add key"
+      case .key, .speech: "Set up"
       case .control, .microphone: "Allow"
-      case .hex: "Get Hex"
       }
     }
   }
   var missing: [Missing] {
     var result: [Missing] = []
-    if key.isEmpty { result.append(.key) }
+    if !providers.hasActiveCredential || providers.missingPreviousModelID != nil
+      || providers.selectedModel == nil
+    {
+      result.append(.key)
+    }
     if !canControl { result.append(.control) }
-    if !Self.hasTranscriber { result.append(.hex) } else if microphone != .authorized { result.append(.microphone) }
+    if !speech.isReady { result.append(.speech) } else if microphone != .authorized { result.append(.microphone) }
     return result
   }
   private(set) var tokens = 0
   @ObservationIgnored private var countedTokens = 0
 
-  var key = "" { didSet { if key != oldValue { connection = nil } } }
-  private var savedKey: String?
-  var isKeySaved: Bool { savedKey != nil && savedKey == key }
-  var hasSavedKey: Bool { savedKey != nil }
+  var key: String {
+    get { providers.key }
+    set { providers.key = newValue }
+  }
+  var isKeySaved: Bool { providers.isKeySaved }
+  var hasSavedKey: Bool { providers.hasSavedKey }
   var provider: Provider {
-    didSet {
-      UserDefaults.standard.set(provider.rawValue, forKey: "provider")
-      connection = nil
-    }
+    get { providers.provider }
+    set { providers.provider = newValue }
   }
   /// The result of the last connection test.
-  private(set) var connection: (isGood: Bool, text: String)?
-  private(set) var isTesting = false
+  var connection: (isGood: Bool, text: String)? { providers.connection }
+  var isTesting: Bool { providers.isTesting }
 
   var approvals: Approvals {
     didSet {
@@ -110,30 +99,48 @@ enum KeyStore {
 
   private(set) var canControl = AXIsProcessTrusted()
   private(set) var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
-  static let hasTranscriber = FileManager.default.isExecutableFile(
-    atPath: "/Applications/Hex.app/Contents/MacOS/hex")
 
   init() {
+    bar = QuickBar(speech: speech)
     let defaults = UserDefaults.standard
-    provider = defaults.string(forKey: "provider").flatMap(Provider.init) ?? .go
     approvals = Approvals(
       everyday: defaults.bool(forKey: "asksEveryday"),
       serious: defaults.object(forKey: "asksSerious") as? Bool ?? true)
   }
 
-  /// Call once, when the window is there.
-  func start() {
-    if CommandLine.arguments.contains("--key-stdin") {
-      key = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      FileHandle.standardInput.closeFile()
-      FileHandle.standardError.write(
-        Data((key.isEmpty ? "Missing key\n" : "Session key loaded\n").utf8))
-    } else {
-      key = ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? ""
+  /// Registers SwiftUI's `openSettings` action while `HomeWindow` is mounted.
+  func setOpenSettingsHandler(id: UUID, _ action: (@MainActor () -> Void)?) {
+    if let action {
+      openSettingsHandler = (id, action)
+    } else if openSettingsHandler?.id == id {
+      openSettingsHandler = nil
     }
-    savedKey = KeyStore.load()
-    if key.isEmpty, let savedKey { key = savedKey }
+  }
+
+  /// Opens the Settings window on `page`, falling back to AppKit before `HomeWindow` appears.
+  func openSettings(page: SettingsPage) {
+    settingsPage = page
+    NSApp.activate()
+    if let openSettingsHandler {
+      openSettingsHandler.action()
+    } else {
+      _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+    }
+  }
+
+  /// Starts app-wide services, global shortcuts, and bar/settings hooks once.
+  func start() {
+    guard !hasStarted else { return }
+    hasStarted = true
+    providers.onTokensUsed = { [weak self] used in self?.tokens += used }
+    providers.onDisconnectAccount = { [weak self] account in
+      self?.capture.revokeConsent(for: account)
+      self?.agent.stopIfUsing(account: account, reason: "Account disconnected.")
+    }
+    providers.start()
+    capture.currentSelection = { [weak self] in self?.providers.activeSelection }
+    capture.onConsentSheetRequested = { AppDelegate.show() }
+    Task { await speech.refresh() }
 
     AppDelegate.toggleBar = { [bar] in bar.toggle() }
     AppDelegate.keepWindow()
@@ -145,16 +152,57 @@ enum KeyStore {
     agent.loop.approvals = { [weak self] in self?.approvals ?? .all }
     agent.isListening = { [bar] in bar.isAnswering }
     agent.onChange = { [weak self] in self?.changed($0) }
+    agent.onObservationStatus = { [weak self] status in
+      self?.bar.observationStatus = status
+    }
     bar.sites = { [visited] in visited.book }
     bar.onOpen = { [visited] in visited.refresh() }
     bar.isAgentActive = { [agent] in agent.loop.state.isActive }
     bar.answerAgent = { [agent] in agent.loop.answer($0) }
     bar.stopAgent = { [agent] in agent.loop.stop("Stopped by voice.") }
     bar.onInstant = { [weak self] in self?.record($0, .done, $1) }
+    bar.aiSummary = { [weak self] in
+      guard let self else { return "AI · Remote text" }
+      return self.providers.hasActiveCredential
+        ? self.providers.activeSourceLabel
+        : "Local only · No AI provider"
+    }
+    bar.speechSummary = { [weak self] in
+      guard let speech = self?.speech else { return "Speech · Not set up" }
+      if let selected = speech.selectedModel {
+        return "Speech · \(selected.displayName)"
+      }
+      return speech.isReady ? "Speech · On-device" : "Speech · Not set up"
+    }
+    bar.openAISettings = { [weak self] in
+      self?.openSettings(page: .ai)
+    }
+    bar.openSpeechSettings = { [weak self] in
+      self?.openSettings(page: .voice)
+    }
+    bar.openVisualConsent = { [weak self] in
+      guard let self, self.capture.pendingPreviewFrame != nil else { return }
+      self.capture.showsConsentSheet = true
+      AppDelegate.show()
+    }
+    bar.onRetry = { [weak self] request in
+      guard let self else { return }
+      if !self.bar.isOpen, self.bar.panel != nil {
+        self.bar.open(docked: false, listens: false)
+        self.bar.typed(request)
+        self.bar.submit()
+      } else {
+        self.runAgain(request)
+      }
+    }
     bar.startAgent = { [weak self] request, front in
-      guard let self else { return "Openfall is closing." }
+      guard let self else { return "Windwake is closing." }
+      guard let selection = providers.selectionSnapshot() else {
+        return providers.startBlockerMessage() ?? "Configure an AI provider and model in Settings → AI."
+      }
       let problem = agent.start(
-        goal: request, target: front ?? "Finder", key: key, provider: provider, fromBar: true,
+        goal: request, target: front ?? "Finder", selection: selection,
+        credentialProvider: providers.credentialProvider(for: selection), fromBar: true,
         usesTarget: front != nil && BarRoute.meansFrontApp(request), sites: visited.book)
       if problem == nil { record(request, .running, "") }
       return problem
@@ -191,32 +239,12 @@ enum KeyStore {
     }
   }
 
-  // MARK: Key
+  // MARK: Provider Credentials & Connection
 
-  func saveKey() {
-    key = key.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !key.isEmpty else { return }
-    if KeyStore.save(key) { savedKey = key } else { connection = (false, "The Keychain did not accept the key.") }
-  }
-  /// Takes it out of the Keychain; it stays in use until Openfall quits.
-  func forgetKey() {
-    KeyStore.remove()
-    savedKey = nil
-  }
-
-  func testConnection() {
-    guard !isTesting, !key.isEmpty else { return }
-    isTesting = true
-    connection = nil
-    let (key, provider) = (key, provider)
-    Task {
-      defer { isTesting = false }
-      do {
-        tokens += try await Planner.testConnection(key: key, provider: provider) ?? 0
-        if key == self.key, provider == self.provider { connection = (true, "Connected") }
-      } catch { connection = (false, error.localizedDescription) }
-    }
-  }
+  func saveKey() { providers.saveKey() }
+  /// Takes the OpenCode key out of the Keychain; it stays in use until Windwake quits.
+  func forgetKey() { providers.forgetKey() }
+  func testConnection() { providers.testConnection() }
 
   // MARK: Permissions
 
@@ -242,6 +270,7 @@ enum KeyStore {
     if control != canControl { canControl = control }
     let status = AVCaptureDevice.authorizationStatus(for: .audio)
     if status != microphone { microphone = status }
+    capture.checkPermission()
   }
   func allowControl() {
     _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)

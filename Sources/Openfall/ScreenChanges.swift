@@ -2,7 +2,9 @@ import AppKit
 import ApplicationServices
 
 /// Hears when an app says that something on its screen changed, so that nothing has to wait a fixed
-/// time to find out. Apps that say nothing are still read on a timer; see `DesktopWorld.observe`.
+/// time to find out. Observes Accessibility notification metadata only (no pixel capture and no
+/// content logging); the callback discards the element and payload. Apps that say nothing are still
+/// read on a timer; see `DesktopWorld.observe`.
 @MainActor final class ScreenChanges {
   let pid: pid_t
   /// Changes heard so far.

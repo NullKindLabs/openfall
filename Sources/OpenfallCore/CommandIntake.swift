@@ -17,6 +17,14 @@ public struct CommandIntake: Sendable {
 
   private static let stopPhrases: Set<String> = [
     "stop",
+    "stop windwake",
+    "stop wind wake",
+    "stop openfall",
+    "stop open fall",
+    "windwake stop",
+    "wind wake stop",
+    "openfall stop",
+    "open fall stop",
     "cancel",
     "never mind",
     "cancel that",
@@ -106,7 +114,7 @@ public struct CommandIntake: Sendable {
 
     // Voice approvals are never treated as consent.
     if Self.approvalPhrases.contains(phrase) {
-      return .blocked("Approve actions directly in Openfall; voice approval is not accepted.")
+      return .blocked("Approve actions directly in Windwake; voice approval is not accepted.")
     }
 
     return .preview(CommandLanguage.normalize(text))

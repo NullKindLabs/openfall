@@ -103,15 +103,28 @@ public struct SpeechSegmenter: Sendable {
 }
 
 public enum WakePhrase {
-  /// What follows "Hey Openfall" at the start of a phrase; empty when nothing does, nil without it.
+  /// What follows "Hey Windwake" (or legacy "Hey Openfall") at the start of a phrase;
+  /// empty when nothing does, nil without it.
   public static func command(in text: String) -> String? {
-    let pattern =
-      /^\s*(?:hey|hi|okay|ok|a)?[\s,.!]*open[\s\-]?(?:fall|fault|fold|full)[\s,.!?:]*(.*)$/
+    let windwake =
+      /^\s*(?:hey|hi|okay|ok|a)?[\s,.!]*wind[\s\-]?wake\b[\s,.!?:]*(.*)$/
       .ignoresCase()
-    let bare = /^\s*open[\s\-](?:fault|fold|full)\b/.ignoresCase()
-    // "Open Fall" alone is a likely hearing of the name; the looser ones need the greeting.
-    if text.firstMatch(of: bare) != nil { return nil }
-    guard let match = text.wholeMatch(of: pattern) else { return nil }
+    let windwakeLoose =
+      /^\s*(?:hey|hi|okay|ok)[\s,.!]+(?:wind[\s\-]?(?:wait|way|wave|weight)|win[\s\-]?wake)\b[\s,.!?:]*(.*)$/
+      .ignoresCase()
+    let openfall =
+      /^\s*(?:hey|hi|okay|ok|a)?[\s,.!]*open[\s\-]?(?:fall|fault|fold|full)\b[\s,.!?:]*(.*)$/
+      .ignoresCase()
+    let openfallBare = /^\s*open[\s\-](?:fault|fold|full)\b/.ignoresCase()
+    if let match = text.wholeMatch(of: windwake) {
+      return String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if let match = text.wholeMatch(of: windwakeLoose) {
+      return String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    // "Open Fall" alone is a likely hearing of the legacy name; the looser ones need the greeting.
+    if text.firstMatch(of: openfallBare) != nil { return nil }
+    guard let match = text.wholeMatch(of: openfall) else { return nil }
     return String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 }
@@ -218,8 +231,11 @@ public enum SpokenRequest: Equatable, Sendable {
       .filter { !["please", "okay", "ok", "now", "hey", "the", "you", "can"].contains($0) }
       .joined(separator: " ")
     let named: Set<String> = [
-      "close openfall", "close open fall", "close bar", "close request bar", "hide openfall",
-      "hide open fall", "hide bar", "stop listening", "openfall close", "open fall close",
+      "close windwake", "close wind wake", "hide windwake", "hide wind wake",
+      "windwake close", "wind wake close",
+      "close openfall", "close open fall", "hide openfall", "hide open fall",
+      "openfall close", "open fall close",
+      "close bar", "close request bar", "hide bar", "stop listening",
     ]
     let plain: Set<String> = [
       "close", "close it", "close yourself", "go away", "dismiss", "goodbye", "bye", "bye bye",

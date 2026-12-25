@@ -1,16 +1,21 @@
 @preconcurrency import AVFoundation
+import Foundation
 import OpenfallCore
 
 /// Microphone to phrases. Audio stays in memory until a phrase ends; the phrase is written to a
-/// private temporary file for the local transcriber and deleted right after.
+/// private (0700 dir / 0600 file) temporary WAV for the local Afterquill transcriber and deleted
+/// on every exit path.
 @MainActor @Observable final class MicListener {
   private(set) var isOn = false
   private(set) var isSpeaking = false
   private(set) var level: Float = 0
   private(set) var isTranscribing = false
 
-  @ObservationIgnored var useParakeet = true
+  /// Optional explicit model override; when nil, uses `speech.selectedModelID`.
+  @ObservationIgnored var selectedModelID: String?
+  @ObservationIgnored var language = "auto"
   @ObservationIgnored var onText: ((String) -> Void)?
+  @ObservationIgnored var onTranscript: ((SpeechTranscript) -> Void)?
   @ObservationIgnored var onProblem: ((String) -> Void)?
   /// Something was heard, but no words.
   @ObservationIgnored var onNothing: (() -> Void)?
@@ -19,14 +24,27 @@ import OpenfallCore
   /// The quiet that ends a phrase. Short when later words are added anyway, longer when each phrase
   /// is acted on as it is.
   @ObservationIgnored var pause = 0.8 { didSet { segmenter.pause = pause } }
+
+  @ObservationIgnored private let speech: LocalSpeechService
+  @ObservationIgnored private let injectedTranscriber: (any SpeechTranscribing)?
   @ObservationIgnored private var kept: [Float] = []
   @ObservationIgnored private var waiting: [Float] = []
   @ObservationIgnored private var generation = 0
+  @ObservationIgnored private var transcriptionTask: Task<Void, Never>?
+  @ObservationIgnored private var transcriptionToken = UUID()
   @ObservationIgnored private var engine: AVAudioEngine?
   @ObservationIgnored private var pump: Task<Void, Never>?
   @ObservationIgnored private var segmenter = SpeechSegmenter()
   @ObservationIgnored private var session = 0
   @ObservationIgnored private var changes: (any NSObjectProtocol)?
+
+  init(
+    speech: LocalSpeechService? = nil,
+    transcriber: (any SpeechTranscribing)? = nil
+  ) {
+    self.speech = speech ?? .shared
+    self.injectedTranscriber = transcriber
+  }
 
   func start() {
     guard !isOn else { return }
@@ -39,7 +57,7 @@ import OpenfallCore
       guard session == id, isOn else { return }
       guard granted else {
         stop()
-        onProblem?("Allow the microphone for Openfall in System Settings → Privacy & Security.")
+        onProblem?("Allow the microphone for Windwake in System Settings → Privacy & Security.")
         return
       }
       do { try open(id) } catch {
@@ -53,7 +71,6 @@ import OpenfallCore
     session += 1
     isOn = false
     isSpeaking = false
-    isTranscribing = false
     level = 0
     forget()
     close()
@@ -159,11 +176,15 @@ import OpenfallCore
     }
   }
 
-  /// Forgets what was said, so that the next phrase begins a new request.
+  /// Forgets what was said, cancels any in-flight transcription worker, and starts a fresh turn.
   func forget() {
     kept = []
     waiting = []
     generation += 1
+    transcriptionToken = UUID()
+    transcriptionTask?.cancel()
+    transcriptionTask = nil
+    isTranscribing = false
   }
 
   /// Phrases build on each other until `forget`: after a pause the whole request is transcribed
@@ -173,44 +194,97 @@ import OpenfallCore
     guard !isTranscribing else { return }
     isTranscribing = true
     let id = session
-    Task {
-      while session == id, !waiting.isEmpty {
-        let turn = generation
-        let audio = Array((kept + waiting).suffix(SpeechSegmenter.sampleRate * 60))
-        waiting = []
-        let (text, problem) = await Self.text(of: audio, parakeet: useParakeet)
-        guard session == id else { return }
-        guard turn == generation else { continue }
-        if let text {
-          kept = audio
-          // More was said meanwhile: only the whole of it counts.
-          if waiting.isEmpty || !joinsPhrases { onText?(text) }
-          // The name may just have opened the bar; then this phrase is the start of a request.
-          if !joinsPhrases { kept = [] }
-        } else if let problem {
-          onProblem?(problem)
-        } else {
-          onNothing?()
+    let token = UUID()
+    transcriptionToken = token
+    let task = Task { [weak self] in
+      guard let self else { return }
+      defer {
+        if self.session == id, self.transcriptionToken == token {
+          self.transcriptionTask = nil
+          self.isTranscribing = false
         }
       }
-      if session == id { isTranscribing = false }
+      while self.session == id, self.transcriptionToken == token, !Task.isCancelled,
+        !self.waiting.isEmpty
+      {
+        let turn = self.generation
+        let audio = Array((self.kept + self.waiting).suffix(SpeechSegmenter.sampleRate * 60))
+        self.waiting = []
+        let outcome = await self.runTranscription(of: audio)
+        guard self.session == id, self.transcriptionToken == token, !Task.isCancelled else {
+          return
+        }
+        guard turn == self.generation else { continue }
+        switch outcome {
+        case .success(let transcript):
+          let text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+          guard !text.isEmpty else {
+            self.onNothing?()
+            continue
+          }
+          self.kept = audio
+          self.onTranscript?(transcript)
+          // More was said meanwhile: only the whole of it counts.
+          if self.waiting.isEmpty || !self.joinsPhrases { self.onText?(text) }
+          // The name may just have opened the bar; then this phrase is the start of a request.
+          if !self.joinsPhrases { self.kept = [] }
+        case .noSpeech, .cancelled:
+          if case .noSpeech = outcome { self.onNothing?() }
+        case .failure(let message):
+          self.onProblem?(message)
+        }
+      }
     }
+    transcriptionTask = task
   }
 
-  private static func text(of audio: [Float], parakeet: Bool) async -> (String?, String?) {
-    let folder = FileManager.default.temporaryDirectory
-      .appendingPathComponent("OpenfallVoice-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: folder) }
+  private enum PhraseOutcome: Sendable {
+    case success(SpeechTranscript)
+    case noSpeech
+    case cancelled
+    case failure(String)
+  }
+
+  private func runTranscription(of audio: [Float]) async -> PhraseOutcome {
+    let folder: URL
+    let file: URL
     do {
-      try FileManager.default.createDirectory(
-        at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-      let file = folder.appendingPathComponent("phrase.wav")
-      try SpeechSegmenter.wav(audio).write(to: file, options: [.withoutOverwriting])
-      let text = try await HexTranscriber.transcribe(file, useParakeet: parakeet)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      return (text.isEmpty ? nil : text, nil)
-    } catch HexTranscriberError.noSpeech {
-      return (nil, nil)
-    } catch { return (nil, error.localizedDescription) }
+      folder = try SpeechTempFiles.createPrivateDirectory(prefix: "WindwakeVoice")
+      let wavData = SpeechSegmenter.wav(audio)
+      file = try SpeechTempFiles.writePrivateWAV(wavData, in: folder, name: "phrase.wav")
+      try SpeechWAVValidator.validateFile(at: file)
+    } catch {
+      return .failure(error.localizedDescription)
+    }
+    defer { SpeechTempFiles.removeIfPresent(folder) }
+
+    do {
+      let transcript: SpeechTranscript
+      if let injectedTranscriber {
+        let modelID = selectedModelID ?? speech.selectedModelID ?? LocalSpeechService.defaultModelID
+        transcript = try await injectedTranscriber.transcribe(
+          wavURL: file,
+          modelID: modelID,
+          language: language,
+          timeout: .seconds(180)
+        )
+      } else {
+        transcript = try await speech.transcribe(
+          file,
+          language: language,
+          modelID: selectedModelID
+        )
+      }
+      if Task.isCancelled { return .cancelled }
+      return .success(transcript)
+    } catch is CancellationError {
+      return .cancelled
+    } catch SpeechError.cancelled {
+      return .cancelled
+    } catch SpeechError.noSpeech {
+      return .noSpeech
+    } catch {
+      return .failure(error.localizedDescription)
+    }
   }
 }

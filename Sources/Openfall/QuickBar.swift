@@ -3,9 +3,9 @@ import Carbon.HIToolbox
 import OpenfallCore
 import SwiftUI
 
-/// The bar that ⌥Space opens over any app, and the ear for "Hey Openfall". Once open it stays, and
-/// keeps listening from one request to the next, until it is told to close or closed by hand. A task
-/// shows in the same place: how it goes, what it asks and what it found.
+/// The compact Windwake Airflow overlay that ⌥Space opens over any app, and the ear for the wake phrase.
+/// Non-activating so it never steals frontmost focus merely to display progress; stays in sync with
+/// `AgentLoop` so there is one state source and no duplicate bars.
 @MainActor @Observable final class QuickBar {
   private(set) var text = ""
   private(set) var message = ""
@@ -14,20 +14,21 @@ import SwiftUI
   @ObservationIgnored private var wantsVoice = true
   /// A spoken request is shown for a moment before it starts, so that a mishearing can be stopped.
   private(set) var isStarting = false
-  /// How long that moment is.
+  /// How long that grace moment is.
   private(set) var startDelay = Duration.zero
   private(set) var hotKeyWorks = false
-  let mic = MicListener()
+  private(set) var lastRequest = ""
+  let mic: MicListener
 
-  /// Hex's Parakeet model hears English only, but best; Whisper knows more languages.
-  var usesParakeet: Bool { didSet { save("usesParakeet", usesParakeet); mic.useParakeet = usesParakeet } }
   var usesHotKey: Bool { didSet { save("quickBarHotKey", usesHotKey); updateHotKey() } }
   var listensForName: Bool { didSet { save("listenForName", listensForName); updateMic() } }
-  /// Waits longer before a spoken request starts, for people who like to think while they talk.
+  /// Waits longer before a spoken request starts.
   var isPatient: Bool { didSet { save("waitsLonger", isPatient); updateMic() } }
 
   /// The task on show, if any.
   @ObservationIgnored var task: AgentLoop?
+  /// Live observation status reported by `DesktopWorld.onStatus`.
+  var observationStatus = ""
 
   /// Starts the agent for a request made over an app; returns why it cannot.
   @ObservationIgnored var startAgent: ((_ goal: String, _ front: String?) -> String?)?
@@ -39,6 +40,13 @@ import SwiftUI
   @ObservationIgnored var onInstant: ((_ request: String, _ result: String) -> Void)?
   /// Called when the bar opens.
   @ObservationIgnored var onOpen: (() -> Void)?
+  /// Optional integration hooks for Workstreams 3 & 5 (wired by `AppModel`).
+  @ObservationIgnored var aiSummary: () -> String = { "AI · Remote text" }
+  @ObservationIgnored var speechSummary: () -> String = { "Speech · On-device" }
+  @ObservationIgnored var openAISettings: (() -> Void)?
+  @ObservationIgnored var openSpeechSettings: (() -> Void)?
+  @ObservationIgnored var openVisualConsent: (() -> Void)?
+  @ObservationIgnored var onRetry: ((String) -> Void)?
   /// Opens an app or address at once. Replaced in checks.
   @ObservationIgnored var perform: (BarRoute, NSRunningApplication?) async throws -> Void = QuickBar.run
 
@@ -55,17 +63,19 @@ import SwiftUI
   private var hasQuestion = false
   @ObservationIgnored var answerAgent: ((String) -> Void)?
   @ObservationIgnored private var wasSpoken = false
-  /// Opened by "Hey Openfall, …": that phrase is the start of the request and must be kept.
+  /// Opened by the wake phrase: that phrase is the start of the request and must be kept.
   @ObservationIgnored private var wasSummoned = false
 
-  init(isCheck: Bool = false) {
+  /// Unified UI phase mapped from this bar and its attached `AgentLoop`.
+  var phase: TaskPhase { TaskPhase.from(bar: self, loop: task) }
+
+  init(isCheck: Bool = false, speech: LocalSpeechService? = nil) {
     self.isCheck = isCheck
+    self.mic = MicListener(speech: speech)
     let defaults = UserDefaults.standard
     usesHotKey = isCheck ? false : defaults.object(forKey: "quickBarHotKey") as? Bool ?? true
     listensForName = isCheck ? false : defaults.bool(forKey: "listenForName")
     isPatient = isCheck ? false : defaults.bool(forKey: "waitsLonger")
-    usesParakeet = isCheck ? true : defaults.object(forKey: "usesParakeet") as? Bool ?? true
-    mic.useParakeet = usesParakeet
     mic.onText = { [weak self] in self?.heard($0) }
     mic.onNothing = { [weak self] in self?.heardNothing() }
     mic.onProblem = { [weak self] in
@@ -137,7 +147,12 @@ import SwiftUI
     wasSpoken = false
     wantsVoice = listens
     onOpen?()
-    if !docked { show() }
+    if docked {
+      // Never allow a stale floating bar while docked in the main window.
+      hidePanel()
+    } else {
+      show()
+    }
     if isAgentActive?() == true { message = Self.working }
     if listens { listen() }
   }
@@ -150,6 +165,7 @@ import SwiftUI
     isDocked = false
     message = ""
     text = ""
+    lastRequest = ""
     opened = nil
     mic.forget()
     updateMic()
@@ -159,6 +175,10 @@ import SwiftUI
   }
 
   private func hidePanel() {
+    if let moves { NotificationCenter.default.removeObserver(moves) }
+    moves = nil
+    if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+    screenObserver = nil
     let old = panel
     panel = nil
     old?.close()
@@ -202,6 +222,18 @@ import SwiftUI
     show(takesKeyboard: false)
   }
 
+  func retryLast() {
+    let req = task?.goal.isEmpty == false ? task!.goal : lastRequest
+    guard !req.isEmpty else { return }
+    if let onRetry {
+      onRetry(req)
+      return
+    }
+    if !isOpen { open(docked: false, listens: false) }
+    typed(req)
+    submit()
+  }
+
   private static let working = "Working… Say “stop” to stop it"
 
   // MARK: Place on screen
@@ -210,20 +242,21 @@ import SwiftUI
   @ObservationIgnored private var anchor = NSPoint.zero
   @ObservationIgnored private var placing = 0
   @ObservationIgnored private var moves: (any NSObjectProtocol)?
+  @ObservationIgnored private var screenObserver: (any NSObjectProtocol)?
 
   /// Something runs or was found, so the bar shows that.
   var showsTask: Bool { task.map { $0.state != .idle } ?? false }
   /// There is a line to type or speak into. While a task runs, there is nothing to add to it.
   var takesRequest: Bool { isOpen && !(showsTask && task?.state.isActive == true) }
-  var width: CGFloat { takesRequest ? 560 : task?.state.isAtWork == true ? 420 : 480 }
+  var width: CGFloat { takesRequest ? 548 : task?.state.isAtWork == true ? 430 : 492 }
 
   private func show(takesKeyboard: Bool = true) {
     if let panel {
       if takesKeyboard { panel.makeKeyAndOrderFront(nil) } else { panel.orderFrontRegardless() }
       return
     }
-    guard let area = NSScreen.main?.visibleFrame else { return }
-    // Low on the screen, where it covers little of the page; it stays where it is dragged to.
+    guard let area = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
+    // Low on the screen where it covers little of the working window; persists where dragged.
     anchor = NSPoint(x: area.midX, y: area.minY + 28)
     if !isCheck, let saved = UserDefaults.standard.string(forKey: "barPlace").map(NSPointFromString),
       NSScreen.screens.contains(where: { $0.visibleFrame.insetBy(dx: 60, dy: 0).contains(saved) })
@@ -231,7 +264,7 @@ import SwiftUI
       anchor = saved
     }
     let panel = KeyPanel(
-      contentRect: NSRect(x: anchor.x - width / 2, y: anchor.y, width: width, height: 88),
+      contentRect: NSRect(x: anchor.x - width / 2, y: anchor.y, width: width, height: 112),
       styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
     panel.title = "Request"
     panel.isFloatingPanel = true
@@ -252,8 +285,24 @@ import SwiftUI
     moves = NotificationCenter.default.addObserver(
       forName: NSWindow.didMoveNotification, object: panel, queue: .main
     ) { [weak self] _ in MainActor.assumeIsolated { self?.moved() } }
+    if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+    screenObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+    ) { [weak self] _ in MainActor.assumeIsolated { self?.clampToAvailableScreen() } }
     self.panel = panel
     if takesKeyboard { panel.makeKeyAndOrderFront(nil) } else { panel.orderFrontRegardless() }
+  }
+
+  /// Keeps the floating overlay reachable if an external display is disconnected or resized.
+  private func clampToAvailableScreen() {
+    guard let panel else { return }
+    let screens = NSScreen.screens
+    guard !screens.isEmpty else { return }
+    let hasScreen = screens.contains { $0.visibleFrame.insetBy(dx: 40, dy: 0).contains(anchor) }
+    if !hasScreen, let main = NSScreen.main ?? screens.first {
+      anchor = NSPoint(x: main.visibleFrame.midX, y: main.visibleFrame.minY + 28)
+    }
+    fit(panel.frame.size)
   }
 
   /// Dragged by hand, not moved by `fit`.
@@ -263,14 +312,12 @@ import SwiftUI
     if !isCheck { UserDefaults.standard.set(NSStringFromPoint(anchor), forKey: "barPlace") }
   }
 
-  /// Fits the panel to what it shows. It is never larger than that: an app is not clicked through
-  /// a window that lies over it, not even through a clear part. When a task begins, the bar falls
-  /// a little and settles into its small size.
+  /// Fits the panel to what it shows. Never larger than its content so clicks pass around it.
   func fit(_ size: CGSize) {
     guard let panel, size.height > 1, size.width > 1 else { return }
     var frame = NSRect(x: anchor.x - size.width / 2, y: anchor.y, width: size.width, height: size.height)
-    if let area = (panel.screen ?? .main)?.visibleFrame {
-      if task?.state.isAtWork == true { frame.origin.y = max(min(anchor.y, area.minY + 10), anchor.y - 18) }
+    if let area = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+      if task?.state.isAtWork == true { frame.origin.y = max(min(anchor.y, area.minY + 10), anchor.y - 16) }
       frame.origin.x = min(max(frame.minX, area.minX + 8), area.maxX - size.width - 8)
       frame.origin.y = max(area.minY, min(frame.minY, area.maxY - size.height - 8))
     }
@@ -282,8 +329,8 @@ import SwiftUI
       return
     }
     NSAnimationContext.runAnimationGroup { context in
-      context.duration = 0.26
-      context.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 1.1, 0.4, 1)
+      context.duration = 0.24
+      context.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 1.08, 0.4, 1)
       panel.animator().setFrame(frame, display: true)
     } completionHandler: { [weak self] in
       MainActor.assumeIsolated { self?.placing -= 1 }
@@ -297,8 +344,6 @@ import SwiftUI
     // During a task every phrase stands alone, so that "stop" is heard after other talk.
     let isBusy = isAgentActive?() == true
     mic.joinsPhrases = isAnswering || (isListening && !isBusy)
-    // Words said after a short pause join the request, so there is no need to wait for them. An
-    // answer or the name is taken as it is and must be whole.
     mic.pause = isPatient || isAnswering ? 0.8 : isBusy ? 0.5 : isListening ? 0.35 : 0.8
     if needed, !mic.isOn, !isCheck { mic.start() }
     if !needed, mic.isOn { mic.stop() }
@@ -339,14 +384,15 @@ import SwiftUI
     switch state {
     case .idle: break
     case .thinking, .acting: message = Self.working
-    case .confirming: message = "Needs your OK"
+    case .confirming: message = "Needs your approval"
     case .asking(let question):
-      hasQuestion = true
+      hasQuestion = (task?.pendingVisualConsentID == nil)
       message = question
     case .finished: message = "Done. What next?"
     case .stopped(let reason): message = reason
     }
     // Words said for one thing never count for the next.
+    if !state.isActive { observationStatus = "" }
     if hasQuestion != hadQuestion || !state.isActive { mic.forget() }
     updateMic()
     if state == .idle, !isOpen { hidePanel() }
@@ -428,7 +474,6 @@ import SwiftUI
     isStarting = true
     countdown = Task { [weak self] in
       try? await Task.sleep(for: delay)
-      // Speaking on holds the start; the words that follow replace this countdown.
       while let self, !Task.isCancelled, self.mic.isSpeaking || self.mic.isTranscribing {
         try? await Task.sleep(for: .milliseconds(20))
       }
@@ -438,13 +483,15 @@ import SwiftUI
     }
   }
 
-  /// The line under the request.
+  /// Honest status line under the request input.
   var hint: String {
     if !message.isEmpty, !mic.isSpeaking { return message }
-    if isStarting, !mic.isSpeaking { return "Starting. Keep talking to add more, or press Esc" }
-    if mic.isTranscribing, !mic.isSpeaking { return "One moment…" }
-    if isListening { return "Listening. Speak or type, and say “close” when you are done" }
-    return text.isEmpty ? "Type what you want done, or click the microphone" : "Press Return to run it"
+    if isStarting, !mic.isSpeaking { return "Starting shortly. Keep speaking to add more, or press Esc." }
+    if mic.isTranscribing, !mic.isSpeaking { return "Transcribing locally on this Mac…" }
+    if isListening { return "Listening on this Mac. Speak or type, and say “close” when done." }
+    return text.isEmpty
+      ? "Local commands work anytime. Type a request or click the microphone."
+      : "Press Return to run it."
   }
 
   // MARK: Typing and starting
@@ -457,7 +504,6 @@ import SwiftUI
     wasSpoken = false
     opened = nil
     pauseStart()
-    // An emptied field gives the microphone its turn again.
     if !value.isEmpty { if isListening { endListening() } } else { listenAgain() }
   }
 
@@ -473,6 +519,7 @@ import SwiftUI
       message = "A task is running. Stop it first."
       return
     }
+    lastRequest = request
     let app = NSWorkspace.shared.frontmostApplication
     let front = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
     let route = route(request)
@@ -568,31 +615,142 @@ extension AgentLoop.State {
   var isAtWork: Bool { self == .thinking || self == .acting }
 }
 
+// MARK: Compact Airflow Overlay View
+
 private struct QuickBarView: View {
   let bar: QuickBar
+  @Environment(\.colorScheme) private var colorScheme
+
+  private var phase: TaskPhase { bar.phase }
+  private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 26, style: .continuous) }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      if bar.showsTask, let task = bar.task {
-        AgentCard(loop: task, isCard: false, isListening: { bar.isAnswering })
-        if bar.takesRequest { Rectangle().fill(Look.line).frame(height: 1) }
+    VStack(alignment: .leading, spacing: 0) {
+      overlayHeader
+        .padding(.horizontal, 18)
+        .padding(.top, 12)
+        .padding(.bottom, phase.isMicLive && !bar.showsTask ? 0 : 8)
+
+      if phase.isMicLive && !bar.showsTask {
+        AirflowRibbon(isLive: true, level: bar.mic.level, height: 38, compact: true)
+          .padding(.horizontal, 2)
+      } else if phase.showsProgressLine && !bar.showsTask {
+        let grace: Duration? = {
+          if case .preparing(let g) = phase { return g }
+          return nil
+        }()
+        AirflowProgressLine(grace: grace, height: 2.5)
+          .padding(.horizontal, 18)
+          .padding(.bottom, 10)
       }
-      if bar.takesRequest || !bar.showsTask { RequestLine(bar: bar) }
+
+      VStack(alignment: .leading, spacing: 14) {
+        if bar.showsTask, let task = bar.task {
+          AgentCard(
+            loop: task,
+            isCard: false,
+            isListening: { bar.isAnswering },
+            observationStatus: { bar.observationStatus },
+            onRetry: { bar.retryLast() },
+            onReviewVisualConsent: { bar.openVisualConsent?() })
+          if bar.takesRequest { Rectangle().fill(Look.line).frame(height: 1) }
+        }
+        if bar.takesRequest || !bar.showsTask { RequestLine(bar: bar) }
+      }
+      .padding(.horizontal, 18)
+      .padding(.bottom, 13)
+
+      overlayFooter
+        .padding(.horizontal, 18)
+        .padding(.vertical, 9)
+        .background(Look.fill.opacity(0.45))
+        .overlay(alignment: .top) { Rectangle().fill(Look.line).frame(height: 1) }
     }
-    .padding(.horizontal, 20)
-    .padding(.vertical, 16)
     .frame(width: bar.width)
     .fixedSize(horizontal: false, vertical: true)
     .onGeometryChange(for: CGSize.self) { $0.size } action: { bar.fit($0) }
-    // The panel grows and shrinks around what it shows, held at the lower edge.
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-    .background(Look.ground.opacity(0.82), in: shape)
+    .background {
+      shape.fill(Look.ground.opacity(colorScheme == .dark ? 0.88 : 0.86))
+    }
     .glassEffect(.regular, in: shape)
+    .overlay {
+      shape.strokeBorder(
+        LinearGradient(
+          colors: [Look.surfaceHighlight, Look.surfaceStroke],
+          startPoint: .top,
+          endPoint: .bottom),
+        lineWidth: 1)
+    }
     .clipShape(shape)
     .tint(Look.falls)
   }
 
-  private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 26, style: .continuous) }
+  private var overlayHeader: some View {
+    HStack(spacing: 8) {
+      WindwakeIcon(size: 19)
+      Text("Windwake")
+        .font(Look.ours(12.5, .semibold))
+        .foregroundStyle(Look.ink)
+        .tracking(-0.2)
+      Spacer(minLength: 8)
+      StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: phase != .idle)
+      if bar.isOpen {
+        Button { bar.close() } label: { Image(systemName: "xmark") }
+          .buttonStyle(SymbolButton())
+          .accessibilityLabel("Close overlay")
+          .help("Close (⌥Space)")
+      }
+    }
+  }
+
+  private var overlayFooter: some View {
+    HStack(spacing: 10) {
+      if let openAI = bar.openAISettings {
+        Button(action: openAI) {
+          Label(bar.aiSummary(), systemImage: "sparkle")
+            .font(Look.ours(11, .medium))
+            .foregroundStyle(Look.quiet)
+            .lineLimit(1)
+        }
+        .buttonStyle(.plain)
+        .help("Open AI provider and model settings")
+      } else {
+        Text(bar.aiSummary())
+          .font(Look.ours(11, .medium))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(1)
+      }
+      Text("·").foregroundStyle(Look.quiet.opacity(0.45))
+      if let openSpeech = bar.openSpeechSettings {
+        Button(action: openSpeech) {
+          Label(bar.speechSummary(), systemImage: "waveform")
+            .font(Look.ours(11, .medium))
+            .foregroundStyle(Look.quiet)
+            .lineLimit(1)
+        }
+        .buttonStyle(.plain)
+        .help("Open local speech settings")
+      } else {
+        Text(bar.speechSummary())
+          .font(Look.ours(11, .medium))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(1)
+      }
+      Spacer(minLength: 6)
+      if bar.usesHotKey {
+        Text("⌥Space")
+          .font(Look.mono(10.5, .medium))
+          .foregroundStyle(Look.quiet)
+      }
+      if phase.isActive || !bar.text.isEmpty {
+        Text("Esc to stop")
+          .font(Look.ours(11, .medium))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(1)
+      }
+    }
+  }
 }
 
 /// Where a request is spoken or typed, in your own type.
@@ -601,55 +759,43 @@ private struct RequestLine: View {
   @FocusState private var isFocused: Bool
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 7) {
+    VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 10) {
         TextField(
           "", text: Binding(get: { bar.text }, set: { bar.typed($0) }),
           prompt: Text("What should I do?").foregroundStyle(Look.quiet)
         )
         .textFieldStyle(.plain)
-        .font(Look.yours(22))
+        .font(Look.yours(20))
         .foregroundStyle(Look.ink)
         .focused($isFocused)
         .onSubmit { bar.submit() }
         .onExitCommand { bar.escape() }
         .accessibilityLabel("Request")
-        MicButton(bar: bar) { bar.isListening ? bar.silence() : bar.listen() }
-        Button { bar.close() } label: { Image(systemName: "xmark") }
-          .buttonStyle(SymbolButton())
-          .accessibilityLabel("Close")
-          .help("Close (⌥Space)")
+        if !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          Button("Run") { bar.submit() }
+            .buttonStyle(WordButton(isMain: true))
+            .accessibilityLabel("Run request")
+            .help("Run request (Return)")
+        }
+        MicButton(bar: bar, size: 34) { bar.isListening ? bar.silence() : bar.listen() }
       }
       Text(bar.hint)
-        .font(Look.ours(12))
+        .font(Look.ours(11.5))
         .foregroundStyle(Look.quiet)
-        .lineLimit(1)
+        .lineLimit(2)
         .help(bar.hint)
-        .overlay(alignment: .bottomLeading) {
-          if bar.isStarting, bar.startDelay > .zero { Countdown(time: bar.startDelay).offset(y: 6) }
-        }
     }
     .task {
-      // Focus asked for before the panel has the keyboard is lost.
-      for _ in 0..<20 where !(bar.panel?.firstResponder is NSText) {
+      // Request focus only while the overlay actively owns the keyboard.
+      for _ in 0..<20 where bar.takesRequest && bar.panel?.isKeyWindow == true
+        && !(bar.panel?.firstResponder is NSText)
+      {
         isFocused = false
         await Task.yield()
         isFocused = true
         try? await Task.sleep(for: .milliseconds(25))
       }
     }
-  }
-}
-
-/// A line that fills while a request can still be called off.
-private struct Countdown: View {
-  let time: Duration
-  @State private var isFull = false
-  var body: some View {
-    Capsule().fill(Look.falls)
-      .frame(width: 120, height: 2)
-      .scaleEffect(x: isFull ? 1 : 0, anchor: .leading)
-      .onAppear { withAnimation(.linear(duration: time / .seconds(1))) { isFull = true } }
-      .accessibilityHidden(true)
   }
 }

@@ -78,6 +78,8 @@ actor AgentScriptedBrain: AgentBrain {
     "terminal": "Terminal",
     "system settings": "System Settings",
     "1password": "1Password",
+    "openfall": "Openfall",
+    "windwake": "Windwake",
   ]
 
   init(app: String = "Brave Browser", page: String = "start") {
@@ -454,7 +456,7 @@ struct AgentTests {
   }
 
   func blockedApps() async throws {
-    let apps = ["Terminal", "System Settings", "1Password"]
+    let apps = ["Terminal", "System Settings", "1Password", "Openfall", "Windwake"]
     let neutral = ScreenState(app: "Notes", window: "Notes", lines: [])
     for app in apps {
       expect(AgentPolicy.isBlocked(app: app))
@@ -470,6 +472,14 @@ struct AgentTests {
         .click(1), on: blockedScreen, goal: "Click Open", granted: [app])
       expect(isRefuse(click))
     }
+    expect(AgentPolicy.isBlocked(app: "  WindWake  "))
+    expect(AgentPolicy.isBlocked(app: "  OpenFall  "))
+    expect(
+      AgentPolicy.appsNamed(in: "open Windwake", installed: ["Windwake", "Openfall", "Notes"])
+        .isEmpty)
+    expect(
+      AgentPolicy.appsNamed(in: "open Openfall", installed: ["Windwake", "Openfall", "Notes"])
+        .isEmpty)
 
     let world = AgentTestWorld()
     let brain = AgentScriptedBrain(replies: [

@@ -6,7 +6,7 @@ import SwiftUI
   @MainActor enum Smoke {
     static var frames: [String: CGRect] = [:]
     static func press(_ label: String) -> Bool {
-      guard let window = NSApp.windows.first(where: { $0.title.hasPrefix("Openfall") }),
+      guard let window = NSApp.windows.first(where: { $0.title.hasPrefix("Windwake") }),
         let view = window.contentView, let rect = frames[label]
       else { return false }
       let point = NSPoint(x: rect.midX, y: view.bounds.height - rect.midY)

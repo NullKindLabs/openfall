@@ -2,12 +2,15 @@ import AppKit
 import OpenfallCore
 import SwiftUI
 
-/// One task: what you asked for, how it goes, and whatever it needs from you right now. The bar and
-/// the window show it as part of themselves; `isCard` gives it a surface of its own.
+/// One task in Windwake's Airflow style: goal, honest state/origin, expandable steps,
+/// structured approval details, question prompt, result, or honest error/cancel with retry.
 struct AgentCard: View {
   let loop: AgentLoop
   var isCard = true
   var isListening: () -> Bool = { false }
+  var observationStatus: () -> String = { "" }
+  var onRetry: (() -> Void)?
+  var onReviewVisualConsent: (() -> Void)?
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var textHeight: CGFloat = 18
@@ -16,107 +19,131 @@ struct AgentCard: View {
   @State private var showsSteps = false
   @FocusState private var isReplying: Bool
 
+  private var phase: TaskPhase { TaskPhase.from(loop: loop) }
+
   var body: some View {
     if loop.state != .idle {
       VStack(alignment: .leading, spacing: 12) {
         header
+        if phase.showsProgressLine {
+          AirflowProgressLine(height: 2.5)
+        }
         if showsSteps, !loop.log.isEmpty { steps }
         detail
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(isCard ? 16 : 0)
+      .padding(isCard ? 18 : 0)
       .background {
-        if isCard { RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Look.ground) }
+        if isCard {
+          let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+          shape.fill(Look.surface.opacity(0.96))
+            .overlay { shape.strokeBorder(Look.surfaceStroke, lineWidth: 1) }
+            .shadow(color: Color.black.opacity(0.24), radius: 18, x: 0, y: 8)
+        }
       }
       .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: loop.state)
-      .onChange(of: loop.goal) { showsSteps = false }
+      .onChange(of: loop.goal) {
+        showsSteps = false
+        reply = ""
+        copied = false
+        textHeight = 18
+      }
       .onChange(of: loop.state) { _, state in
         reply = ""
         copied = false
+        textHeight = 18
         if case .asking = state { isReplying = true } else { isReplying = false }
       }
     }
   }
 
-  // MARK: What was asked, and how it goes
+  // MARK: Header
 
   private var header: some View {
     HStack(alignment: .top, spacing: 12) {
-      VStack(alignment: .leading, spacing: 5) {
+      VStack(alignment: .leading, spacing: 6) {
         Text(loop.goal)
-          .font(Look.yours(16))
+          .font(Look.yours(16.5))
           .foregroundStyle(Look.ink)
           .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
           .help(loop.goal)
-        HStack(spacing: 7) {
-          sign
-          Text(status)
+        HStack(spacing: 8) {
+          StateBadge(phase: phase)
+          Text(statusSubtitle)
             .font(Look.ours(12))
-            .foregroundStyle(statusColor)
+            .foregroundStyle(Look.quiet)
             .lineLimit(1)
             .truncationMode(.middle)
-            .contentTransition(.opacity)
           if !loop.log.isEmpty {
             Button(showsSteps ? "Hide steps" : loop.log.count == 1 ? "1 step" : "\(loop.log.count) steps") {
               showsSteps.toggle()
             }
             .buttonStyle(.plain)
-            .font(Look.ours(12).monospacedDigit())
-            .foregroundStyle(Look.quiet)
-            .underline()
+            .font(Look.ours(11.5, .medium).monospacedDigit())
+            .foregroundStyle(Look.falls)
             .fixedSize()
+            .accessibilityHint("Shows or hides each recorded action for this task.")
           }
         }
-        .accessibilityElement(children: .combine)
       }
       Spacer(minLength: 0)
-      if loop.state.isActive {
-        Button("Stop") { loop.stop() }
+      HStack(spacing: 6) {
+        if loop.state.isActive {
+          Button {
+            loop.stop("Stopped by user.")
+          } label: {
+            Label("Stop", systemImage: "stop.fill")
+          }
           .buttonStyle(WordButton())
           .accessibilityLabel("Stop task")
           .help("Stop (Esc)")
           .testButton("Agent Stop")
-      } else {
-        if case .finished(let answer) = loop.state { copy(answer) }
-        // In the bar and the window the next request takes its place, so one less cross there.
-        if isCard {
-          Button { loop.clear() } label: { Image(systemName: "xmark") }
-            .buttonStyle(SymbolButton())
-            .accessibilityLabel("Dismiss")
-            .help("Dismiss")
-            .testButton("Agent Clear")
+        } else {
+          if case .finished(let answer) = loop.state { copyButton(answer) }
+          if case .stopped = loop.state, let onRetry {
+            Button("Retry", action: onRetry)
+              .buttonStyle(WordButton(isMain: true))
+              .accessibilityLabel("Retry task")
+          }
+          if isCard {
+            Button { loop.clear() } label: { Image(systemName: "xmark") }
+              .buttonStyle(SymbolButton())
+              .accessibilityLabel("Dismiss")
+              .help("Dismiss")
+              .testButton("Agent Clear")
+          }
         }
       }
     }
   }
 
-  private var status: String {
-    switch loop.state {
+  private var statusSubtitle: String {
+    let liveStatus = observationStatus().trimmingCharacters(in: .whitespacesAndNewlines)
+    switch phase {
     case .idle: ""
-    case .thinking: "Thinking"
-    case .acting: loop.log.last?.text ?? "Working"
-    case .confirming: "Needs your OK"
-    case .asking: "Has a question"
-    case .finished: "Done"
-    case .stopped: "Stopped"
-    }
-  }
-  private var statusColor: Color {
-    switch loop.state {
-    case .confirming, .asking: Look.amber
-    case .finished: Look.moss
-    default: Look.quiet
+    case .typing: "Drafting"
+    case .listening: "Microphone live"
+    case .transcribing: "Local processing on this Mac"
+    case .preparing:
+      liveStatus.isEmpty ? "Remote request · waiting for next step" : liveStatus
+    case .acting(let target, let detail):
+      if !liveStatus.isEmpty {
+        liveStatus
+      } else if let target, !detail.lowercased().contains(target.lowercased()) {
+        "\(target) · \(detail)"
+      } else {
+        detail
+      }
+    case .needsApproval: "Paused until you approve or decline"
+    case .needsInput: "Paused until you answer"
+    case .completed: "Result returned"
+    case .cancelled: "No further actions"
+    case .failed: "Action stopped with an error"
     }
   }
 
-  @ViewBuilder private var sign: some View {
-    switch loop.state {
-    case .thinking, .acting: ProgressView().controlSize(.mini).tint(Look.falls)
-    case .confirming, .asking: Image(systemName: "hand.raised").font(Look.ours(11, .medium)).foregroundStyle(Look.amber)
-    case .finished: Image(systemName: "checkmark").font(Look.ours(10.5, .semibold)).foregroundStyle(Look.moss)
-    case .stopped, .idle: EmptyView()
-    }
-  }
+  // MARK: Steps
 
   private var steps: some View {
     ScrollView {
@@ -124,13 +151,15 @@ struct AgentCard: View {
         ForEach(loop.log) { entry in
           HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: Self.symbol(entry.outcome))
-              .font(Look.ours(9.5, .semibold))
+              .font(Look.ours(10, .semibold))
               .foregroundStyle(Self.color(entry.outcome))
-              .frame(width: 12)
+              .frame(width: 13)
             VStack(alignment: .leading, spacing: 2) {
               Text(entry.text).foregroundStyle(Look.ink).lineLimit(2)
               if case .failed(let reason) = entry.outcome {
-                Text(reason).foregroundStyle(Look.quiet).lineLimit(2)
+                Text(reason).foregroundStyle(Look.danger).lineLimit(2)
+              } else if case .declined = entry.outcome {
+                Text("Declined — not performed").foregroundStyle(Look.quiet).lineLimit(1)
               }
             }
           }
@@ -139,29 +168,34 @@ struct AgentCard: View {
           .accessibilityLabel(Self.spoken(entry))
         }
       }
+      .padding(10)
       .frame(maxWidth: .infinity, alignment: .leading)
     }
     .defaultScrollAnchor(.bottom)
     .scrollBounceBehavior(.basedOnSize)
-    .frame(height: min(CGFloat(loop.log.count) * 22 + 8, 140))
+    .frame(height: min(CGFloat(loop.log.count) * 26 + 20, 152))
+    .background(Look.fill.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Look.line, lineWidth: 0.75) }
   }
 
   private static func symbol(_ outcome: AgentLoop.Entry.Outcome) -> String {
     switch outcome {
     case .running: "ellipsis"
     case .done: "checkmark"
-    case .failed: "exclamationmark"
-    case .declined: "minus"
+    case .failed: "exclamationmark.triangle"
+    case .declined: "minus.circle"
     }
   }
+
   private static func color(_ outcome: AgentLoop.Entry.Outcome) -> Color {
     switch outcome {
     case .running: Look.falls
     case .done: Look.moss
-    case .failed: Look.amber
+    case .failed: Look.danger
     case .declined: Look.quiet
     }
   }
+
   private static func spoken(_ entry: AgentLoop.Entry) -> String {
     switch entry.outcome {
     case .running: "Running: \(entry.text)"
@@ -171,73 +205,187 @@ struct AgentCard: View {
     }
   }
 
-  // MARK: What it needs, or found
+  // MARK: Detail
 
   @ViewBuilder private var detail: some View {
     switch loop.state {
-    case .confirming(let step, let reason): confirmation(step, reason)
-    case .asking(let text): question(text)
-    case .finished(let answer): long(answer, Look.ours(14), limit: 260)
+    case .confirming(let step, let reason):
+      confirmation(ApprovalDetails.parse(step: step, reason: reason))
+    case .asking(let text):
+      question(text)
+    case .finished(let answer):
+      long(answer, Look.ours(13.5), limit: 240)
     case .stopped(let reason):
-      Text(reason).font(Look.ours(13)).foregroundStyle(Look.ink).textSelection(.enabled)
-        .fixedSize(horizontal: false, vertical: true)
-    case .idle, .thinking, .acting: EmptyView()
+      let isFailure: Bool = {
+        if case .failed = phase { return true }
+        return false
+      }()
+      HStack(alignment: .top, spacing: 8) {
+        Image(systemName: isFailure ? "exclamationmark.triangle.fill" : "stop.circle")
+          .font(Look.ours(12.5, .semibold))
+          .foregroundStyle(isFailure ? Look.danger : Look.quiet)
+          .padding(.top, 1)
+        Text(reason)
+          .font(Look.ours(13))
+          .foregroundStyle(Look.ink)
+          .textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .padding(11)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        (isFailure ? Look.danger : Look.ink).opacity(0.06),
+        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+          .strokeBorder((isFailure ? Look.danger : Look.ink).opacity(0.18), lineWidth: 0.75)
+      }
+    case .idle, .thinking, .acting:
+      EmptyView()
     }
   }
 
-  private func confirmation(_ step: String, _ reason: String) -> some View {
-    VStack(alignment: .leading, spacing: 12) {
-      VStack(alignment: .leading, spacing: 4) {
-        long(step, Look.ours(14, .medium), limit: 96)
-        Text(reason).font(Look.ours(12)).foregroundStyle(Look.quiet)
-          .fixedSize(horizontal: false, vertical: true)
+  private func confirmation(_ details: ApprovalDetails) -> some View {
+    VStack(alignment: .leading, spacing: 11) {
+      VStack(alignment: .leading, spacing: 7) {
+        approvalRow("Action", details.action, isPrimary: true)
+        if let destination = details.destination {
+          approvalRow("Destination", destination, isPrimary: false)
+        }
+        if let payload = details.payload, !payload.isEmpty {
+          VStack(alignment: .leading, spacing: 3) {
+            Text("Payload")
+              .font(Look.ours(11, .semibold))
+              .foregroundStyle(Look.quiet)
+            long(payload, Look.mono(12, .regular), limit: 76)
+              .padding(.horizontal, 9)
+              .padding(.vertical, 6)
+              .background(Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          }
+        }
+        if !details.reason.isEmpty {
+          Text(details.reason)
+            .font(Look.ours(12))
+            .foregroundStyle(Look.quiet)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 2)
+        }
       }
+      .padding(12)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(Look.amber.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .strokeBorder(Look.amber.opacity(0.28), lineWidth: 0.9)
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel(approvalSpokenLabel(details))
+
       HStack(spacing: 8) {
-        Spacer(minLength: 0)
-        Button("Don’t allow") { loop.respond(false) }
-          .buttonStyle(WordButton())
-          .testButton("Agent Decline")
-        Button("Allow") { loop.respond(true) }
-          .buttonStyle(WordButton(isMain: true))
-          .testButton("Agent Allow")
+        Text("Nothing runs until you choose")
+          .font(Look.ours(11))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(1)
+        Spacer(minLength: 6)
+        Button("Don’t allow") {
+          guard case .confirming = loop.state else { return }
+          loop.respond(false)
+        }
+        .buttonStyle(WordButton())
+        .accessibilityHint("Declines this proposed action without performing it.")
+        .testButton("Agent Decline")
+        Button("Allow once") {
+          guard case .confirming = loop.state else { return }
+          loop.respond(true)
+        }
+        .buttonStyle(WordButton(isMain: true))
+        .accessibilityHint("Performs only this proposed step once.")
+        .testButton("Agent Allow")
       }
     }
+  }
+
+  private func approvalRow(_ label: String, _ value: String, isPrimary: Bool) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 10) {
+      Text(label)
+        .font(Look.ours(11, .semibold))
+        .foregroundStyle(Look.quiet)
+        .frame(width: 72, alignment: .leading)
+      Text(value)
+        .font(Look.ours(isPrimary ? 13.5 : 12.5, isPrimary ? .semibold : .medium))
+        .foregroundStyle(Look.ink)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  private func approvalSpokenLabel(_ details: ApprovalDetails) -> String {
+    var parts = ["Approval needed.", "Action: \(details.action)."]
+    if let destination = details.destination { parts.append("Destination: \(destination).") }
+    if let payload = details.payload { parts.append("Payload: \(payload).") }
+    if !details.reason.isEmpty { parts.append(details.reason) }
+    return parts.joined(separator: " ")
   }
 
   private func question(_ text: String) -> some View {
-    VStack(alignment: .leading, spacing: 10) {
-      long(text, Look.ours(14, .medium), limit: 120)
-      HStack(spacing: 8) {
-        TextField(
-          "Your answer", text: $reply,
-          prompt: Text(isListening() ? "Say or type your answer" : "Type your answer").foregroundStyle(Look.quiet))
-          .textFieldStyle(.plain)
-          .font(Look.yours(14))
-          .foregroundStyle(Look.ink)
-          .focused($isReplying)
-          .onSubmit(answer)
-          .padding(.horizontal, 12)
-          .frame(height: 30)
-          .background(Look.fill, in: Capsule())
-          .overlay { Capsule().strokeBorder(isReplying ? Look.falls : .clear, lineWidth: 1.5) }
-          .onAppear { isReplying = true }
-        Button("Answer", action: answer)
+    if let consentID = loop.pendingVisualConsentID {
+      VStack(alignment: .leading, spacing: 10) {
+        long(text, Look.ours(14, .medium), limit: 120)
+        HStack(spacing: 8) {
+          Text("Typed replies cannot approve image upload")
+            .font(Look.ours(11))
+            .foregroundStyle(Look.quiet)
+            .lineLimit(1)
+          Spacer(minLength: 6)
+          if let onReviewVisualConsent {
+            Button("Review preview…", action: onReviewVisualConsent)
+              .buttonStyle(WordButton())
+          }
+          Button("Continue AX only") {
+            _ = loop.resolveVisualConsent(id: consentID, approved: false)
+          }
           .buttonStyle(WordButton(isMain: true))
-          .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-          .testButton("Agent Reply")
+          .accessibilityHint("Declines sending the captured image and continues with Accessibility only.")
+        }
+      }
+    } else {
+      VStack(alignment: .leading, spacing: 10) {
+        long(text, Look.ours(14, .medium), limit: 120)
+        HStack(spacing: 8) {
+          TextField(
+            "Your answer", text: $reply,
+            prompt: Text(isListening() ? "Say or type your answer" : "Type your answer")
+              .foregroundStyle(Look.quiet))
+            .textFieldStyle(.plain)
+            .font(Look.yours(14, .regular))
+            .foregroundStyle(Look.ink)
+            .focused($isReplying)
+            .onSubmit(answer)
+            .padding(.horizontal, 13)
+            .frame(height: 32)
+            .background(Look.fill, in: Capsule())
+            .overlay { Capsule().strokeBorder(isReplying ? Look.falls : Look.line, lineWidth: isReplying ? 1.5 : 0.85) }
+            .onAppear { isReplying = true }
+            .accessibilityLabel("Answer to question")
+          Button("Answer", action: answer)
+            .buttonStyle(WordButton(isMain: true))
+            .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .testButton("Agent Reply")
+        }
       }
     }
   }
 
   private func answer() {
     let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, case .asking = loop.state else { return }
+    guard !text.isEmpty, case .asking = loop.state, loop.pendingVisualConsentID == nil else { return }
     reply = ""
     loop.answer(text)
   }
 
-  private func copy(_ text: String) -> some View {
+  private func copyButton(_ text: String) -> some View {
     Button(copied ? "Copied" : "Copy") {
+      guard case .finished = loop.state else { return }
       NSPasteboard.general.clearContents()
       NSPasteboard.general.setString(text, forType: .string)
       copied = true
@@ -246,7 +394,6 @@ struct AgentCard: View {
     .accessibilityLabel(copied ? "Answer copied" : "Copy answer")
   }
 
-  /// Text as high as it needs to be, which scrolls beyond `limit`.
   private func long(_ text: String, _ font: Font, limit: CGFloat) -> some View {
     ScrollView {
       Text(text)

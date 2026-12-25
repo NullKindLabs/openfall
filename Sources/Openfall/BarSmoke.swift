@@ -146,9 +146,29 @@
           .write(to: directory.appendingPathComponent(name + ".png"))
       }
 
+      let selfApps: [(String, String, String)] = [
+        ("/Applications/Windwake.app", "Other", "com.example.other"),
+        ("/Applications/Other.app", "Windwake", "com.example.other"),
+        ("/Applications/windwake.app", "other", "com.example.other"),
+        ("/Applications/Openfall.app", "Other", "com.example.other"),
+        ("/Applications/Other.app", "Openfall", "com.example.other"),
+        ("/Applications/Other.app", "Other", "app.openfall.desktop"),
+        ("/Applications/Other.app", "Other", "APP.OPENFALL.DESKTOP"),
+      ]
+      for (path, name, bundleID) in selfApps {
+        guard InstalledApps.isOpenfall(url: URL(fileURLWithPath: path), name: name, bundleID: bundleID)
+        else { fail("InstalledApps did not block \(path) / \(name) / \(bundleID)") }
+      }
+      guard !InstalledApps.isOpenfall(
+        url: URL(fileURLWithPath: "/Applications/Notes.app"), name: "Notes",
+        bundleID: "com.apple.Notes")
+      else { fail("InstalledApps wrongly blocked Notes") }
+
       try? await Task.sleep(for: .milliseconds(900))
       bar.toggle()
-      guard bar.isOpen, bar.isListening else { fail("did not open") }
+      guard bar.isOpen, bar.isListening, bar.phase.isMicLive else { fail("did not open listening") }
+      let firstPanel = bar.panel
+      guard firstPanel != nil else { fail("floating panel missing on open") }
       await picture("listening")
       let spoken = Date()
       await say("brave")
@@ -217,14 +237,27 @@
       bar.submit()
       guard agentRequests == ["write a poem in Notes"], bar.isOpen, bar.isListening else { fail("Return did not run") }
 
-      // The bar follows the task and is ready again after it.
+      // The bar follows the task and is ready again after it; panel instance stays unique.
       isActive = true
       bar.agentChanged(.thinking)
-      guard bar.message.hasPrefix("Working") else { fail("does not show the task") }
+      guard bar.message.hasPrefix("Working"), bar.panel === firstPanel else {
+        fail("does not show the task or created duplicate panel")
+      }
       await picture("working")
       isActive = false
       bar.agentChanged(.finished("ok"))
       guard bar.message.hasPrefix("Done"), bar.isOpen, bar.isListening else { fail("not ready after a task") }
+      // Phase mapping and honest error classification.
+      guard case .failed = TaskPhase.classifyStopped("No installed app is called \"Ghost\"."),
+        case .cancelled = TaskPhase.classifyStopped("Stopped with Esc.")
+      else { fail("stopped vs failed phase classification") }
+      let typedApproval = ApprovalDetails.parse(
+        step: "Type “Hello” in “Message” and press Return",
+        reason: "Return may send this text.")
+      guard typedApproval.action == "Type and press Return",
+        typedApproval.destination == "Message",
+        typedApproval.payload == "Hello"
+      else { fail("approval parsing: \(typedApproval)") }
       // Silenced by hand, it stays silent through the next request.
       bar.silence()
       bar.typed("what is 10% of 50")
@@ -240,6 +273,14 @@
       await picture("result")
       bar.heard("Okay, close.")
       guard !bar.isOpen, !bar.isListening else { fail("did not close when told") }
+      bar.open()
+      bar.heard("Close Windwake")
+      guard !bar.isOpen, !bar.isListening else { fail("did not close for Close Windwake") }
+      bar.open()
+      bar.heard("Close Openfall")
+      guard !bar.isOpen, !bar.isListening else { fail("did not close for Close Openfall") }
+      bar.heard("Hey Windwake, open Notes")
+      guard !bar.isOpen else { fail("listened for Windwake although it is off") }
       bar.heard("Hey Openfall, open Notes")
       guard !bar.isOpen else { fail("listened for the name although it is off") }
 
@@ -264,6 +305,12 @@
       guard routes.count == 2, stops == 0 else { fail("acted during a task") }
       await say("stop")
       guard await wait(8, { stops == 1 }) else { fail("stop was not heard") }
+      isActive = true
+      bar.heard("Stop Windwake")
+      guard stops == 2, !isActive, bar.isOpen else { fail("Stop Windwake did not stop task") }
+      isActive = true
+      bar.heard("Stop Openfall")
+      guard stops == 3, !isActive, bar.isOpen else { fail("Stop Openfall did not stop task") }
       // A question takes a spoken answer; a silenced microphone stays off.
       if !bar.isOpen { bar.open() }
       await say("task")

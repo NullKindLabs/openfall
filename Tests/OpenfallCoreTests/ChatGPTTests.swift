@@ -1,0 +1,1146 @@
+import Foundation
+#if canImport(FoundationNetworking)
+  import FoundationNetworking
+#endif
+import OpenfallCore
+
+struct FakeSignatureVerifier: IDTokenSignatureVerifier {
+  let shouldPass: Bool
+  func verify(
+    signedData: Data, signature: Data, algorithm: String, keyID: String?, jwksURL: URL?
+  ) async throws {
+    if !shouldPass {
+      throw SIWCError.invalidIDToken("Invalid signature.")
+    }
+  }
+}
+
+/// Captures persistence order relative to outbound token requests.
+final class RecordingPendingRegistrationStore: SIWCPendingRegistrationStore, @unchecked Sendable {
+  private let lock = NSLock()
+  private var byHost: [String: SIWCPendingRegistration] = [:]
+  private(set) var events: [String] = []
+
+  func loadPendingRegistration(hostID: String) -> SIWCPendingRegistration? {
+    lock.lock()
+    defer { lock.unlock() }
+    return byHost[hostID]
+  }
+
+  @discardableResult
+  func savePendingRegistration(_ registration: SIWCPendingRegistration) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    byHost[registration.hostID] = registration
+    events.append("save:\(registration.clientID)")
+    return true
+  }
+
+  func clearPendingRegistration(hostID: String, clientID: String?) {
+    lock.lock()
+    defer { lock.unlock() }
+    if let clientID {
+      guard byHost[hostID]?.clientID == clientID else { return }
+    }
+    byHost.removeValue(forKey: hostID)
+    events.append("clear:\(clientID ?? "*")")
+  }
+}
+
+final class AttemptCounter: @unchecked Sendable {
+  private let lock = NSLock()
+  private var count = 0
+
+  func next() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    count += 1
+    return count
+  }
+
+  var value: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return count
+  }
+}
+
+final class FailingPendingRegistrationStore: SIWCPendingRegistrationStore, @unchecked Sendable {
+  func loadPendingRegistration(hostID: String) -> SIWCPendingRegistration? { nil }
+  @discardableResult func savePendingRegistration(_ registration: SIWCPendingRegistration) -> Bool {
+    false
+  }
+  func clearPendingRegistration(hostID: String, clientID: String?) {}
+}
+
+struct ChatGPTTests {
+  private func queryDict(_ url: URL) -> [String: String] {
+    Dictionary(
+      (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+        .map { ($0.name, $0.value ?? "") },
+      uniquingKeysWith: { first, _ in first }
+    )
+  }
+
+  private func formDict(_ request: URLRequest) -> [String: String] {
+    guard let body = request.httpBody else { return [:] }
+    let text = String(decoding: body, as: UTF8.self)
+    var result: [String: String] = [:]
+    for pair in text.split(separator: "&") {
+      let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+      let key = String(parts[0]).removingPercentEncoding ?? String(parts[0])
+      let value = parts.count == 2
+        ? (String(parts[1]).removingPercentEncoding ?? String(parts[1]))
+        : ""
+      result[key] = value
+    }
+    return result
+  }
+
+  func verifiesPKCEAndSHA256Vectors() {
+    let emptyHex = PKCE.sha256(Data()).map { String(format: "%02x", $0) }.joined()
+    expect(emptyHex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    let abcHex = PKCE.sha256(Data("abc".utf8)).map { String(format: "%02x", $0) }.joined()
+    expect(abcHex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let challenge = PKCE.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    expect(challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    expect(PKCE.constantTimeEqual("abc123", "abc123"))
+    expect(!PKCE.constantTimeEqual("abc123", "abc124"))
+    expect(PKCE.base64URLDecode("abc+def") == nil)
+    expect(PKCE.base64URLDecode("abc=") == nil)
+  }
+
+  func buildsWindwakeAuthorizationURLsAndValidatesStrictCallbacks() throws {
+    let pkce = PKCE.Pair(verifier: "verifier", challenge: "challenge")
+    let redirect = ProviderFixtures.testRedirectURI
+    let hostID = ProviderFixtures.testHostID
+
+    expect(SIWCConfiguration.agentNameHint == "Windwake")
+    expect(ProviderClientIdentity.userAgent == "Windwake/0.2")
+
+    // First-time dynamic registration uses Windwake agent_name_hint and omits hints.
+    let freshURL = try SIWCOAuthFlow.buildAuthorizationURL(
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      pkce: pkce,
+      state: "st-1",
+      nonce: "n-1",
+      redirectURI: redirect,
+      hostID: hostID
+    )
+    let freshItems = queryDict(freshURL)
+    expect(freshItems["client_id"] == "dynamic_agent_client")
+    expect(freshItems["agent_name_hint"] == "Windwake")
+    expect(freshItems["ext_agent_host_id"] == hostID)
+    expect(freshItems["code_challenge_method"] == "S256")
+    expect(freshItems["resource"] == "https://api.openai.com/v1")
+    expect(freshItems["scope"]?.contains("chatgpt.tokens.use.direct") == true)
+    expect(freshItems["scope"]?.contains("resource.invoke") == true)
+    expect(freshItems["scope"]?.contains("offline_access") == true)
+    expect(freshItems["id_token_hint"] == nil)
+    expect(freshItems["login_hint"] == nil)
+    expect(freshItems["prompt"] == nil)
+
+    // Reauthorization reuses issued client_id, omits agent_name_hint, sends encoded hints.
+    let reauthURL = try SIWCOAuthFlow.buildAuthorizationURL(
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      pkce: pkce,
+      state: "st-2",
+      nonce: "n-2",
+      redirectURI: redirect,
+      hostID: hostID,
+      issuedClientID: "oaiapp_issued_123",
+      idTokenHint: "hint-jwt",
+      loginHint: "user@example.com",
+      promptConsent: true
+    )
+    let reauthItems = queryDict(reauthURL)
+    expect(reauthItems["client_id"] == "oaiapp_issued_123")
+    expect(reauthItems["agent_name_hint"] == nil)
+    expect(reauthItems["id_token_hint"] == "hint-jwt")
+    expect(reauthItems["login_hint"] == "user@example.com")
+    expect(
+      URLComponents(url: reauthURL, resolvingAgainstBaseURL: false)?.percentEncodedQuery?.contains(
+        "login_hint=user%40example.com") == true)
+    expect(reauthItems["prompt"] == "consent")
+
+    // Rejects placeholder issuedClientID, bad hostID, non-127.0.0.1 / wrong-path redirects.
+    for badClientID in ["", "dynamic_agent_client", "<ISSUED_CLIENT_ID>", "null", "bad id"] {
+      expect(throws: SIWCError.self) {
+        _ = try SIWCOAuthFlow.buildAuthorizationURL(
+          discovery: ProviderFixtures.validSIWCDiscovery,
+          pkce: pkce, state: "st", nonce: "n", redirectURI: redirect,
+          hostID: hostID, issuedClientID: badClientID)
+      }
+    }
+    for badHostID in ["", "user@example.com", "urn:uuid:not-a-uuid", "plain-host"] {
+      expect(throws: SIWCError.self) {
+        _ = try SIWCOAuthFlow.buildAuthorizationURL(
+          discovery: ProviderFixtures.validSIWCDiscovery,
+          pkce: pkce, state: "st", nonce: "n", redirectURI: redirect, hostID: badHostID)
+      }
+    }
+    for badRedirect in [
+      "https://evil.example/auth/callback",
+      "http://localhost:49152/auth/callback",
+      "http://[::1]:49152/auth/callback",
+      "http://127.0.0.1:49152/callback",
+      "http://127.0.0.1/auth/callback",
+    ] {
+      expect(throws: SIWCError.self) {
+        _ = try SIWCOAuthFlow.buildAuthorizationURL(
+          discovery: ProviderFixtures.validSIWCDiscovery,
+          pkce: pkce, state: "st", nonce: "n",
+          redirectURI: URL(string: badRedirect)!, hostID: hostID)
+      }
+    }
+
+    // Valid first-registration callback decodes '+' in scope and keeps issued client ID.
+    let okFirst = try SIWCOAuthFlow.parseCallback(
+      url: URL(
+        string:
+          "http://127.0.0.1:49152/auth/callback?code=authcode&scope=openid+profile+email+offline_access+resource.invoke+chatgpt.tokens.use.direct&state=expected&client_id=oaiapp_issued_99"
+      )!,
+      expectedState: "expected",
+      expectedRedirectURI: redirect,
+      expectedClientID: nil
+    )
+    expect(okFirst.code == "authcode")
+    expect(okFirst.issuedClientID == "oaiapp_issued_99")
+    expect(
+      okFirst.scope
+        == "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct")
+
+    // Reauth callback omitting client_id retains saved client ID; matching client_id also succeeds.
+    let okOmitted = try SIWCOAuthFlow.parseCallback(
+      url: URL(string: "http://127.0.0.1:49152/auth/callback?code=authcode&state=expected")!,
+      expectedState: "expected",
+      expectedRedirectURI: redirect,
+      expectedClientID: "oaiapp_saved_1"
+    )
+    expect(okOmitted.issuedClientID == "oaiapp_saved_1")
+
+    let okMatched = try SIWCOAuthFlow.parseCallback(
+      url: URL(
+        string:
+          "http://127.0.0.1:49152/auth/callback?code=authcode&state=expected&client_id=oaiapp_saved_1"
+      )!,
+      expectedState: "expected",
+      expectedRedirectURI: redirect,
+      expectedClientID: "oaiapp_saved_1"
+    )
+    expect(okMatched.issuedClientID == "oaiapp_saved_1")
+
+    // Fail closed when scopes are missing or empty.
+    expect(!SIWCOAuthFlow.missingScopes(from: nil).isEmpty)
+    expect(!SIWCOAuthFlow.missingScopes(from: "   ").isEmpty)
+    expect(
+      SIWCOAuthFlow.missingScopes(from: SIWCConfiguration.requiredScopes.joined(separator: " "))
+        .isEmpty)
+
+    // Denied scope rejected.
+    do {
+      _ = try SIWCOAuthFlow.parseCallback(
+        url: URL(
+          string: "http://127.0.0.1:49152/auth/callback?error=invalid_scope&state=expected")!,
+        expectedState: "expected",
+        expectedRedirectURI: redirect,
+        expectedClientID: nil)
+      fatalError("Expected missingRequiredScopes")
+    } catch let error as SIWCError {
+      if case .missingRequiredScopes = error { } else { fatalError("Unexpected: \(error)") }
+    }
+
+    // error + wrong state fails on state validation first.
+    do {
+      _ = try SIWCOAuthFlow.parseCallback(
+        url: URL(
+          string: "http://127.0.0.1:49152/auth/callback?error=access_denied&state=wrong")!,
+        expectedState: "expected",
+        expectedRedirectURI: redirect,
+        expectedClientID: nil)
+      fatalError("Expected invalidState")
+    } catch let error as SIWCError {
+      expect(error == .invalidState)
+    }
+
+    // Negative cases: missing ID, placeholders, duplicates, mismatch, wrong URI, empty error, encoded dup key.
+    let badFirstCallbacks: [String] = [
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=wrong&client_id=oaiapp_1",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=dynamic_agent_client",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=DYNAMIC_AGENT_CLIENT",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=%3CISSUED_CLIENT_ID%3E",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=placeholder",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_1&client_id=oaiapp_2",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_1&client_id=oaiapp_1",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_1&client%5Fid=oaiapp_1",
+      "http://127.0.0.1:49152/auth/callback?code=c1&code=c2&state=expected&client_id=oaiapp_1",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&state=other&client_id=oaiapp_1",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_1&error=",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_1&error=access_denied",
+      "http://127.0.0.1:49152/auth/callback?state=expected&client_id=oaiapp_1",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_1#frag",
+      "http://127.0.0.1:49153/auth/callback?code=c1&state=expected&client_id=oaiapp_1",
+      "http://localhost:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_1",
+      "http://127.0.0.1:49152/callback?code=c1&state=expected&client_id=oaiapp_1",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_1&foo=1&foo=2",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_1&",
+    ]
+    for raw in badFirstCallbacks {
+      expect(throws: SIWCError.self) {
+        _ = try SIWCOAuthFlow.parseCallback(
+          url: URL(string: raw)!,
+          expectedState: "expected",
+          expectedRedirectURI: redirect,
+          expectedClientID: nil)
+      }
+    }
+
+    // Reauth rejects mismatched, empty, and placeholder client IDs.
+    do {
+      _ = try SIWCOAuthFlow.parseCallback(
+        url: URL(
+          string:
+            "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_other")!,
+        expectedState: "expected",
+        expectedRedirectURI: redirect,
+        expectedClientID: "oaiapp_saved_1")
+      fatalError("Expected clientIDMismatch")
+    } catch let error as SIWCError {
+      expect(error == .clientIDMismatch)
+    }
+    for badReauth in [
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=dynamic_agent_client",
+    ] {
+      expect(throws: SIWCError.self) {
+        _ = try SIWCOAuthFlow.parseCallback(
+          url: URL(string: badReauth)!,
+          expectedState: "expected",
+          expectedRedirectURI: redirect,
+          expectedClientID: "oaiapp_saved_1")
+      }
+    }
+  }
+
+  func invalidCallbacksMakeZeroTokenRequestsAndPersistBeforeExchange() async throws {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let redirect = ProviderFixtures.testRedirectURI
+    let hostID = ProviderFixtures.testHostID
+
+    // 1. Invalid callbacks send ZERO token requests and do NOT persist pending registrations.
+    let noCallTransport = FakeHTTPTransport(responses: [])
+    let noCallPending = RecordingPendingRegistrationStore()
+    let noCallStore = InMemorySIWCCredentialStore()
+    let noCallManager = SIWCTokenManager(
+      transport: noCallTransport,
+      credentialStore: noCallStore,
+      pendingRegistrationStore: noCallPending,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    let existing = SIWCProfile(
+      id: SIWCProfile.makeProfileID(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_existing", subject: "user-1"),
+      subject: "user-1",
+      clientID: "oaiapp_existing",
+      hostID: hostID,
+      displayName: "Existing",
+      email: "a@example.com",
+      planType: "plus",
+      grantedScopes: SIWCConfiguration.requiredScopes
+    )
+    for badURL in [
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=dynamic_agent_client",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_1&client_id=oaiapp_2",
+      "http://127.0.0.1:49152/auth/callback?error=access_denied&state=expected&code=c1&client_id=oaiapp_1",
+      "http://127.0.0.1:49152/auth/callback?code=c1&state=wrong&client_id=oaiapp_1",
+    ] {
+      do {
+        _ = try await noCallManager.completeSignIn(
+          callbackURL: URL(string: badURL)!,
+          expectedState: "expected",
+          redirectURI: redirect,
+          codeVerifier: "verifier-1",
+          expectedNonce: "nonce-1",
+          hostID: hostID,
+          expectedProfile: nil,
+          now: now
+        )
+        fatalError("Expected failure for \(badURL)")
+      } catch is SIWCError {}
+    }
+    // Mismatched callback on reauth must NOT override existing registration or send a token request.
+    do {
+      _ = try await noCallManager.completeSignIn(
+        callbackURL: URL(
+          string:
+            "http://127.0.0.1:49152/auth/callback?code=c1&state=expected&client_id=oaiapp_attacker")!,
+        expectedState: "expected",
+        redirectURI: redirect,
+        codeVerifier: "verifier-1",
+        expectedNonce: "nonce-1",
+        hostID: hostID,
+        expectedProfile: existing,
+        now: now
+      )
+      fatalError("Expected clientIDMismatch")
+    } catch let error as SIWCError {
+      expect(error == .clientIDMismatch)
+    }
+    // Direct exchange with nil or dynamic_agent_client must also refuse before HTTP.
+    do {
+      _ = try await noCallManager.exchangeAuthorizationCode(
+        code: "c1", redirectURI: redirect, codeVerifier: "verifier-1",
+        expectedNonce: "nonce-1", hostID: hostID, issuedClientID: nil, now: now)
+      fatalError("Expected incompleteRegistration")
+    } catch let error as SIWCError {
+      if case .incompleteRegistration = error { } else { fatalError("Unexpected: \(error)") }
+    }
+    expect((await noCallTransport.requests).isEmpty)
+    expect(noCallPending.loadPendingRegistration(hostID: hostID) == nil)
+
+    // 2. First callback persists issued registration BEFORE the exchange request runs,
+    //    keeps it on failed exchange, reuses it on retry without agent_name_hint, and clears it on success.
+    let pendingStore = RecordingPendingRegistrationStore()
+    let credStore = InMemorySIWCCredentialStore()
+    let idToken = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_issued_retry", subject: "user-retry", nonce: "nonce-retry", now: now)
+    let okBody = try ProviderFixtures.tokenResponseJSON(
+      accessToken: "at_retry_ok", refreshToken: "rt_retry_ok", idToken: idToken,
+      clientID: "oaiapp_issued_retry", earliestRefreshAt: now.addingTimeInterval(600).timeIntervalSince1970)
+    let retryTransport = FakeHTTPTransport { _, index in
+      // At the moment the token endpoint is invoked, the issued registration MUST already be saved!
+      expect(pendingStore.loadPendingRegistration(hostID: hostID)?.clientID == "oaiapp_issued_retry")
+      if index == 0 {
+        return .json(#"{"error":"invalid_grant","error_description":"Code expired"}"#, statusCode: 400)
+      }
+      return .json(okBody, statusCode: 200)
+    }
+    let retryManager = SIWCTokenManager(
+      transport: retryTransport,
+      credentialStore: credStore,
+      pendingRegistrationStore: pendingStore,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    do {
+      _ = try await retryManager.completeSignIn(
+        callbackURL: URL(
+          string:
+            "http://127.0.0.1:49152/auth/callback?code=c-first&state=st-1&client_id=oaiapp_issued_retry")!,
+        expectedState: "st-1",
+        redirectURI: redirect,
+        codeVerifier: "verifier-1",
+        expectedNonce: "nonce-retry",
+        hostID: hostID,
+        now: now
+      )
+      fatalError("Expected reauthorizationRequired on invalid_grant")
+    } catch let error as SIWCError {
+      if case .reauthorizationRequired = error { } else { fatalError("Unexpected: \(error)") }
+    }
+    expect(pendingStore.loadPendingRegistration(hostID: hostID)?.clientID == "oaiapp_issued_retry")
+
+    // Retry authorization URL reuses saved pending client ID and omits agent_name_hint.
+    let retryAuthURL = try SIWCOAuthFlow.buildAuthorizationURL(
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      pkce: PKCE.Pair(verifier: "verifier-2", challenge: "challenge-2"),
+      state: "st-2", nonce: "nonce-retry", redirectURI: redirect, hostID: hostID,
+      issuedClientID: pendingStore.loadPendingRegistration(hostID: hostID)?.clientID
+    )
+    let retryAuthItems = queryDict(retryAuthURL)
+    expect(retryAuthItems["client_id"] == "oaiapp_issued_retry")
+    expect(retryAuthItems["agent_name_hint"] == nil)
+
+    // Retry callback omitting client_id retains pending client ID and clears pending store on success.
+    let savedProfile = try await retryManager.completeSignIn(
+      callbackURL: URL(string: "http://127.0.0.1:49152/auth/callback?code=c-retry&state=st-2")!,
+      expectedState: "st-2",
+      redirectURI: redirect,
+      codeVerifier: "verifier-2",
+      expectedNonce: "nonce-retry",
+      hostID: hostID,
+      pendingClientID: pendingStore.loadPendingRegistration(hostID: hostID)?.clientID,
+      now: now
+    )
+    expect(savedProfile.clientID == "oaiapp_issued_retry")
+    expect(savedProfile.planUsageEnabled)
+    expect(pendingStore.loadPendingRegistration(hostID: hostID) == nil)
+    expect(pendingStore.events == ["save:oaiapp_issued_retry", "save:oaiapp_issued_retry", "clear:oaiapp_issued_retry"])
+
+    // If persisting the issued registration fails, fail closed with zero token request.
+    let failPersistTransport = FakeHTTPTransport(responses: [])
+    let failPersistManager = SIWCTokenManager(
+      transport: failPersistTransport,
+      credentialStore: InMemorySIWCCredentialStore(),
+      pendingRegistrationStore: FailingPendingRegistrationStore(),
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    do {
+      _ = try await failPersistManager.completeSignIn(
+        callbackURL: URL(
+          string:
+            "http://127.0.0.1:49152/auth/callback?code=c-fail&state=st-3&client_id=oaiapp_not_saved")!,
+        expectedState: "st-3",
+        redirectURI: redirect,
+        codeVerifier: "verifier-3",
+        expectedNonce: "nonce-3",
+        hostID: hostID,
+        now: now
+      )
+      fatalError("Expected failure when pending registration cannot persist")
+    } catch is SIWCError {}
+    expect((await failPersistTransport.requests).isEmpty)
+    let sent = await retryTransport.requests
+    expect(sent.count == 2)
+    expect(sent[0].value(forHTTPHeaderField: "User-Agent") == "Windwake/0.2")
+    let exchangeForm = formDict(sent[1])
+    expect(exchangeForm["grant_type"] == "authorization_code")
+    expect(exchangeForm["client_id"] == "oaiapp_issued_retry")
+    expect(exchangeForm["code"] == "c-retry")
+    expect(exchangeForm["redirect_uri"] == redirect.absoluteString)
+    expect(exchangeForm["resource"] == SIWCConfiguration.resource)
+    expect(exchangeForm["ext_agent_host_id"] == nil)
+  }
+
+  func validatesIDTokenClaimsAndRejectsBadTokens() async throws {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let validJWT = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_client_1",
+      authorizedParty: "oaiapp_client_1",
+      subject: "user-123",
+      nonce: "nonce-abc",
+      email: "user@example.com",
+      emailVerified: true,
+      accountID: "acct-456",
+      planType: "plus",
+      now: now
+    )
+    let claims = try await IDTokenVerifier.parseAndValidate(
+      validJWT,
+      expectedAudience: "oaiapp_client_1",
+      expectedNonce: "nonce-abc",
+      jwksURL: ProviderFixtures.validSIWCDiscovery.jwks_uri,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      now: now
+    )
+    expect(claims.profileID == "user-123:acct-456")
+    expect(claims.chatGPTPlanType == "plus")
+    expect(claims.email == "user@example.com")
+    expect(claims.emailVerified == true)
+    expect(claims.authorizedParty == "oaiapp_client_1")
+
+    // Reject failing signature.
+    do {
+      _ = try await IDTokenVerifier.parseAndValidate(
+        validJWT, expectedAudience: "oaiapp_client_1", expectedNonce: "nonce-abc",
+        jwksURL: ProviderFixtures.validSIWCDiscovery.jwks_uri,
+        signatureVerifier: FakeSignatureVerifier(shouldPass: false), now: now)
+      fatalError("Expected signature rejection")
+    } catch is SIWCError {}
+
+    // Reject expired, wrong nonce, wrong issuer, wrong audience, azp mismatch, multi-aud without azp,
+    // nbf in future, boolean exp, invalid sid, alg=none, and dynamic_agent_client expected audience.
+    let badTokens: [(String, String)] = [
+      (
+        try ProviderFixtures.makeJWT(payload: [
+          "iss": "https://auth.openai.com", "aud": "oaiapp_client_1", "sub": "u",
+          "nonce": "nonce-abc", "exp": now.addingTimeInterval(-300).timeIntervalSince1970,
+          "iat": now.addingTimeInterval(-600).timeIntervalSince1970,
+        ]),
+        "oaiapp_client_1"
+      ),
+      (
+        try ProviderFixtures.makeJWT(payload: [
+          "iss": "https://auth.openai.com", "aud": "oaiapp_client_1", "sub": "u",
+          "nonce": "wrong-nonce", "exp": now.addingTimeInterval(3600).timeIntervalSince1970,
+          "iat": now.timeIntervalSince1970,
+        ]),
+        "oaiapp_client_1"
+      ),
+      (
+        try ProviderFixtures.makeJWT(payload: [
+          "iss": "https://evil.example", "aud": "oaiapp_client_1", "sub": "u",
+          "nonce": "nonce-abc", "exp": now.addingTimeInterval(3600).timeIntervalSince1970,
+          "iat": now.timeIntervalSince1970,
+        ]),
+        "oaiapp_client_1"
+      ),
+      (
+        try ProviderFixtures.makeJWT(payload: [
+          "iss": "https://auth.openai.com", "aud": "oaiapp_other", "sub": "u",
+          "nonce": "nonce-abc", "exp": now.addingTimeInterval(3600).timeIntervalSince1970,
+          "iat": now.timeIntervalSince1970,
+        ]),
+        "oaiapp_client_1"
+      ),
+      (
+        try ProviderFixtures.makeJWT(payload: [
+          "iss": "https://auth.openai.com", "aud": "oaiapp_client_1", "azp": "oaiapp_other",
+          "sub": "u", "nonce": "nonce-abc", "exp": now.addingTimeInterval(3600).timeIntervalSince1970,
+          "iat": now.timeIntervalSince1970,
+        ]),
+        "oaiapp_client_1"
+      ),
+      (
+        try ProviderFixtures.makeJWT(payload: [
+          "iss": "https://auth.openai.com", "aud": ["oaiapp_client_1", "oaiapp_second"],
+          "sub": "u", "nonce": "nonce-abc", "exp": now.addingTimeInterval(3600).timeIntervalSince1970,
+          "iat": now.timeIntervalSince1970,
+        ]),
+        "oaiapp_client_1"
+      ),
+      (
+        try ProviderFixtures.makeJWT(payload: [
+          "iss": "https://auth.openai.com", "aud": "oaiapp_client_1", "sub": "u",
+          "nonce": "nonce-abc", "exp": now.addingTimeInterval(3600).timeIntervalSince1970,
+          "iat": now.timeIntervalSince1970, "nbf": now.addingTimeInterval(300).timeIntervalSince1970,
+        ]),
+        "oaiapp_client_1"
+      ),
+      (
+        try ProviderFixtures.makeJWT(payload: [
+          "iss": "https://auth.openai.com", "aud": "oaiapp_client_1", "sub": "u",
+          "nonce": "nonce-abc", "exp": true, "iat": now.timeIntervalSince1970,
+        ]),
+        "oaiapp_client_1"
+      ),
+      (
+        try ProviderFixtures.makeJWT(payload: [
+          "iss": "https://auth.openai.com", "aud": "oaiapp_client_1", "sub": "u",
+          "nonce": "nonce-abc", "sid": "   ", "exp": now.addingTimeInterval(3600).timeIntervalSince1970,
+          "iat": now.timeIntervalSince1970,
+        ]),
+        "oaiapp_client_1"
+      ),
+      (
+        try ProviderFixtures.makeJWT(
+          header: ["alg": "none"],
+          payload: [
+            "iss": "https://auth.openai.com", "aud": "oaiapp_client_1", "sub": "u",
+            "nonce": "nonce-abc", "exp": now.addingTimeInterval(3600).timeIntervalSince1970,
+            "iat": now.timeIntervalSince1970,
+          ]),
+        "oaiapp_client_1"
+      ),
+      (validJWT, "dynamic_agent_client"),
+    ]
+    for (token, audience) in badTokens {
+      do {
+        _ = try await IDTokenVerifier.parseAndValidate(
+          token, expectedAudience: audience, expectedNonce: "nonce-abc",
+          signatureVerifier: FakeSignatureVerifier(shouldPass: true), now: now)
+        fatalError("Expected ID token rejection")
+      } catch is SIWCError {}
+    }
+  }
+
+  func validatesTokenResponseIdentityBindingAndAccountSeparation() async throws {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let redirect = ProviderFixtures.testRedirectURI
+    let hostID = ProviderFixtures.testHostID
+    let store = InMemorySIWCCredentialStore()
+
+    // Token responses with bad token_type, non-positive expires_in, empty scope, missing refresh_token
+    // under offline_access, or mismatched client_id must all fail closed.
+    let validID = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_1", subject: "user-1", nonce: "n-1", now: now)
+    let badResponses: [String] = [
+      try ProviderFixtures.tokenResponseJSON(idToken: validID, tokenType: "MAC"),
+      try ProviderFixtures.tokenResponseJSON(idToken: validID, tokenType: nil),
+      try ProviderFixtures.tokenResponseJSON(idToken: validID, expiresIn: 0),
+      try ProviderFixtures.tokenResponseJSON(idToken: validID, expiresIn: nil),
+      try ProviderFixtures.tokenResponseJSON(idToken: validID, scope: ""),
+      try ProviderFixtures.tokenResponseJSON(idToken: validID, scope: nil),
+      try ProviderFixtures.tokenResponseJSON(refreshToken: nil, idToken: validID),
+      try ProviderFixtures.tokenResponseJSON(idToken: validID, clientID: "oaiapp_wrong"),
+    ]
+    for body in badResponses {
+      let manager = SIWCTokenManager(
+        transport: FakeHTTPTransport(responses: [.json(body)]),
+        credentialStore: store,
+        discovery: ProviderFixtures.validSIWCDiscovery,
+        signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+        revocationRetryDelays: []
+      )
+      do {
+        _ = try await manager.exchangeAuthorizationCode(
+          code: "c", redirectURI: redirect, codeVerifier: "v",
+          expectedNonce: "n-1", hostID: hostID, issuedClientID: "oaiapp_1", now: now)
+        fatalError("Expected rejection for token response: \(body)")
+      } catch is SIWCError {}
+    }
+
+    // Two distinct issued client IDs for the SAME subject and email remain completely isolated.
+    let id1 = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_ws_one", subject: "same-sub", nonce: "n-ws1",
+      email: "same@example.com", accountID: nil, planType: "plus", now: now)
+    let id2 = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_ws_two", subject: "same-sub", nonce: "n-ws2",
+      email: "same@example.com", accountID: nil, planType: "pro", now: now)
+    let multiTransport = FakeHTTPTransport(responses: [
+      .json(try ProviderFixtures.tokenResponseJSON(accessToken: "at-1", refreshToken: "rt-1", idToken: id1)),
+      .json(try ProviderFixtures.tokenResponseJSON(accessToken: "at-2", refreshToken: "rt-2", idToken: id2)),
+    ])
+    let multiManager = SIWCTokenManager(
+      transport: multiTransport,
+      credentialStore: store,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    let p1 = try await multiManager.exchangeAuthorizationCode(
+      code: "c1", redirectURI: redirect, codeVerifier: "v1",
+      expectedNonce: "n-ws1", hostID: hostID, issuedClientID: "oaiapp_ws_one", now: now)
+    let p2 = try await multiManager.exchangeAuthorizationCode(
+      code: "c2", redirectURI: redirect, codeVerifier: "v2",
+      expectedNonce: "n-ws2", hostID: hostID, issuedClientID: "oaiapp_ws_two", now: now)
+    expect(p1.id != p2.id)
+    expect(p1.pickerLabel(among: [p1, p2]) != p2.pickerLabel(among: [p1, p2]))
+    expect(try await multiManager.validAccessToken(for: p1, now: now) == "at-1")
+    expect(try await multiManager.validAccessToken(for: p2, now: now) == "at-2")
+
+    // Reauthorization with mismatched subject fails and preserves existing tokens for p1.
+    let wrongSubID = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_ws_one", subject: "attacker-sub", nonce: "n-reauth",
+      email: "same@example.com", accountID: nil, now: now)
+    let mismatchManager = SIWCTokenManager(
+      transport: FakeHTTPTransport(responses: [
+        .json(try ProviderFixtures.tokenResponseJSON(accessToken: "at-attacker", refreshToken: "rt-x", idToken: wrongSubID))
+      ]),
+      credentialStore: store,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    do {
+      _ = try await mismatchManager.exchangeAuthorizationCode(
+        code: "c3", redirectURI: redirect, codeVerifier: "v3",
+        expectedNonce: "n-reauth", hostID: hostID, issuedClientID: "oaiapp_ws_one",
+        expectedProfile: p1, now: now)
+      fatalError("Expected identityMismatch")
+    } catch let error as SIWCError {
+      expect(error == .identityMismatch)
+    }
+    expect(store.loadTokens(profileID: p1.id)?.accessToken == "at-1")
+
+    // Identity-only sign-in (valid ID token without chatgpt.tokens.use.direct) retains profile
+    // with planUsageEnabled == false and blocks inference token access.
+    let idOnly = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_id_only", subject: "user-idonly", nonce: "n-idonly", now: now)
+    let idOnlyManager = SIWCTokenManager(
+      transport: FakeHTTPTransport(responses: [
+        .json(try ProviderFixtures.tokenResponseJSON(
+          accessToken: "at-idonly", refreshToken: nil, idToken: idOnly, scope: "openid profile email"))
+      ]),
+      credentialStore: store,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    let idOnlyProfile = try await idOnlyManager.exchangeAuthorizationCode(
+      code: "c-id", redirectURI: redirect, codeVerifier: "v-id",
+      expectedNonce: "n-idonly", hostID: hostID, issuedClientID: "oaiapp_id_only", now: now)
+    expect(idOnlyProfile.isSignedIn)
+    expect(!idOnlyProfile.planUsageEnabled)
+    expect(!idOnlyProfile.canUsePlan)
+    do {
+      _ = try await idOnlyManager.validAccessToken(for: idOnlyProfile, now: now)
+      fatalError("Expected missingRequiredScopes for identity-only profile")
+    } catch let error as SIWCError {
+      if case .missingRequiredScopes = error { } else { fatalError("Unexpected: \(error)") }
+    }
+
+    // Legacy profile JSON without new fields still decodes cleanly and preserves identity binding.
+    let legacyJSON = """
+      {
+        "id": "legacy-sub:legacy-acct",
+        "clientID": "oaiapp_legacy_1",
+        "hostID": "\(hostID)",
+        "displayName": "Legacy User",
+        "email": "legacy@example.com",
+        "planType": "plus",
+        "grantedScopes": ["openid","profile","email","offline_access","resource.invoke","chatgpt.tokens.use.direct"],
+        "connectedAt": \(now.timeIntervalSinceReferenceDate)
+      }
+      """
+    let legacyProfile = try JSONDecoder().decode(SIWCProfile.self, from: Data(legacyJSON.utf8))
+    expect(legacyProfile.issuer == SIWCConfiguration.issuer)
+    expect(legacyProfile.subject == "legacy-sub")
+    expect(legacyProfile.chatGPTAccountID == "legacy-acct")
+    expect(legacyProfile.isSignedIn && legacyProfile.canUsePlan)
+    expect(
+      legacyProfile.matchesIdentity(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_legacy_1",
+        subject: "legacy-sub", chatGPTAccountID: "legacy-acct"))
+    expect(
+      !legacyProfile.matchesIdentity(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_legacy_1",
+        subject: "other-sub", chatGPTAccountID: "legacy-acct"))
+  }
+
+  func handlesRefreshContentionRotationRevocationRetryAndDisconnectFence() async throws {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let scopeStr = SIWCConfiguration.requiredScopes.joined(separator: " ")
+    let store = InMemorySIWCCredentialStore()
+    let profileA = SIWCProfile(
+      id: SIWCProfile.makeProfileID(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_clientA", subject: "subA"),
+      subject: "subA", clientID: "oaiapp_clientA", hostID: ProviderFixtures.testHostID,
+      displayName: "Account A", email: "a@example.com", planType: "plus",
+      grantedScopes: SIWCConfiguration.requiredScopes)
+    let profileB = SIWCProfile(
+      id: SIWCProfile.makeProfileID(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_clientB", subject: "subB"),
+      subject: "subB", clientID: "oaiapp_clientB", hostID: ProviderFixtures.testHostID,
+      displayName: "Account B", email: "b@example.com", planType: "pro",
+      grantedScopes: SIWCConfiguration.requiredScopes)
+    store.saveTokens(
+      SIWCTokenBundle(
+        accessToken: "expired-a", refreshToken: "refresh-a-1", idToken: "id-a",
+        expiresAt: now.addingTimeInterval(-10), scope: scopeStr),
+      profileID: profileA.id)
+    store.saveTokens(
+      SIWCTokenBundle(
+        accessToken: "valid-b", refreshToken: "refresh-b-1", idToken: "id-b",
+        expiresAt: now.addingTimeInterval(3600), scope: scopeStr),
+      profileID: profileB.id)
+
+    let rotatedIDToken = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_clientA", subject: "subA", nonce: nil, accountID: nil, now: now)
+    let refreshJSON = try ProviderFixtures.tokenResponseJSON(
+      accessToken: "fresh-a-2", refreshToken: "refresh-a-2", idToken: rotatedIDToken,
+      scope: scopeStr)
+    let revokeAttempts = AttemptCounter()
+    let transport = FakeHTTPTransport { req, _ in
+      if req.url?.path.contains("revoke") == true {
+        let attempt = revokeAttempts.next()
+        // First revoke returns 503; retry succeeds with empty 200.
+        return attempt == 1 ? .json("", statusCode: 503) : .json("", statusCode: 200)
+      }
+      return .json(refreshJSON, delay: .milliseconds(60))
+    }
+    let manager = SIWCTokenManager(
+      transport: transport,
+      credentialStore: store,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: [.milliseconds(5)]
+    )
+
+    // Two concurrent requests on expired profile A trigger ONE single-flight refresh.
+    async let t1 = manager.validAccessToken(for: profileA, now: now)
+    async let t2 = manager.validAccessToken(for: profileA, now: now)
+    let (token1, token2) = try await (t1, t2)
+    expect(token1 == "fresh-a-2" && token2 == "fresh-a-2")
+    let afterRefresh = await transport.requests
+    expect(afterRefresh.count == 1)
+    let refreshForm = formDict(afterRefresh[0])
+    expect(refreshForm["grant_type"] == "refresh_token")
+    expect(refreshForm["client_id"] == "oaiapp_clientA")
+    expect(refreshForm["scope"] == nil)
+    expect(refreshForm["ext_agent_host_id"] == nil)
+    expect(store.loadTokens(profileID: profileA.id)?.refreshToken == "refresh-a-2")
+    // Account B stays isolated.
+    expect(try await manager.validAccessToken(for: profileB, now: now) == "valid-b")
+
+    // Sign-out retries 503 revocation, wipes local tokens, and preserves client mapping in signedOutCopy().
+    let revoked = await manager.disconnect(profile: profileA)
+    expect(revoked == true)
+    expect(revokeAttempts.value == 2)
+    expect(store.loadTokens(profileID: profileA.id) == nil)
+    expect(store.loadTokens(profileID: profileB.id)?.accessToken == "valid-b")
+    let signedOutA = profileA.signedOutCopy()
+    expect(!signedOutA.isSignedIn && !signedOutA.canUsePlan && signedOutA.clientID == profileA.clientID)
+
+    // Refresh returning an id_token for a different subject fails closed without replacing tokens.
+    let badRefreshStore = InMemorySIWCCredentialStore()
+    badRefreshStore.saveTokens(
+      SIWCTokenBundle(
+        accessToken: "keep-me", refreshToken: "rt-keep", idToken: "id-keep",
+        expiresAt: now.addingTimeInterval(-10), scope: scopeStr),
+      profileID: profileA.id)
+    let wrongRefreshID = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_clientA", subject: "wrong-sub", nonce: nil, accountID: nil, now: now)
+    let badRefreshManager = SIWCTokenManager(
+      transport: FakeHTTPTransport(responses: [
+        .json(try ProviderFixtures.tokenResponseJSON(
+          accessToken: "evil-token", refreshToken: "evil-rt", idToken: wrongRefreshID, scope: scopeStr))
+      ]),
+      credentialStore: badRefreshStore,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    do {
+      _ = try await badRefreshManager.validAccessToken(for: profileA, now: now)
+      fatalError("Expected identityMismatch on refresh")
+    } catch let error as SIWCError {
+      expect(error == .identityMismatch)
+    }
+    expect(badRefreshStore.loadTokens(profileID: profileA.id)?.accessToken == "keep-me")
+
+    // Unexpired token respects earliest_refresh_at inside refreshLeeway window.
+    let earliestStore = InMemorySIWCCredentialStore()
+    earliestStore.saveTokens(
+      SIWCTokenBundle(
+        accessToken: "still-valid", refreshToken: "rt-early", idToken: nil,
+        expiresAt: now.addingTimeInterval(30), scope: scopeStr,
+        tokenType: "Bearer", earliestRefreshAt: now.addingTimeInterval(15)),
+      profileID: profileB.id)
+    let earliestTransport = FakeHTTPTransport(responses: [])
+    let earliestManager = SIWCTokenManager(
+      transport: earliestTransport,
+      credentialStore: earliestStore,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    expect(try await earliestManager.validAccessToken(for: profileB, now: now) == "still-valid")
+    expect((await earliestTransport.requests).isEmpty)
+
+    // Terminal refresh error clears tokens; temporary 503 preserves tokens.
+    let termStore = InMemorySIWCCredentialStore()
+    termStore.saveTokens(
+      SIWCTokenBundle(
+        accessToken: "exp-a", refreshToken: "rt-temp", idToken: nil,
+        expiresAt: now.addingTimeInterval(-10), scope: scopeStr),
+      profileID: profileA.id)
+    let tempFailManager = SIWCTokenManager(
+      transport: FakeHTTPTransport(responses: [.json(#"{"detail":"temporarily unavailable"}"#, statusCode: 503)]),
+      credentialStore: termStore,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    do {
+      _ = try await tempFailManager.validAccessToken(for: profileA, now: now)
+      fatalError("Expected failure on 503")
+    } catch is SIWCError {}
+    expect(termStore.loadTokens(profileID: profileA.id) != nil)
+
+    let reusedManager = SIWCTokenManager(
+      transport: FakeHTTPTransport(responses: [
+        .json(#"{"error":"refresh_token_reused","error_description":"Refresh token reused"}"#, statusCode: 400)
+      ]),
+      credentialStore: termStore,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    do {
+      _ = try await reusedManager.validAccessToken(for: profileA, now: now)
+      fatalError("Expected reauthorizationRequired")
+    } catch let error as SIWCError {
+      if case .reauthorizationRequired = error { } else { fatalError("Unexpected: \(error)") }
+    }
+    expect(termStore.loadTokens(profileID: profileA.id) == nil)
+
+    // Late refresh completion after disconnect must NOT restore deleted tokens.
+    let lateStore = InMemorySIWCCredentialStore()
+    let profileC = SIWCProfile(
+      id: SIWCProfile.makeProfileID(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_clientC", subject: "subC"),
+      subject: "subC", clientID: "oaiapp_clientC", hostID: ProviderFixtures.testHostID,
+      displayName: "C", email: nil, planType: "plus", grantedScopes: SIWCConfiguration.requiredScopes)
+    lateStore.saveTokens(
+      SIWCTokenBundle(
+        accessToken: "exp-c", refreshToken: "ref-c", idToken: nil,
+        expiresAt: now.addingTimeInterval(-10), scope: scopeStr),
+      profileID: profileC.id)
+    let zombieJSON = try ProviderFixtures.tokenResponseJSON(
+      accessToken: "zombie-token", refreshToken: "zombie-ref", scope: scopeStr)
+    let slowTransport = FakeHTTPTransport { req, _ in
+      if req.url?.path.contains("revoke") == true { return .json("", statusCode: 200) }
+      return .json(zombieJSON, delay: .milliseconds(120))
+    }
+    let lateManager = SIWCTokenManager(
+      transport: slowTransport,
+      credentialStore: lateStore,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    let refreshTask = Task { try await lateManager.validAccessToken(for: profileC, now: now) }
+    try await Task.sleep(for: .milliseconds(20))
+    _ = await lateManager.disconnect(profile: profileC)
+    do {
+      _ = try await refreshTask.value
+      fatalError("Expected disconnected/cancelled error")
+    } catch {}
+    try await Task.sleep(for: .milliseconds(150))
+    expect(lateStore.loadTokens(profileID: profileC.id) == nil)
+  }
+
+  func mapsUnsupportedPlanInvalidClientDeniedScopesAndLimits() async throws {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let redirect = ProviderFixtures.testRedirectURI
+    let hostID = ProviderFixtures.testHostID
+    let store = InMemorySIWCCredentialStore()
+
+    let planManager = SIWCTokenManager(
+      transport: FakeHTTPTransport(responses: [
+        .json(
+          #"{"error":"invalid_grant","error_description":"Your ChatGPT plan is not eligible."}"#,
+          statusCode: 400)
+      ]),
+      credentialStore: store,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    do {
+      _ = try await planManager.exchangeAuthorizationCode(
+        code: "c", redirectURI: redirect, codeVerifier: "v",
+        expectedNonce: "n", hostID: hostID, issuedClientID: "oaiapp_1", now: now)
+      fatalError("Expected unsupportedPlan")
+    } catch let error as SIWCError {
+      if case .unsupportedPlan = error { } else { fatalError("Unexpected: \(error)") }
+    }
+
+    let invalidClientManager = SIWCTokenManager(
+      transport: FakeHTTPTransport(responses: [
+        .json(#"{"error":"invalid_client","error_description":"Unknown client"}"#, statusCode: 400)
+      ]),
+      credentialStore: store,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    do {
+      _ = try await invalidClientManager.exchangeAuthorizationCode(
+        code: "c", redirectURI: redirect, codeVerifier: "v",
+        expectedNonce: "n", hostID: hostID, issuedClientID: "oaiapp_bad", now: now)
+      fatalError("Expected invalidClient")
+    } catch let error as SIWCError {
+      if case .invalidClient = error { } else { fatalError("Unexpected: \(error)") }
+    }
+
+    let missingScopeManager = SIWCTokenManager(
+      transport: FakeHTTPTransport(responses: [
+        .json(#"{"access_token":"at","token_type":"Bearer","expires_in":3600,"id_token":"it","scope":""}"#)
+      ]),
+      credentialStore: store,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    do {
+      _ = try await missingScopeManager.exchangeAuthorizationCode(
+        code: "c", redirectURI: redirect, codeVerifier: "v",
+        expectedNonce: "n", hostID: hostID, issuedClientID: "oaiapp_1", now: now)
+      fatalError("Expected missingRequiredScopes")
+    } catch let error as SIWCError {
+      if case .missingRequiredScopes = error { } else { fatalError("Unexpected: \(error)") }
+    }
+  }
+
+  func responsesRequestOmitsChatCompletionsFieldsAndHandlesSSE() async throws {
+    let account = ProviderAccountRef(provider: .chatGPT, accountID: "sub1:acct1", displayLabel: "me")
+    let model = ModelDescriptor(
+      id: "gpt-6.1-sol",
+      displayName: "GPT-6.1 Sol",
+      provider: .chatGPT,
+      transport: .responses,
+      capabilities: ModelCapabilities(isVerified: true)
+    )
+    let selection = ModelSelection(account: account, model: model)
+    let req = try ResponsesRequestBuilder.request(
+      instructions: "sys", user: "usr",
+      credential: .oauthAccessToken("oat_secret"), selection: selection)
+    expect(req.url?.absoluteString == "https://api.openai.com/v1/responses")
+    expect(req.value(forHTTPHeaderField: "User-Agent") == "Windwake/0.2")
+    let json = try require(
+      try JSONSerialization.jsonObject(with: try require(req.httpBody)) as? [String: Any])
+    expect(json["model"] as? String == "gpt-6.1-sol")
+    expect(json["instructions"] as? String == "sys")
+    expect(json["store"] as? Bool == false)
+    expect(json["stream"] as? Bool == true)
+    expect(json["messages"] == nil && json["max_tokens"] == nil && json["reasoning_effort"] == nil)
+    let input = try require(json["input"] as? [[String: String]])
+    expect(input.count == 1 && input[0]["role"] == "user" && input[0]["content"] == "usr")
+
+    let okTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.output_text.delta",
+        #"data: {"type":"response.output_text.delta","delta":"{\"action\":\"click\","}"#,
+        "",
+        "event: response.output_text.delta",
+        #"data: {"type":"response.output_text.delta","delta":"\"value\":\"Save\"}"}"#,
+        "",
+        "event: response.completed",
+        #"data: {"type":"response.completed","response":{"status":"completed","usage":{"total_tokens":55}}}"#,
+        "",
+      ])
+    ])
+    let sample = Context(
+      goal: "Save my edits", app: "TextEdit", buttons: ["Cancel", "Save"], history: [])
+    let (suggestion, tokens) = try await ProviderInference.suggest(
+      sample, credential: .oauthAccessToken("oat_secret"), selection: selection,
+      sessionID: UUID(), transport: okTransport)
+    expect(suggestion == .single(.click("Save")) && tokens == 55)
+
+    let cutTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.output_text.delta",
+        #"data: {"type":"response.output_text.delta","delta":"{\"action\":\"click\",\"value\":\"Save\"}"}"#,
+        "",
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: "usr", credential: .oauthAccessToken("oat"),
+        selection: selection, transport: cutTransport)
+      fatalError("Expected incomplete stream error")
+    } catch is Problem {}
+    expect((await cutTransport.requests).count == 1)
+
+    let refusalTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.refusal.delta",
+        #"data: {"type":"response.refusal.delta","delta":"Cannot comply"}"#,
+        "",
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: "usr", credential: .oauthAccessToken("oat"),
+        selection: selection, transport: refusalTransport)
+      fatalError("Expected refusal error")
+    } catch is Problem {}
+
+    let limitTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.failed",
+        #"data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"App cap hit"}}}"#,
+        "",
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: "usr", credential: .oauthAccessToken("oat"),
+        selection: selection, transport: limitTransport)
+      fatalError("Expected quota error")
+    } catch let error as CatalogError {
+      expect(error == .quotaExhausted(.chatGPT, "App cap hit"))
+    }
+  }
+
+  func all() async throws {
+    verifiesPKCEAndSHA256Vectors()
+    try buildsWindwakeAuthorizationURLsAndValidatesStrictCallbacks()
+    try await invalidCallbacksMakeZeroTokenRequestsAndPersistBeforeExchange()
+    try await validatesIDTokenClaimsAndRejectsBadTokens()
+    try await validatesTokenResponseIdentityBindingAndAccountSeparation()
+    try await handlesRefreshContentionRotationRevocationRetryAndDisconnectFence()
+    try await mapsUnsupportedPlanInvalidClientDeniedScopesAndLimits()
+    try await responsesRequestOmitsChatCompletionsFieldsAndHandlesSSE()
+  }
+}

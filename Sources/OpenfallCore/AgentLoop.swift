@@ -1,20 +1,110 @@
 import Foundation
 import Observation
 
+/// Routes agent turns to any configured provider using an immutable `ModelSelection`.
+/// Credentials are fetched lazily so OAuth tokens can refresh without living in UI/selection state.
+public struct ProviderBrain: VisualAgentBrain {
+  public let selection: ModelSelection
+  public let sessionID: UUID
+  private let credentialProvider: @Sendable () async throws -> ProviderCredential
+  private let transport: any HTTPTransport
+
+  public init(
+    selection: ModelSelection,
+    sessionID: UUID = UUID(),
+    transport: any HTTPTransport = Planner.defaultTransport,
+    credentialProvider: @escaping @Sendable () async throws -> ProviderCredential
+  ) {
+    self.selection = selection
+    self.sessionID = sessionID
+    self.transport = transport
+    self.credentialProvider = credentialProvider
+  }
+
+  public func reply(system: String, user: String) async throws -> (String, tokens: Int) {
+    let credential = try await credentialProvider()
+    return try await ProviderInference.complete(
+      system: system,
+      user: user,
+      credential: credential,
+      selection: selection,
+      sessionID: sessionID,
+      transport: transport
+    )
+  }
+
+  public func reply(
+    system: String,
+    user: String,
+    visualFrame: AuthorizedVisualFrame
+  ) async throws -> (String, tokens: Int) {
+    try Task.checkCancellation()
+    guard visualFrame.account == selection.account,
+      visualFrame.provider == selection.provider,
+      visualFrame.modelID == selection.modelID
+    else {
+      throw VisualUploadDenial.consentRequired(
+        "Authorized frame does not match the active account, provider, or model."
+      )
+    }
+    let credential = try await credentialProvider()
+    try Task.checkCancellation()
+    return try await ProviderInference.complete(
+      system: system,
+      user: user,
+      visualFrame: visualFrame,
+      credential: credential,
+      selection: selection,
+      sessionID: sessionID,
+      transport: transport
+    )
+  }
+
+  public func prepare() async {
+    await transport.head(
+      url: selection.provider.inferenceURL, userAgent: ProviderClientIdentity.userAgent, timeout: 10)
+  }
+}
+
 public struct OpenCodeBrain: AgentBrain {
   let key: String
-  let provider: Provider
+  public let selection: ModelSelection
   let sessionID: UUID
+  private let transport: any HTTPTransport
+
   public init(key: String, provider: Provider, sessionID: UUID = UUID()) {
     self.key = key
-    self.provider = provider
+    self.selection = Planner.legacyDefaultSelection(for: provider)
     self.sessionID = sessionID
+    self.transport = Planner.defaultTransport
   }
+
+  public init(
+    key: String,
+    selection: ModelSelection,
+    sessionID: UUID = UUID(),
+    transport: any HTTPTransport = Planner.defaultTransport
+  ) {
+    self.key = key
+    self.selection = selection
+    self.sessionID = sessionID
+    self.transport = transport
+  }
+
   public func reply(system: String, user: String) async throws -> (String, tokens: Int) {
     try await Planner.complete(
-      system: system, user: user, key: key, provider: provider, sessionID: sessionID)
+      system: system,
+      user: user,
+      credential: .apiKey(key),
+      selection: selection,
+      sessionID: sessionID,
+      transport: transport
+    )
   }
-  public func prepare() async { await Planner.connect(to: provider) }
+
+  public func prepare() async {
+    await Planner.connect(to: selection.provider, transport: transport)
+  }
 }
 
 public enum AgentPrompt {
@@ -214,6 +304,9 @@ public enum AgentPrompt {
   public private(set) var log: [Entry] = []
   public private(set) var tokens = 0
   public private(set) var goal = ""
+  public private(set) var activeTaskID = UUID()
+  /// Non-nil while waiting strictly for explicit UI/sheet visual consent resolution (never plain typed text).
+  public private(set) var pendingVisualConsentID: UUID?
   /// Seconds spent waiting for the model, and for the Mac.
   @ObservationIgnored public private(set) var thinkTime = 0.0
   @ObservationIgnored public private(set) var actTime = 0.0
@@ -222,6 +315,8 @@ public enum AgentPrompt {
 
   /// Which steps wait for the user. May change while a task runs.
   @ObservationIgnored public var approvals: () -> Approvals = { .all }
+  /// Optional screen capture hook. When nil or in Accessibility mode, zero pixel capture runs.
+  @ObservationIgnored public var captureHook: (any VisualCaptureHook)?
 
   static let maxSteps = 30
   static let maxFailures = 4
@@ -233,6 +328,7 @@ public enum AgentPrompt {
   @ObservationIgnored private var runID = 0
   @ObservationIgnored private var confirmation: CheckedContinuation<Bool, Never>?
   @ObservationIgnored private var question: CheckedContinuation<String?, Never>?
+  @ObservationIgnored private var visualConsent: (id: UUID, continuation: CheckedContinuation<Bool, Never>)?
 
   public init(world: any AgentWorld) { self.world = world }
 
@@ -246,6 +342,8 @@ public enum AgentPrompt {
     stop("Replaced by a new task.")
     runID += 1
     let run = runID
+    let taskID = UUID()
+    activeTaskID = taskID
     self.goal = goal
     log = []
     thinkTime = 0
@@ -253,12 +351,13 @@ public enum AgentPrompt {
     timings = []
     state = .thinking
     task = Task { [weak self] in
-      await self?.run(goal: goal, granted: Set(granted), brain: brain, run: run, sites: sites, opening: opening)
+      await self?.run(goal: goal, granted: Set(granted), brain: brain, run: run, taskID: taskID, sites: sites, opening: opening)
     }
   }
 
   public func stop(_ reason: String = "Stopped.") {
     guard state.isActive else { return }
+    let endingTaskID = activeTaskID
     runID += 1
     task?.cancel()
     task = nil
@@ -267,6 +366,9 @@ public enum AgentPrompt {
     }
     state = .stopped(reason)
     release()
+    if let hook = captureHook {
+      Task { await hook.endTask(taskID: endingTaskID, reason: reason) }
+    }
   }
 
   public func clear() {
@@ -283,9 +385,21 @@ public enum AgentPrompt {
   }
 
   public func answer(_ text: String) {
-    guard case .asking = state, let waiting = question else { return }
+    // Plain typed or spoken replies must never resolve or bypass a pending visual consent prompt.
+    guard case .asking = state, visualConsent == nil, let waiting = question else { return }
     question = nil
     waiting.resume(returning: text)
+  }
+
+  /// Resolves the active pending visual consent prompt at most once when `id` matches (or omits `id`).
+  @discardableResult
+  public func resolveVisualConsent(id: UUID? = nil, approved: Bool) -> Bool {
+    guard case .asking = state, let waiting = visualConsent else { return false }
+    if let id, waiting.id != id { return false }
+    visualConsent = nil
+    pendingVisualConsentID = nil
+    waiting.continuation.resume(returning: approved)
+    return true
   }
 
   private func release() {
@@ -293,6 +407,11 @@ public enum AgentPrompt {
     confirmation = nil
     question?.resume(returning: nil)
     question = nil
+    if let waiting = visualConsent {
+      visualConsent = nil
+      pendingVisualConsentID = nil
+      waiting.continuation.resume(returning: false)
+    }
   }
 
   private func isCurrent(_ run: Int) -> Bool { run == runID && !Task.isCancelled }
@@ -311,16 +430,37 @@ public enum AgentPrompt {
     }
   }
 
+  private func askVisualConsent(id: UUID, prompt: String) async -> Bool {
+    await withCheckedContinuation {
+      visualConsent = (id: id, continuation: $0)
+      pendingVisualConsentID = id
+      state = .asking(prompt)
+    }
+  }
+
   private func run(
-    goal: String, granted: Set<String>, brain: any AgentBrain, run: Int, sites: [KnownSite],
+    goal: String, granted: Set<String>, brain: any AgentBrain, run: Int, taskID: UUID, sites: [KnownSite],
     opening: KnownSite?
   ) async {
+    defer {
+      if run == runID, let hook = captureHook {
+        let endReason: String
+        switch state {
+        case .finished: endReason = "Task finished."
+        case .stopped(let reason): endReason = reason
+        default: endReason = "Task ended."
+        }
+        Task { await hook.endTask(taskID: taskID, reason: endReason) }
+      }
+    }
     var granted = granted
     var goal = goal
     // Only the user's own words count as approved text, never the wording of a model's question.
     var userWords = goal
     var history: [String] = []
     var notes: [String] = []
+    var visualConsentDeclined = false
+    var visualGuidancePrompted = false
     var failures = 0
     var attempts: [String: Int] = [:]
     var seen: Set<String> = []
@@ -383,10 +523,117 @@ public enum AgentPrompt {
               thinkTime += seconds(since: began)
               timings.append(String(format: "model %.1f", seconds(since: began)))
             }
-            let (raw, used) = try await brain.reply(
-              system: AgentPrompt.system,
-              user: AgentPrompt.user(
-                goal: goal, history: history, notes: notes, screen: visible, text: text, sites: sites))
+            var visualNote: String?
+            var authorizedFrame: AuthorizedVisualFrame?
+            if isShown, let hook = captureHook {
+              let selection = (brain as? any VisualAgentBrain)?.selection
+              let outcome = await hook.prepareVisualContext(
+                for: visible,
+                goal: goal,
+                taskID: taskID,
+                selection: selection,
+                allowedApps: granted
+              )
+              guard isCurrent(run) else { return }
+              switch outcome {
+              case .none:
+                break
+              case .attached(let frame, let note):
+                if visualConsentDeclined {
+                  visualNote = "Visual upload declined; continuing with Accessibility only."
+                } else {
+                  authorizedFrame = frame
+                  visualNote = note
+                }
+              case .noteOnly(let note):
+                visualNote = note
+              case .requestConsent(let requestID, let prompt):
+                if visualConsentDeclined {
+                  visualNote = "Visual upload declined; continuing with Accessibility only."
+                } else {
+                  let approved = await askVisualConsent(id: requestID, prompt: prompt)
+                  guard isCurrent(run) else { return }
+                  state = .thinking
+                  if approved {
+                    let retryOutcome = await hook.prepareVisualContext(
+                      for: visible,
+                      goal: goal,
+                      taskID: taskID,
+                      selection: selection,
+                      allowedApps: granted
+                    )
+                    guard isCurrent(run) else { return }
+                    switch retryOutcome {
+                    case .attached(let frame, let note):
+                      authorizedFrame = frame
+                      visualNote = note
+                    case .noteOnly(let note):
+                      visualNote = note
+                    case .none, .askUser, .requestConsent:
+                      hook.visualConsentDeclined(taskID: taskID)
+                      visualNote = "Visual frame could not be authorized after approval; continuing with Accessibility only."
+                    }
+                  } else {
+                    visualConsentDeclined = true
+                    hook.visualConsentDeclined(taskID: taskID)
+                    visualNote = "Visual upload declined; continuing with Accessibility only."
+                  }
+                }
+              case .askUser(let question):
+                if visualConsentDeclined || visualGuidancePrompted {
+                  visualNote = "Continuing with Accessibility only."
+                } else {
+                  guard (await ask(question)) != nil, isCurrent(run) else { return }
+                  state = .thinking
+                  visualGuidancePrompted = true
+                  visualConsentDeclined = true
+                  hook.visualConsentDeclined(taskID: taskID)
+                  // Plain typed replies cannot grant visual consent and must not mutate goal/userWords.
+                  visualNote = "Visual observation prompt answered; continuing with Accessibility only."
+                }
+              }
+            }
+            var turnHistory = history
+            if let visualNote, !visualNote.isEmpty {
+              turnHistory.append("Observation note: \(visualNote)")
+            }
+            let promptUser = AgentPrompt.user(
+              goal: goal, history: turnHistory, notes: notes, screen: visible, text: text, sites: sites)
+            let (raw, used): (String, Int)
+            if let candidateFrame = authorizedFrame,
+              let visualBrain = brain as? any VisualAgentBrain
+            {
+              let stillAllowed = isCurrent(run)
+                && (captureHook?.confirmUploadStillAllowed(
+                  frame: candidateFrame,
+                  screen: visible,
+                  taskID: taskID,
+                  selection: visualBrain.selection,
+                  allowedApps: granted
+                ) ?? true)
+              guard isCurrent(run) else { return }
+              if stillAllowed {
+                (raw, used) = try await visualBrain.reply(
+                  system: AgentPrompt.system,
+                  user: promptUser,
+                  visualFrame: candidateFrame
+                )
+              } else {
+                var fallbackHistory = history
+                fallbackHistory.append("Observation note: Visual upload cancelled or revoked before sending; continuing with Accessibility only.")
+                let fallbackUser = AgentPrompt.user(
+                  goal: goal, history: fallbackHistory, notes: notes, screen: visible, text: text, sites: sites)
+                (raw, used) = try await brain.reply(
+                  system: AgentPrompt.system,
+                  user: fallbackUser
+                )
+              }
+            } else {
+              (raw, used) = try await brain.reply(
+                system: AgentPrompt.system,
+                user: promptUser
+              )
+            }
             guard isCurrent(run) else { return }
             tokens += used
             let parsed = try AgentPrompt.parseAll(raw)
@@ -472,7 +719,7 @@ public enum AgentPrompt {
           var approved = !approvals.everyday
           if !approved {
             approved = await confirm(
-            summary, "Lets Openfall read \(app) and act in it for this task. Its visible text goes to your AI provider.")
+            summary, "Lets Windwake read \(app) and act in it for this task. Its visible text (and optional captured images only if you enable visual capture and approve upload) goes to your AI provider.")
           }
           guard isCurrent(run) else { return }
           guard approved else {

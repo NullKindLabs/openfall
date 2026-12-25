@@ -146,12 +146,16 @@ struct IntakeTests {
   func recognizesStandaloneStops() {
     let stops = [
       "stop", "Stop!", "stop.", "stop, please", "please stop", "Please stop!",
+      "stop Windwake", "Stop wind wake!", "Windwake, stop", "wind wake stop",
+      "stop Openfall", "Stop open fall!", "Openfall stop", "open fall stop",
       "cancel", "Cancel.", "cancel please", "Please cancel!",
       "never mind", "Never mind.", "Never mind!", "never mind, please", "Never mind please.",
     ]
     for phrase in stops {
       var intake = CommandIntake()
       expect(intake.receive(phrase, id: UUID(), isFinal: true, busy: false) == .stop)
+      var busyIntake = CommandIntake()
+      expect(busyIntake.receive(phrase, id: UUID(), isFinal: true, busy: true) == .stop)
     }
 
     var intake = CommandIntake()
