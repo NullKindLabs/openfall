@@ -340,7 +340,7 @@ public struct WorkflowRecorder: Sendable {
     }
     slug = slug.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
     if slug.isEmpty { slug = "field" }
-    guard let first = slug.unicodeScalars.first, (0x61...0x7A).contains(first.value) else {
+    if let first = slug.unicodeScalars.first, !(0x61...0x7A).contains(first.value) {
       slug = "field_" + slug
     }
     var candidate = slug

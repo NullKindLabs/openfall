@@ -197,8 +197,8 @@ public struct WorkflowTriggerEngine: Sendable {
       let loweredTitle = signal.title?.lowercased()
       for workflow in workflows {
         for (triggerIndex, trigger) in workflow.triggers.enumerated() {
-          guard case .calendar(let event, let calendarID, let titleFilter) = trigger,
-            event == signal.kind
+          guard case .calendar(let calendarEvent, let calendarID, let titleFilter) = trigger,
+            calendarEvent == signal.kind
           else { continue }
           if let calendarID, signal.calendarID != calendarID { continue }
           if let titleFilter {
@@ -208,9 +208,9 @@ public struct WorkflowTriggerEngine: Sendable {
           }
           invocations.append(
             WorkflowInvocation(
-              source: .calendar(event: event, triggerIndex: triggerIndex),
+              source: .calendar(event: calendarEvent, triggerIndex: triggerIndex),
               occurredAt: event.occurredAt, workflowID: workflow.id,
-              reason: "Calendar event \(event.rawValue)"))
+              reason: "Calendar event \(calendarEvent.rawValue)"))
         }
       }
 

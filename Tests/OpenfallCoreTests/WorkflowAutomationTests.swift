@@ -155,7 +155,7 @@ struct WorkflowAutomationTests {
     expectInvalid(workflow(actions: [.scroll("down")], triggers: [.schedule(.interval(seconds: 5))]))
     expectInvalid(workflow(actions: [.scroll("down")], triggers: [.schedule(.daily(hour: 9, minute: 0, timeZone: "Not/AZone"))]))
     expectInvalid(workflow(actions: [.search("{{query}}")], parameters: [
-      WorkflowParameter(key: "query", label: "Query", isSensitive: true, defaultValue: "secret")
+      WorkflowParameter(key: "query", label: "Query", defaultValue: "secret", isSensitive: true)
     ]))
     expectInvalid(workflow(actions: [.search("{{missing}}")]))
     expectInvalid(workflow(actions: [.search("{{query}}")], parameters: [
@@ -324,21 +324,21 @@ struct WorkflowAutomationTests {
     wrongFormat["format"] = "other.format"
     expect(throws: Problem.self) {
       _ = try WorkflowShareCodec.decodeImport(
-        try JSONSerialization.data(withJSONObject: wrongFormat), now: date(2026, 1, 1))
+        data: try JSONSerialization.data(withJSONObject: wrongFormat), now: date(2026, 1, 1))
     }
 
     var wrongVersion = object
     wrongVersion["version"] = 99
     expect(throws: Problem.self) {
       _ = try WorkflowShareCodec.decodeImport(
-        try JSONSerialization.data(withJSONObject: wrongVersion), now: date(2026, 1, 1))
+        data: try JSONSerialization.data(withJSONObject: wrongVersion), now: date(2026, 1, 1))
     }
 
     var extraField = object
     extraField["unknown"] = true
     expect(throws: Problem.self) {
       _ = try WorkflowShareCodec.decodeImport(
-        try JSONSerialization.data(withJSONObject: extraField), now: date(2026, 1, 1))
+        data: try JSONSerialization.data(withJSONObject: extraField), now: date(2026, 1, 1))
     }
 
     var tampered = object
@@ -349,7 +349,7 @@ struct WorkflowAutomationTests {
     tampered["workflows"] = workflows
     expect(throws: Problem.self) {
       _ = try WorkflowShareCodec.decodeImport(
-        try JSONSerialization.data(withJSONObject: tampered), now: date(2026, 1, 1))
+        data: try JSONSerialization.data(withJSONObject: tampered), now: date(2026, 1, 1))
     }
 
     var tamperedTarget = object
@@ -361,16 +361,16 @@ struct WorkflowAutomationTests {
     tamperedTarget["workflows"] = targetWorkflows
     expect(throws: Problem.self) {
       _ = try WorkflowShareCodec.decodeImport(
-        try JSONSerialization.data(withJSONObject: tamperedTarget), now: date(2026, 1, 1))
+        data: try JSONSerialization.data(withJSONObject: tamperedTarget), now: date(2026, 1, 1))
     }
 
     expect(throws: Problem.self) {
       _ = try WorkflowShareCodec.decodeImport(
-        Data(repeating: 0x20, count: WorkflowShareCodec.maximumBytes + 1),
+        data: Data(repeating: 0x20, count: WorkflowShareCodec.maximumBytes + 1),
         now: date(2026, 1, 1))
     }
     expect(throws: Problem.self) {
-      _ = try WorkflowShareCodec.decodeImport(Data("{}".utf8), now: date(2026, 1, 1))
+      _ = try WorkflowShareCodec.decodeImport(data: Data("{}".utf8), now: date(2026, 1, 1))
     }
   }
 
@@ -583,11 +583,12 @@ struct WorkflowAutomationTests {
     let fixtureOne = RuntimeFixture(screens: screens)
     let fixtureTwo = RuntimeFixture(screens: screens)
     let runID = UUID()
+    let invocation = WorkflowInvocation(source: .manual, occurredAt: date(2026, 1, 1))
 
     let first = await WorkflowRuntime(hooks: fixtureOne.hooks()).run(
-      definition, parameters: [:], invocation: WorkflowInvocation(source: .manual), runID: runID)
+      definition, parameters: [:], invocation: invocation, runID: runID)
     let second = await WorkflowRuntime(hooks: fixtureTwo.hooks()).run(
-      definition, parameters: [:], invocation: WorkflowInvocation(source: .manual), runID: runID)
+      definition, parameters: [:], invocation: invocation, runID: runID)
 
     expect(first.outcome == .completed)
     expect(first.id == runID)
@@ -619,9 +620,9 @@ struct WorkflowAutomationTests {
 
   func replayPreservesApprovalsEvenUnattended() async throws {
     let definition = try workflow(
-      actions: [.click(label: "Save", kind: .button)]
+      actions: [.click(label: "Delete", kind: .button)]
     ).validated()
-    let screens = [screen(controls: [button(1, "Save")])]
+    let screens = [screen(controls: [button(1, "Delete")])]
 
     let unattendedFixture = RuntimeFixture(screens: screens)
     let invocation = WorkflowInvocation(
@@ -633,7 +634,7 @@ struct WorkflowAutomationTests {
       fatalError("Unattended run bypassed approval.")
     }
     expect(index == 0)
-    expect(action == "Click “Save”")
+    expect(action == "Click “Delete”")
     expect(!reason.isEmpty)
     expect(unattendedFixture.performed.isEmpty)
     expect(unattendedFixture.approvalRequests.count == 1)
@@ -645,7 +646,7 @@ struct WorkflowAutomationTests {
     deniedFixture.approvalDecisions = [.denied(reason: "Not now.")]
     let denied = await WorkflowRuntime(hooks: deniedFixture.hooks()).run(
       definition, invocation: invocation)
-    expect(denied.outcome == .declined(stepIndex: 0, action: "Click “Save”"))
+    expect(denied.outcome == .declined(stepIndex: 0, action: "Click “Delete”"))
     expect(deniedFixture.performed.isEmpty)
     expect(deniedFixture.notifications.map(\.kind) == [.declined])
 
@@ -997,7 +998,7 @@ struct WorkflowAutomationTests {
       name: "Safe queue flow", actions: [.click(label: "Details", kind: .button)]
     ).validated()
     let sensitive = try workflow(
-      name: "Sensitive queue flow", actions: [.click(label: "Save", kind: .button)]
+      name: "Sensitive queue flow", actions: [.click(label: "Delete", kind: .button)]
     ).validated()
     let screens = [screen(controls: [button(1, "Details")])]
 
@@ -1021,7 +1022,7 @@ struct WorkflowAutomationTests {
     expect(queue.entries.isEmpty)
 
     // A run needing approval stays queued as awaitingApproval and blocks duplicates.
-    let sensitiveFixture = RuntimeFixture(screens: [screen(controls: [button(1, "Save")])])
+    let sensitiveFixture = RuntimeFixture(screens: [screen(controls: [button(1, "Delete")])])
     let sensitiveRuntime = WorkflowRuntime(hooks: sensitiveFixture.hooks())
     let awaitingAdmission = try queue.enqueue(
       workflow: sensitive, invocation: WorkflowInvocation(source: .scheduled(triggerIndex: 0)))
@@ -1038,7 +1039,7 @@ struct WorkflowAutomationTests {
     guard case .awaitingApproval(let stepIndex, let action, let reason) = awaitingEntry.status
     else { fatalError("Expected awaitingApproval state.") }
     expect(stepIndex == 0)
-    expect(action == "Click “Save”")
+    expect(action == "Click “Delete”")
     expect(!reason.isEmpty)
     expect(sensitiveFixture.performed.isEmpty)
     expect(queue.awaitingApprovalCount == 1)
