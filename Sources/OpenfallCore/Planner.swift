@@ -265,10 +265,30 @@ public enum Planner {
     }
     return count
   }
+  /// One connection for all requests: a new one costs several round trips before the first byte.
+  /// Ephemeral, so no cookie, cache or credential is ever written to disk.
+  private static let session: URLSession = {
+    let settings = URLSessionConfiguration.ephemeral
+    settings.httpShouldSetCookies = false
+    settings.httpCookieAcceptPolicy = .never
+    settings.urlCache = nil
+    return URLSession(configuration: settings)
+  }()
+  /// Opens the connection ahead of the first request. Carries no key and nothing of the task.
+  static func connect(to provider: Provider) async {
+    var request = URLRequest(url: provider.url, timeoutInterval: 10)
+    request.httpMethod = "HEAD"
+    request.setValue("Openfall/0.2", forHTTPHeaderField: "User-Agent")
+    _ = try? await session.data(for: request)
+  }
   private static func fetch(_ request: URLRequest, provider: Provider) async throws -> Data {
-    let session = URLSession(configuration: .ephemeral)
-    defer { session.invalidateAndCancel() }
-    let (data, response) = try await session.data(for: request)
+    let (data, response): (Data, URLResponse)
+    do { (data, response) = try await session.data(for: request) } catch let error as URLError
+      where error.code == .networkConnectionLost
+    {
+      // A kept connection may have been closed by the other side meanwhile.
+      (data, response) = try await session.data(for: request)
+    }
     guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
       throw Problem(
         "OpenCode HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0). Check \(provider.rawValue) access, usage limits and model availability."

@@ -24,7 +24,10 @@ Openfall opens your apps and sites, clicks, types and searches for you, and tell
   <a href="#build-from-source"><strong>Build</strong></a>
 </p>
 
-<img src="assets/github/home.png" alt="Openfall's Home page: a falling funnel of dots above a microphone button and a text field" width="820">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/github/home-dark.png">
+  <img src="assets/github/home.png" alt="Openfall's window: a line that asks what to do, and the requests of this session with their results" width="640">
+</picture>
 
 </div>
 
@@ -37,7 +40,8 @@ Openfall opens your apps and sites, clicks, types and searches for you, and tell
 <td width="50%" valign="top">
 
 ### Works in the apps you have
-- Reads the front window through macOS Accessibility and takes **one checked step at a time**
+- Reads the front window through macOS Accessibility, and checks **every step** before it happens
+- Fills in a whole form from one answer of the model, and thinks again as soon as the screen changes
 - Opens apps, clicks, types, presses keys, scrolls and searches
 - Answers from what is on the screen
 - Stops after 30 steps, after repeated failures, or when you say **"stop"**
@@ -47,8 +51,9 @@ Openfall opens your apps and sites, clicks, types and searches for you, and tell
 
 ### Voice, or just type
 - **⌥Space** opens a small bar over any app, full-screen ones included
-- It keeps listening from one request to the next until you say **"close"**
-- Pausing is fine: later words join the request
+- Apps and sites open **as soon as you stop talking**; tasks leave you a moment to call them off
+- The task runs in the same bar: its steps, its questions and the answer
+- It keeps listening until you say **"close"**, and "and also…" joins the last request
 - Optional **"Hey Openfall"** (off by default)
 
 </td>
@@ -75,6 +80,11 @@ Openfall opens your apps and sites, clicks, types and searches for you, and tell
 </tr>
 </table>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/github/bar-dark.png">
+  <img src="assets/github/bar.png" alt="The bar with a typed request, a task at work, a step that needs an OK, a question and an answer" width="820">
+</picture>
+
 ## Install
 
 > **You need:** an Apple silicon Mac with **macOS 26 or later**, and an [OpenCode](https://opencode.ai) key for tasks. Voice also needs [Hex](https://github.com/anomalyco/hex) in Applications; typing works without it.
@@ -82,8 +92,8 @@ Openfall opens your apps and sites, clicks, types and searches for you, and tell
 1. Download **`Openfall-0.0.1-arm64.dmg`** from [Releases](https://github.com/NullKindLabs/openfall/releases/latest).
 2. Open it and drag **Openfall** into **Applications**.
 3. Open Openfall. This build is **not notarized by Apple**, so macOS blocks the first launch. Go to **System Settings → Privacy & Security → Open Anyway**.
-4. In **Provider**, paste your OpenCode key and press **Save**. It is kept in your Keychain.
-5. In **Permissions**, press **Allow…** for Accessibility, and for the microphone if you want voice.
+4. The window lists what is still to set up. Press **Add key**, paste your OpenCode key and press **Save**. It is kept in your Keychain.
+5. Press **Allow** for Accessibility, and for the microphone if you want voice.
 
 To check the download, put `SHA256SUMS.txt` next to it and run:
 
@@ -93,7 +103,10 @@ shasum -a 256 -c SHA256SUMS.txt
 
 ## Permissions
 
-<img src="assets/github/permissions.png" alt="The Permissions page with two popup switches and the macOS access rows" width="820">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/github/permissions-dark.png">
+  <img src="assets/github/permissions.png" alt="The Permissions settings with two switches for popups and the macOS access rows" width="560">
+</picture>
 
 | What | Why | When |
 | --- | --- | --- |
@@ -118,8 +131,8 @@ Text on a page can mislead an AI model. The limits above guard against mistakes;
 | --- | --- |
 | `⌥Space` | Open or close the request bar |
 | `Return` | Run the typed request |
-| `Esc` | Drop the request, then close the bar |
-| `⌘K` | Search the settings |
+| `Esc` | Stop the running task, drop the request, or close the bar |
+| `⌘,` | Open the settings |
 | `⌘W` | Close the bar, or hide the window |
 | Say "stop" | Stop the running task |
 | Say "never mind" | Drop the request |
@@ -138,7 +151,7 @@ flowchart LR
     Loop --> Read["Read window\nAccessibility"]
     Read --> Model["DeepSeek V4.1 Flash\nvia OpenCode"]
     Model --> Policy["AgentPolicy\nallow · ask · refuse"]
-    Policy --> Act["One step"]
+    Policy --> Act["Up to five steps\nwhile the screen stays the same"]
     Act --> Read
 ```
 

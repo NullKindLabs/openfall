@@ -13,6 +13,8 @@ import SQLite3
     }
   }
   @ObservationIgnored private var read = Date.distantPast
+  /// When the files were last written, as of the last look.
+  @ObservationIgnored private var stamps: [URL: Date] = [:]
   @ObservationIgnored private var task: Task<Void, Never>?
 
   init() { isUsed = UserDefaults.standard.object(forKey: "usesBrowserHistory") as? Bool ?? true }
@@ -21,16 +23,23 @@ import SQLite3
     task?.cancel()
     task = nil
     read = .distantPast
+    stamps = [:]
     book = SiteBook()
   }
 
   /// Reads again when the last look is more than a minute old.
   func refresh() {
     guard isUsed, task == nil, Date().timeIntervalSince(read) > 60 else { return }
+    let known = stamps
     task = Task {
-      let found = await Task.detached(priority: .utility) { SiteBook(Self.sites()) }.value
+      let (found, stamps) = await Task.detached(priority: .utility) {
+        let stamps = Self.written()
+        // Sorting tens of thousands of pages takes most of a second, so not for the same files again.
+        return (stamps == known ? nil : SiteBook(Self.sites()), stamps)
+      }.value
       guard !Task.isCancelled else { return }
-      book = found
+      if let found { book = found }
+      self.stamps = stamps
       read = Date()
       task = nil
     }
@@ -45,18 +54,29 @@ import SQLite3
     ("Firefox/Profiles", "org.mozilla.firefox"), ("zen/Profiles", "app.zen-browser.zen"),
   ]
 
+  private nonisolated static func files(_ support: URL, _ folder: String, _ name: String) -> [URL] {
+    let root = support.appendingPathComponent(folder)
+    let profiles = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+    return profiles.map { $0.appendingPathComponent(name) }
+      .filter { FileManager.default.fileExists(atPath: $0.path) }
+  }
+
+  private nonisolated static func written(in support: URL = URL.applicationSupportDirectory) -> [URL: Date] {
+    let all =
+      chromium.flatMap { files(support, $0.0, "History") }
+      + mozilla.flatMap { files(support, $0.0, "places.sqlite") }
+    return all.reduce(into: [:]) { result, file in
+      result[file] =
+        (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+    }
+  }
+
   nonisolated static func sites(
     in support: URL = URL.applicationSupportDirectory
   ) -> [KnownSite] {
     var result: [KnownSite] = []
-    func files(_ folder: String, _ name: String) -> [URL] {
-      let root = support.appendingPathComponent(folder)
-      let profiles = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-      return profiles.map { $0.appendingPathComponent(name) }
-        .filter { FileManager.default.fileExists(atPath: $0.path) }
-    }
     for (folder, browser) in chromium {
-      for file in files(folder, "History") {
+      for file in files(support, folder, "History") {
         result += rows(
           file, browser,
           "select url, title, visit_count from urls where hidden = 0 and url not like '%?%' "
@@ -64,7 +84,7 @@ import SQLite3
       }
     }
     for (folder, browser) in mozilla {
-      for file in files(folder, "places.sqlite") {
+      for file in files(support, folder, "places.sqlite") {
         result += rows(
           file, browser,
           "select url, title, visit_count from moz_places where hidden = 0 and visit_count > 0 "

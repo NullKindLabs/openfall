@@ -16,6 +16,9 @@ import OpenfallCore
   @ObservationIgnored var onNothing: (() -> Void)?
   /// Off while only waiting for the name, where each phrase stands alone.
   @ObservationIgnored var joinsPhrases = false
+  /// The quiet that ends a phrase. Short when later words are added anyway, longer when each phrase
+  /// is acted on as it is.
+  @ObservationIgnored var pause = 0.8 { didSet { segmenter.pause = pause } }
   @ObservationIgnored private var kept: [Float] = []
   @ObservationIgnored private var waiting: [Float] = []
   @ObservationIgnored private var generation = 0
@@ -30,7 +33,7 @@ import OpenfallCore
     isOn = true
     session += 1
     let id = session
-    segmenter = SpeechSegmenter()
+    segmenter = SpeechSegmenter(pause: pause)
     Task {
       let granted = await AVCaptureDevice.requestAccess(for: .audio)
       guard session == id, isOn else { return }
@@ -148,8 +151,9 @@ import OpenfallCore
 
   func receive(_ samples: [Float]) {
     let events = segmenter.process(samples)
-    level = segmenter.level
-    isSpeaking = segmenter.isSpeaking
+    // Many times a second: setting a value draws whatever shows it, so only real changes are set.
+    if abs(segmenter.level - level) > 0.02 { level = segmenter.level }
+    if segmenter.isSpeaking != isSpeaking { isSpeaking = segmenter.isSpeaking }
     for event in events {
       if case .ended(let phrase) = event { transcribe(phrase) }
     }

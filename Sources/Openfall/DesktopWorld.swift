@@ -16,6 +16,12 @@ struct ScreenRead: Sendable {
   let hasPage: Bool
   /// The page says it is loaded.
   var isLoaded = false
+  /// The address of the page, to tell a new one from the one before it.
+  var address: URL?
+  /// The page shows that something is still on its way.
+  var isBusy = false
+  /// Characters of plain text on the page. Menus and links are often there long before the content.
+  var pageText = 0
   /// The controls alone: clocks and live numbers change the text around them forever.
   var shape: [String] { state.controls.map { $0.kind.rawValue + $0.label } }
 }
@@ -47,7 +53,7 @@ enum ScreenReader {
     [
       kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
       kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
-      kAXEnabledAttribute, kAXPlaceholderValueAttribute, "AXVisibleChildren",
+      kAXEnabledAttribute, kAXPlaceholderValueAttribute,
     ] as [String]
 
   private static func kind(_ role: String) -> ScreenControl.Kind? {
@@ -103,6 +109,9 @@ enum ScreenReader {
     var elements: [Int: AXRef] = [:]
     var hasPage = false
     var isLoaded = true
+    var address: URL?
+    var isBusy = false
+    var pageText = 0
     guard let window = window(of: pid) else {
       return ScreenRead(
         state: ScreenState(
@@ -112,7 +121,7 @@ enum ScreenReader {
     let title = string(attribute(window, kAXTitleAttribute))
     let bounds = frame(
       attribute(window, kAXPositionAttribute), attribute(window, kAXSizeAttribute))
-    let deadline = Date().addingTimeInterval(3)
+    let deadline = ContinuousClock.now + .seconds(3)
     var visited = 0
     var lastText = ""
     var hiddenLinks = 0
@@ -130,7 +139,7 @@ enum ScreenReader {
     }
 
     func walk(_ node: AXUIElement, depth: Int, inPage: Bool) -> String {
-      guard visited < 9000, depth < 90, elements.count < 400, Date() < deadline else { return "" }
+      guard visited < 9000, depth < 90, elements.count < 400, ContinuousClock.now < deadline else { return "" }
       visited += 1
       var raw: CFArray?
       guard
@@ -157,21 +166,33 @@ enum ScreenReader {
       if role == "AXWebArea" {
         hasPage = true
         // Absent in some browsers, which then count as still loading.
-        if !inPage { isLoaded = isLoaded && attribute(node, "AXLoaded") as? Bool == true }
+        if !inPage {
+          isLoaded = isLoaded && attribute(node, "AXLoaded") as? Bool == true
+          if address == nil { address = attribute(node, kAXURLAttribute) as? URL }
+        }
       }
       let isSecure = subrole == "AXSecureTextField"
       let titleText = string(values[2])
       let detail = string(values[3])
       var label = titleText.isEmpty ? detail : titleText
       if label.isEmpty { label = string(values[9]) }
-      let children = (values[7] as? [AXUIElement]) ?? []
+      var children = (values[7] as? [AXUIElement]) ?? []
+      // A long list names every row it has. Each costs a question to the app only to be left out,
+      // so take the rows in view when the list can tell them.
+      if !page, children.count > 60, role == kAXTableRole || role == kAXOutlineRole,
+        let rows = attribute(node, kAXVisibleRowsAttribute) as? [AXUIElement], !rows.isEmpty
+      {
+        children = (element(attribute(node, kAXHeaderAttribute)).map { [$0] } ?? []) + rows
+      }
 
       // Chromium gives what is scrolled away no size, other browsers a place outside the window.
       let isVisible = isInside && (rect.map { $0.width > 1 && $0.height > 1 } ?? !page)
+      if isVisible, role == kAXProgressIndicatorRole || role == kAXBusyIndicatorRole { isBusy = true }
       if role == "AXStaticText" {
         guard isVisible || page else { return "" }
         let text = string(values[4]).isEmpty ? label : string(values[4])
         add(text)
+        if page { pageText += text.utf8.count }
         if page, isVisible { see() }
         return text
       }
@@ -192,11 +213,13 @@ enum ScreenReader {
         // Links and buttons are named by what is inside them when they have no name.
         if !isText, label.isEmpty {
           let mark = lines.count
+          let before = pageText
           inner = children.prefix(40).map { walk($0, depth: depth + 1, inPage: page) }
             .filter { !$0.isEmpty }.joined(separator: " ")
           // Text inside is the name now, not a line of its own.
           let nested = lines[mark...].filter { if case .control = $0 { true } else { false } }
           lines.replaceSubrange(mark..., with: nested)
+          pageText = before
           label = inner
         }
         let value = isSecure ? "" : (isText || kind == .checkbox || kind == .radio ? string(values[4]) : "")
@@ -225,7 +248,8 @@ enum ScreenReader {
       state: ScreenState(
         app: app, window: title, isBrowser: browser, lines: lines,
         inView: inView.map { $0.first..<min($0.last + 1, lines.count) }),
-      elements: elements, pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded)
+      elements: elements, pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded,
+      address: address, isBusy: isBusy, pageText: pageText)
   }
 }
 
@@ -252,8 +276,15 @@ enum ScreenReader {
   private var browser: URL?
   /// What was on screen before a step that should change it.
   private var before: ScreenState?
-  /// A page just asked for is empty at first, and calls itself loaded before its data is there.
-  private var isNewPage = false
+  /// The page just asked for. It is empty at first, and calls itself loaded before its data is there.
+  private var newPage: URL?
+  /// The page that was there before it.
+  private var oldPage: URL?
+  private var changes: ScreenChanges?
+  /// Changes heard before the last step, so that only what the step did counts.
+  private var heard = 0
+  /// Nothing has been done yet, so what is on screen has been there all along.
+  private var isUntouched = false
   private var tabs = true
 
   /// Starts in the app selected in Openfall when the task may use it. Otherwise that app is only
@@ -265,9 +296,23 @@ enum ScreenReader {
     current = allowed ? Desktop.running(target) : nil
     selected = target
     last = nil
+    newPage = nil
+    oldPage = nil
+    isUntouched = true
+    listen(to: current)
   }
 
-  func end() { last = nil }
+  func end() {
+    last = nil
+    listen(to: nil)
+  }
+
+  private func listen(to app: NSRunningApplication?) {
+    guard changes?.pid != app?.processIdentifier else { return }
+    changes?.stop()
+    changes = app.map { ScreenChanges(pid: $0.processIdentifier) }
+    heard = 0
+  }
 
   /// Gives every app back the accessibility flag it had. Called when Openfall quits: building the
   /// tree again takes Chromium several seconds.
@@ -310,47 +355,73 @@ enum ScreenReader {
       throw Problem("Openfall needs Accessibility access to read \(label). Turn it on in Settings.")
     }
     // A window that is covered or on another Space often has no readable page.
-    for attempt in 0..<15 where !app.isActive {
-      if attempt % 5 == 0 { Self.bringForward(app) }
-      try await Task.sleep(for: .milliseconds(100))
-    }
+    let wasInFront = app.isActive
+    try await bringToFront(app, within: .milliseconds(1500))
+    listen(to: app)
     let isFirst = wake(app)
     let browser = ScreenReader.isBrowser(app.bundleIdentifier)
     let pid = app.processIdentifier
     let tabs = tabs
     func read() async -> ScreenRead {
-      await Task.detached { ScreenReader.read(pid: pid, app: label, browser: browser, tabs: tabs) }.value
+      await Task.detached(priority: .userInitiated) {
+        ScreenReader.read(pid: pid, app: label, browser: browser, tabs: tabs)
+      }.value
     }
-    // Settled means two equal reads in a row; a page gets longer than a window.
-    var previous = await read()
-    var retries = 0
-    let start = ContinuousClock.now
-    let before = before
+
+    let clock = ContinuousClock()
+    let start = clock.now
+    let end = start + .milliseconds(isFirst ? 12000 : browser ? 5000 : 1500)
+    let (before, newPage, oldPage) = (before, newPage, oldPage)
     self.before = nil
-    let shortest: Duration = .milliseconds(isNewPage ? 1500 : 0)
-    isNewPage = false
-    let end = ContinuousClock.now + .milliseconds(isFirst ? 12000 : browser ? 5000 : 1500)
-    while ContinuousClock.now < end {
-      try await Task.sleep(for: .milliseconds(browser ? 250 : 120))
+    self.newPage = nil
+    // How long a screen that says what changes must be still, and how often another one is read.
+    let rest: Duration = .milliseconds(newPage != nil ? 350 : browser ? 120 : 60)
+    let pause: Duration = .milliseconds(browser ? 250 : 120)
+    // The first look at an app that was already in front: there is nothing to wait for.
+    let isUntouched = isUntouched && wasInFront && !isFirst && before == nil && newPage == nil
+    self.isUntouched = false
+
+    var previous: ScreenRead?
+    var retries = 0
+    while true {
+      // Not longer than one pause at a time: a page with a clock never rests.
+      if !isUntouched { try await changes?.settle(for: rest, until: min(end, clock.now + pause)) }
+      let mark = changes?.count
+      let next = await read()
+      let age = clock.now - start
       // Another app can take the front while this one comes forward. Try again, but do not
       // fight a user who went elsewhere.
-      if !app.isActive, retries < 3, previous.elements.isEmpty {
+      if !app.isActive, retries < 3, next.elements.isEmpty, clock.now < end {
         retries += 1
         Self.bringForward(app)
         try await Task.sleep(for: .milliseconds(400))
+        continue
       }
-      let next = await read()
-      let age = ContinuousClock.now - start
-      let isSame = next.state == previous.state
+      // Settled means still, or two equal reads in a row for an app that does not say.
+      let isStill = mark != nil && changes?.count == mark && (mark! > heard || isUntouched)
+      let isSame = previous.map { $0.state == next.state } ?? false
       // A loaded page with a clock or live numbers never stands still; its controls do.
-      let isLive = next.isLoaded && age > .milliseconds(600) && next.shape == previous.shape
-      let settled = (isSame || isLive) && (!browser || next.hasPage)
+      let isLive = next.isLoaded && age > .milliseconds(600) && previous.map { $0.shape == next.shape } ?? false
+      let isSettled = (isStill || isSame || isLive) && (!browser || next.hasPage)
+      // A page that was asked for gets time to fetch its data, unless it is plainly there.
+      let isThere = newPage.map { age > .milliseconds(1500) || Self.hasArrived(next, at: $0, from: oldPage) } ?? true
       previous = next
       // Right after a click the old page is still there: give the new one a moment to begin.
-      if settled, age > shortest, before != next.state || age > .milliseconds(900) { break }
+      if isSettled, isThere, before != next.state || age > .milliseconds(900) { break }
       if next.isLoaded, age > .milliseconds(2500) { break }
+      if clock.now >= end { break }
+      // Look again when something changes, or after the pause.
+      let again = min(end, clock.now + pause)
+      if let mark, let changes {
+        try await changes.change(after: mark, until: again)
+      } else {
+        try await Task.sleep(until: again, clock: .continuous)
+      }
     }
+    guard let previous else { throw CancellationError() }
     last = previous
+    self.oldPage = previous.address
+    heard = changes?.count ?? 0
     #if DEBUG
       if let flag = CommandLine.arguments.firstIndex(of: "--trace"),
         CommandLine.arguments.indices.contains(flag + 1),
@@ -361,6 +432,45 @@ enum ScreenReader {
       }
     #endif
     return previous.state
+  }
+
+  /// True when this is the page that was asked for, with something to read on it and nothing on its
+  /// way. A page that fetches its content shows only its menus at first; it gets the full time.
+  static func hasArrived(_ read: ScreenRead, at asked: URL, from old: URL?) -> Bool {
+    guard read.isLoaded, !read.isBusy, let address = read.address, read.pageText >= 200 else {
+      return false
+    }
+    func bare(_ url: URL) -> String {
+      let host = url.host()?.lowercased() ?? ""
+      return (host.hasPrefix("www.") ? String(host.dropFirst(4)) : host)
+    }
+    func whole(_ url: URL) -> String {
+      let path = url.path()
+      return bare(url) + (path.hasSuffix("/") ? String(path.dropLast()) : path) + "?" + (url.query() ?? "")
+        + "#" + (url.fragment() ?? "")
+    }
+    if whole(address) == whole(asked) { return true }
+    // Sites often send a visitor on to another page of theirs.
+    guard let old else { return false }
+    return bare(address) == bare(asked) && whole(address) != whole(old)
+  }
+
+  /// Asks for the front every half second and returns as soon as the app has it, or when time is up.
+  @discardableResult private func bringToFront(_ app: NSRunningApplication, within time: Duration)
+    async throws -> Bool
+  {
+    let end = ContinuousClock.now + time
+    var asked: ContinuousClock.Instant?
+    while !app.isActive {
+      let now = ContinuousClock.now
+      if now >= end { return false }
+      if asked.map({ now - $0 > .milliseconds(500) }) ?? true {
+        Self.bringForward(app)
+        asked = now
+      }
+      try await Task.sleep(for: .milliseconds(15))
+    }
+    return true
   }
 
   /// True when the app has only now been asked to build its page tree.
@@ -381,17 +491,19 @@ enum ScreenReader {
     case .click, .search, .url, .press, .type(_, _, true): before = last?.state
     default: before = nil
     }
+    isUntouched = false
     switch step {
     case .open(let name):
       try await Desktop.perform(.open(name), target: "", pid: nil, expected: nil)
-      for _ in 0..<50 {
+      let end = ContinuousClock.now + .seconds(5)
+      while ContinuousClock.now < end {
         if let app = Desktop.running(name), app.isFinishedLaunching {
           current = app
+          listen(to: app)
           if ScreenReader.isBrowser(app.bundleIdentifier) { browser = nil }
-          Self.bringForward(app)
-          if app.isActive { return }
+          if try await bringToFront(app, within: .milliseconds(500)) { return }
         }
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(25))
       }
       guard current == Desktop.running(name), current != nil else {
         throw Problem("\(name) did not open.")
@@ -426,8 +538,8 @@ enum ScreenReader {
     }
     current = try await NSWorkspace.shared.open(
       [url], withApplicationAt: browser, configuration: config)
-    isNewPage = true
-    try await Task.sleep(for: .milliseconds(150))
+    newPage = url
+    listen(to: current)
   }
 
   /// Brings the task's app forward and proves it is the one the step was decided for.
@@ -435,11 +547,7 @@ enum ScreenReader {
     guard let app = current, let last, last.state == screen, last.pid == app.processIdentifier,
       !app.isTerminated
     else { throw Problem("The app changed since the screen was read.") }
-    for attempt in 0..<20 {
-      if app.isActive { return app }
-      if attempt % 5 == 0 { Self.bringForward(app) }
-      try await Task.sleep(for: .milliseconds(100))
-    }
+    if try await bringToFront(app, within: .seconds(2)) { return app }
     throw Problem("\(screen.app) could not be brought to the front.")
   }
 
@@ -504,10 +612,10 @@ enum ScreenReader {
     _ control: ScreenControl
   ) async throws {
     AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-    try await Task.sleep(for: .milliseconds(120))
-    if ScreenReader.attribute(element, kAXFocusedAttribute) as? Bool != true {
+    let hasFocus = { ScreenReader.attribute(element, kAXFocusedAttribute) as? Bool == true }
+    if try await !Self.wait(.milliseconds(120), until: hasFocus) {
       try click(element, in: app)
-      try await Task.sleep(for: .milliseconds(200))
+      _ = try await Self.wait(.milliseconds(200), until: hasFocus)
     }
     // Keys go to whatever has focus, so it must be this very field.
     let root = AXUIElementCreateApplication(app.processIdentifier)
@@ -544,12 +652,23 @@ enum ScreenReader {
       }
       try await Task.sleep(for: .milliseconds(12))
     }
-    if submit || !old.isEmpty { try await Task.sleep(for: .milliseconds(150)) }
+    // The keys are on their way; the field shows when they have arrived.
+    _ = try await Self.wait(.milliseconds(150)) { value().hasSuffix(text) && value() != old + text }
     // Never send or search for the old text and the new one run together.
     if !old.isEmpty, value() == old + text {
       throw Problem("The old text could not be replaced; the field now has “\(old + text)”.")
     }
     if submit { try post(36, [], to: app) }
+  }
+
+  /// Looks again every few milliseconds, for at most `time`.
+  private static func wait(_ time: Duration, until isDone: () -> Bool) async throws -> Bool {
+    let end = ContinuousClock.now + time
+    while !isDone() {
+      if ContinuousClock.now >= end { return false }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    return true
   }
 
   /// Selects what a field holds, so that typing replaces it. Browsers ignore ⌘A sent to them this

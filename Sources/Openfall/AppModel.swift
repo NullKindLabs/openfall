@@ -47,6 +47,43 @@ enum KeyStore {
   let bar = QuickBar()
   let visited = BrowserHistory()
   private(set) var activity: [Activity] = []
+  var settingsPage = SettingsPage.general
+
+  /// What still keeps Openfall from working, the most important first.
+  enum Missing: Identifiable {
+    case key, control, hex, microphone
+    var id: Self { self }
+    var title: String {
+      switch self {
+      case .key: "OpenCode key"
+      case .control: "Accessibility"
+      case .hex: "Hex"
+      case .microphone: "Microphone"
+      }
+    }
+    var detail: String {
+      switch self {
+      case .key: "Needed for longer tasks. Opening apps and sites works without one."
+      case .control: "Lets Openfall read and use your apps."
+      case .hex: "A free app that turns your speech into text on this Mac. You can type without it."
+      case .microphone: "Used only while the bar listens."
+      }
+    }
+    var button: String {
+      switch self {
+      case .key: "Add key"
+      case .control, .microphone: "Allow"
+      case .hex: "Get Hex"
+      }
+    }
+  }
+  var missing: [Missing] {
+    var result: [Missing] = []
+    if key.isEmpty { result.append(.key) }
+    if !canControl { result.append(.control) }
+    if !Self.hasTranscriber { result.append(.hex) } else if microphone != .authorized { result.append(.microphone) }
+    return result
+  }
   private(set) var tokens = 0
   @ObservationIgnored private var countedTokens = 0
 
@@ -100,7 +137,11 @@ enum KeyStore {
 
     AppDelegate.toggleBar = { [bar] in bar.toggle() }
     AppDelegate.keepWindow()
+    // Looks through the app folders once, which takes a moment, before anything asks for it.
+    Task.detached(priority: .utility) { _ = InstalledApps.catalog }
+    watchPermissions()
     visited.refresh()
+    bar.task = agent.loop
     agent.loop.approvals = { [weak self] in self?.approvals ?? .all }
     agent.isListening = { [bar] in bar.isAnswering }
     agent.onChange = { [weak self] in self?.changed($0) }
@@ -124,6 +165,11 @@ enum KeyStore {
   func record(_ request: String, _ outcome: Activity.Outcome, _ result: String) {
     activity.insert(Activity(request: request, outcome: outcome, result: result), at: 0)
     if activity.count > 50 { activity.removeLast() }
+  }
+  func runAgain(_ request: String) {
+    if !bar.isOpen { bar.open(docked: true, listens: false) }
+    bar.typed(request)
+    bar.submit()
   }
   func clearActivity() { activity.removeAll { $0.outcome != .running } }
 
@@ -173,6 +219,22 @@ enum KeyStore {
   }
 
   // MARK: Permissions
+
+  /// The switches are in System Settings. macOS says when the one for Accessibility changes, a
+  /// moment before it counts; the other is looked at when the user comes back.
+  private func watchPermissions() {
+    DistributedNotificationCenter.default().addObserver(
+      forName: Notification.Name("com.apple.accessibility.api"), object: nil, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in
+        try? await Task.sleep(for: .milliseconds(300))
+        self?.checkPermissions()
+      }
+    }
+    NotificationCenter.default.addObserver(
+      forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+    ) { [weak self] _ in MainActor.assumeIsolated { self?.checkPermissions() } }
+  }
 
   func checkPermissions() {
     // Setting a value again would redraw the window.

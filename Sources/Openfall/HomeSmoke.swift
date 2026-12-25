@@ -1,9 +1,11 @@
 #if DEBUG
   import AppKit
   import OpenfallCore
+  @preconcurrency import ScreenCaptureKit
   import SwiftUI
 
-  /// `--home-pictures FOLDER`: draws every page of the home window to PNG files, then quits.
+  /// `--home-pictures FOLDER`: draws the window, the settings and the bar in every state to PNG
+  /// files, light and dark, then quits. No microphone, apps or network.
   @MainActor enum HomeSmoke {
     static func runIfAsked(_ model: AppModel) async {
       if let flag = CommandLine.arguments.firstIndex(of: "--home-task"),
@@ -19,27 +21,128 @@
         CommandLine.arguments.indices.contains(flag + 1)
       else { return }
       let folder = URL(fileURLWithPath: CommandLine.arguments[flag + 1])
-      for page in Page.allCases {
-        for size in [CGSize(width: 940, height: 660), CGSize(width: 820, height: 580)] {
-          let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .fullSizeContentView],
-            backing: .buffered, defer: false)
-          window.isReleasedWhenClosed = false
-          let view = NSHostingView(rootView: HomeWindow(model: model, page: page))
-          view.sizingOptions = []
-          window.contentView = view
-          window.setContentSize(size)
-          window.orderFrontRegardless()
-          try? await Task.sleep(for: .milliseconds(page == .home ? 2200 : 300))
-          guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
-          view.cacheDisplay(in: view.bounds, to: bitmap)
-          try? bitmap.representation(using: .png, properties: [:])?
-            .write(to: folder.appendingPathComponent("\(page.rawValue)-\(Int(size.width)).png"))
-          window.close()
+      try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      AppDelegate.hide()
+      for look in [NSAppearance.Name.aqua, .darkAqua] {
+        NSApp.appearance = NSAppearance(named: look)
+        let name = look == .aqua ? "light" : "dark"
+        model.clearActivity()
+        await draw(HomeWindow(model: model), CGSize(width: 640, height: 600), folder, "home-empty-\(name)")
+        model.record("Open my CI dashboard", .done, "Opened")
+        model.record("Find the opening hours of the city library", .stopped, "Stopped with Esc.")
+        model.record(
+          "What is on this page about pricing?", .done,
+          "Three plans are listed. The free plan has one project, Team costs 12 a month for each person, and prices for larger companies are on request.")
+        model.record("Open Notes", .done, "Opened")
+        await draw(HomeWindow(model: model), CGSize(width: 640, height: 600), folder, "home-\(name)")
+        await draw(HomeWindow(model: model), CGSize(width: 480, height: 420), folder, "home-small-\(name)")
+        for page in SettingsPage.allCases {
+          await draw(
+            SettingsForm(model: model, page: page).frame(width: 560), nil, folder,
+            "settings-\(page.rawValue.lowercased())-\(name)")
         }
+        await drawTask(folder, name)
       }
       print("PASS pages drawn")
       exit(0)
+    }
+
+    /// The real window server picture: glass and native controls do not draw themselves elsewhere.
+    static func picture(_ window: NSWindow, _ folder: URL, _ name: String) async {
+      guard let content = try? await SCShareableContent.currentProcess,
+        let shared = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) })
+      else { return print("no picture of", name) }
+      let config = SCStreamConfiguration()
+      config.width = Int(window.frame.width * 2)
+      config.height = Int(window.frame.height * 2)
+      config.showsCursor = false
+      guard
+        let image = try? await SCScreenshotManager.captureImage(
+          contentFilter: SCContentFilter(desktopIndependentWindow: shared), configuration: config)
+      else { return print("no picture of", name) }
+      try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
+        .write(to: folder.appendingPathComponent(name + ".png"))
+    }
+
+    private static func draw(_ page: some View, _ size: CGSize?, _ folder: URL, _ name: String) async {
+      let view = NSHostingView(rootView: page)
+      let size = size ?? view.fittingSize
+      view.sizingOptions = []
+      let window = NSWindow(
+        contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .fullSizeContentView],
+        backing: .buffered, defer: false)
+      window.titlebarAppearsTransparent = true
+      window.titleVisibility = .hidden
+      window.isReleasedWhenClosed = false
+      window.contentView = view
+      window.setContentSize(size)
+      window.center()
+      window.orderFrontRegardless()
+      try? await Task.sleep(for: .milliseconds(500))
+      await picture(window, folder, name)
+      window.close()
+    }
+
+    /// A made-up Mac and model, to show a task in the bar in each of its states.
+    @MainActor private final class DemoWorld: AgentWorld {
+      var turn = 0
+      func resolveApp(_ name: String) -> String? { name }
+      func observe() async throws -> ScreenState {
+        ScreenState(
+          app: "Mail", window: "Inbox",
+          lines: [
+            .text("\(turn)"), .control(ScreenControl(id: 1, kind: .area, label: "Message")),
+            .control(ScreenControl(id: 2, kind: .button, label: "Send")),
+          ])
+      }
+      func perform(_ step: AgentStep, on screen: ScreenState) async throws {
+        turn += 1
+        try await Task.sleep(for: .milliseconds(1600))
+      }
+    }
+    private final class DemoBrain: AgentBrain, @unchecked Sendable {
+      var turn = -1
+      let replies = [
+        #"{"do":"type","id":1,"text":"Running ten minutes late"}"#, #"{"do":"click","id":2}"#,
+        #"{"do":"ask","text":"Which Sam do you mean, Sam Lee or Sam Ortiz?"}"#,
+        #"{"do":"answer","text":"The note to Sam Lee is written and waits in Drafts."}"#,
+      ]
+      func reply(system: String, user: String) async throws -> (String, tokens: Int) {
+        turn += 1
+        return (replies[min(turn, 3)], 1)
+      }
+    }
+    private static func drawTask(_ folder: URL, _ name: String) async {
+      let loop = AgentLoop(world: DemoWorld())
+      loop.approvals = { Approvals(everyday: true, serious: true) }
+      let bar = QuickBar(isCheck: true)
+      bar.task = loop
+      bar.isAgentActive = { loop.state.isActive }
+      loop.onChange = { bar.agentChanged($0) }
+      func shot(_ what: String) async {
+        try? await Task.sleep(for: .milliseconds(700))
+        if let panel = bar.panel { await picture(panel, folder, "bar-\(what)-\(name)") }
+      }
+      func wait(_ isThere: (AgentLoop.State) -> Bool) async {
+        for _ in 0..<200 where !isThere(loop.state) { try? await Task.sleep(for: .milliseconds(20)) }
+      }
+      bar.open(listens: false)
+      await shot("empty")
+      bar.typed("Tell Sam I am running late")
+      await shot("typed")
+      loop.start(goal: "Tell Sam I am running late", granted: ["Mail"], brain: DemoBrain())
+      bar.typed("")
+      await wait { $0 == .acting }
+      await shot("working")
+      await wait { if case .confirming = $0 { true } else { false } }
+      await shot("confirm")
+      loop.respond(true)
+      await wait { if case .asking = $0 { true } else { false } }
+      await shot("question")
+      loop.answer("Sam Lee")
+      await wait { !$0.isActive }
+      await shot("done")
+      bar.close()
     }
 
     /// `--home-task "SITE|TASK" --key-stdin`: the real window, screen and model. SITE opens from the

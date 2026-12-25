@@ -1,6 +1,6 @@
 # Development notes
 
-How Openfall is built and checked, and how each part came to be. The numbers 0.5 to 0.18 below are the private prototypes that came before the first public release, 0.0.1. Newer sections replace older ones where they differ: popups and approvals work as described under 0.18. For what the app does today, read the [README](../README.md).
+How Openfall is built and checked, and how each part came to be. The numbers 0.5 to 0.18 below are the private prototypes that came before the first public release, 0.0.1. Newer sections replace older ones where they differ: the window, the bar and its pauses work as described under *Speed and one bar*, popups and approvals as under 0.18. For what the app does today, read the [README](../README.md).
 
 ## Build and launch
 
@@ -44,6 +44,20 @@ The checklist shows completed, current and upcoming steps with an approval butto
 
 Run `swift run Openfall --check-sequence` in a debug build to preview `open Safari then open Calculator`, approve each step separately, verify no second action runs early, check history and Calculator visibility, and reset.
 
+### Speed and one bar, after 0.0.1
+
+**Starting.** What a request is decides how long it waits: apps and known sites start at once, web searches and unknown addresses after 0.45 s, tasks after 0.65 s, and an unfinished sentence after 1.3 s (`BarRoute.delay`). A phrase ends after 0.35 s of quiet while the bar waits for a request, 0.5 s during a task and 0.8 s for an answer. "And search for…" within 8 seconds joins the request before it. *Wait longer before starting* in Settings brings the long pauses back.
+
+**Looking.** `ScreenChanges` listens for the changes an app announces, so `DesktopWorld.observe` goes on when the window has settled instead of after a fixed time. The old times are now the longest it waits. Apps that announce nothing are read twice, as before. Only the visible rows of long tables are read.
+
+**Thinking.** The model may answer with up to five steps, `{"steps":[…]}`, of clicking, typing and pressing. Each one passes `AgentPolicy`, the popups and the attempt limit on its own, just before it happens, on the screen as it is then. The rest of a plan is dropped when the controls change, a step fails or you decline one. The connection to the provider is opened when the bar opens and is kept.
+
+**Computing.** `ScreenState.rendered` is one pass over the page and runs once for each look. `SiteBook` compares words as bytes and remembers the last request. The history is not sorted again when no browser has written to its file. Nothing polls: permissions are looked at when macOS or the app says so.
+
+**The bar is the task.** Steps, questions and the answer show in the bar you asked from; the card in the corner is only for tasks started elsewhere. Your words are set in New York, Openfall's in San Francisco, and color means state only (`Look.swift`). Settings are the standard window, ⌘,.
+
+`Tests/OpenfallCoreTests/SpeedTests.swift` compares the new page text and word matching with the old code on random input. `Openfall --home-pictures FOLDER` draws the window, the settings and the bar in every state, light and dark.
+
 ### Home window, popups off and a DMG in 0.18
 
 **Install:** `scripts/build-app.sh && scripts/build-dmg.sh` makes `.build/Openfall-VERSION-arm64.dmg` and `.build/SHA256SUMS.txt`. Open it and drag Openfall to Applications. It is signed with your local identity and not notarized, so other Macs will refuse it at first. Voice needs Hex in Applications.
@@ -59,7 +73,7 @@ Run `swift run Openfall --check-sequence` in a debug build to preview `open Safa
 
 Password fields, password managers, terminals, System Settings, and unencrypted public sites stay refused in every setting. With popups off, addresses with a query are refused too, because text from a page could leave the Mac inside one. A page can still mislead the model, so keep the second switch on.
 
-In a debug build, `Openfall --home-pictures FOLDER` draws every page, and `--home-task "SITE|TASK" --key-stdin` runs the real window, screen and model.
+In a debug build, `--home-task "SITE|TASK" --key-stdin` runs the real window, screen and model.
 
 ### Always-on bar and your own sites in 0.17
 
