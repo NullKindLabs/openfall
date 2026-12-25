@@ -7,7 +7,10 @@ accessibility tree, acts one verified step at a time, and asks before anything
 serious. The existing macOS SwiftUI app is separate and unchanged; this tree
 holds the **Windows 11** and **Linux** desktop app.
 
-Build, test and packaging commands live in [BUILD.md](BUILD.md).
+Build, test and packaging commands live in [BUILD.md](BUILD.md). The
+cross-platform feature/limits matrix (including which macOS features are
+intentionally absent here) is in
+[../docs/platform-support.md](../docs/platform-support.md).
 
 ## What works
 

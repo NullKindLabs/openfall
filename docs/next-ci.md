@@ -49,37 +49,50 @@ branch itself.
 
 ## What runs on each platform
 
-The Linux job also runs the CI packaging/workflow self-checks; macOS additionally runs the
-native Swift test executable, voice session checks, Afterquill speech bundle build and DMG
-packaging. The offline checks are run without provider API keys (`unset ...` before Swift
-and packaging runs) and make no model/API calls.
+The offline checks are the Swift/static checks (`privacy`, `packaging`, `capture`, `voice`,
+`read-only`, plus `control` and `workflows` on Linux) and run without provider API keys
+(`unset ...` before Swift and packaging runs); they make no model/API calls. macOS additionally
+runs the native Swift test executable, voice session checks, Afterquill speech bundle build
+and DMG packaging. The Linux job also runs the CI packaging/workflow self-checks (`bash -n`,
+Python compilation, workflow guardrails and artifact selftest).
 
 ## Desktop (Windows 11 compatible and Linux) platform jobs
 
 The workflow reads the contract in `desktop/BUILD.md` (Windows 11 + Linux desktop app under
 `desktop/`, Python 3.11+ engine + PySide6 UI; the macOS SwiftUI app stays in `Sources/`).
 
-- **Linux (`ubuntu-24.04`)**: runs the Linux offline checks above, then installs the runtime
-  and test packages listed in `desktop/BUILD.md` (`python3-gi`, GTK4, AT-SPI, Secret Service,
-  X11/XTest, Xvfb, `dbus-x11`, `at-spi2-core`, portals, PipeWire, Qt xcb/EGL libraries),
-  installs `desktop/requirements-dev.txt`, runs the desktop suite under
-  `dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24"` with
-  `WINDWAKE_TEST_REAL_LINUX=1`, `AT_SPI_BUS_ADDRESS=` and offscreen Qt (provider keys
-  removed), then runs `desktop/scripts/package-linux.sh` with the test `VERSION`. It stages
-  `desktop/dist/linux/Windwake-linux-x86_64.tar.gz` and, when produced, the
+- **Linux (`ubuntu-24.04`)**: runs the offline checks above (`privacy`, `packaging`, `capture`,
+  `voice`, `read-only`, `control`, `workflows`), then installs the runtime and test packages
+  listed in `desktop/BUILD.md` (`python3-gi`, GTK4, AT-SPI, Secret Service, X11/XTest, Xvfb,
+  `dbus-x11`, `xauth`, `at-spi2-core`, base portal, PipeWire, Qt xcb/EGL libraries), installs
+  `desktop/requirements-dev.txt`, and runs the canonical `desktop/scripts/test.sh -rs` under
+  `dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24"` with `QT_QPA_PLATFORM=offscreen`
+  and provider keys removed. `AT_SPI_BUS_ADDRESS` is deliberately left unset so GTK/libatspi
+  discover the accessibility bus through the fresh session bus and X display; the real
+  AT-SPI/X11 fixture tests then run instead of skipping. It builds the Linux archive/`.deb`
+  with the test `VERSION`, runs `desktop/scripts/verify-linux-package.sh` (archive layout,
+  checksums, `--version`, `--self-check` inside a private session bus, `.deb` metadata/layout),
+  and stages `desktop/dist/linux/Windwake-linux-x86_64.tar.gz` and the
   `windwake_*_amd64.deb` package.
 - **Windows 11 compatible (`windows-2025`)**: installs `desktop/requirements-dev.txt` and
-  `desktop/requirements-windows.txt`, runs `python -m pytest desktop/tests -q` with
-  `QT_QPA_PLATFORM=offscreen` and provider keys removed (Windows adapter tests; interactive
-  UIA Notepad checks skip unless a self-hosted interactive desktop is opted in), then runs
-  `powershell -ExecutionPolicy Bypass -File desktop/scripts/package-windows.ps1`. It stages
+  `desktop/requirements-windows.txt`, runs `python -m pytest desktop/tests -q -rs` with
+  `QT_QPA_PLATFORM=offscreen`, `WINDWAKE_DISABLE_HOTKEY=1` and provider keys removed
+  (Windows adapter tests; interactive UIA Notepad checks skip unless a self-hosted interactive
+  desktop is opted in), then runs
+  `powershell -ExecutionPolicy Bypass -File desktop/scripts/package-windows.ps1`. The script
+  verifies the zip layout itself and writes standard `<sha256>  <filename>` checksums; CI then
+  verifies `desktop/dist/windows` with `scripts/check-ci-checksums.py`. It stages
   `desktop/dist/windows/Windwake-windows-x64.zip` and, when `ISCC.exe` is present, the
   generated `Windwake-Setup-*.exe` installer. GitHub's `windows-2025` runner is a
   Windows Server 2025 x64 image (Windows 11 compatible toolchain/target; it is not a
   Windows 11 client image; interactive desktop checks need a real Windows 11 machine).
-- **macOS (`macos-26`, Apple Silicon)**: checks offline audits, Swift tests, voice session
-  checks, pinned Afterquill speech bundle, release app, DMG and checksum verification as
-  described below.
+- **macOS (`macos-26`, Apple Silicon)**: checks offline audits (including
+  `scripts/check-readonly-offline.py`), Swift tests, voice session checks, pinned Afterquill
+  speech bundle, release app, DMG and checksum verification as described below. The read-only
+  script statically checks the safety boundaries on every platform and, when Swift is present
+  (always on the macOS runner), compiles the real `OpenfallCore` sources with a temporary
+  offline harness in a temp directory; the Linux runner without Swift still runs the static
+  boundary checks and reports that the harness was skipped.
 
 All three jobs stage artifacts with `scripts/ci-test-artifacts.py stage` (writing
 `BUILD-INFO.txt` + `SHA256SUMS.txt`) only after their checks/builds succeed, then upload
@@ -92,7 +105,9 @@ named `windwake-*` artifacts.
 1. Verify `arm64` runner and `git rev-parse HEAD` equals the exact `meta` commit; print
    `xcodebuild -version`, `swift --version`, `python3 --version`.
 2. `scripts/check-privacy.sh`, `scripts/check-packaging-offline.sh`,
-   `scripts/check-capture-offline.sh`, `scripts/check-voice-offline.sh`.
+   `scripts/check-capture-offline.sh`, `scripts/check-voice-offline.sh`,
+   `scripts/check-readonly-offline.py` (static boundary checks plus the Swift `OpenfallCore`
+   harness).
 3. `swift run OpenfallChecks` and `scripts/check-voice-session.sh` (provider keys unset).
 4. Restore/build and verify the pinned transcription-only Afterquill speech bundle
    (`scripts/build-speech-helper.sh`, `scripts/verify-speech-bundle.sh --expected-arch arm64`).
@@ -174,11 +189,20 @@ python3 scripts/check-ci-checksums.py <extracted-artifact-dir>
 # Logged command runner used by CI (logs to $CI_LOG_DIR or .ci-logs)
 python3 scripts/ci-run-logged.py <name> -- <command> [args...]
 
-# Existing offline checks
+# Offline checks
 ./scripts/check-privacy.sh
 ./scripts/check-packaging-offline.sh
 ./scripts/check-capture-offline.sh
 ./scripts/check-voice-offline.sh
+python3 scripts/check-readonly-offline.py
+python3 scripts/check-control-offline.py .
+python3 scripts/check-workflows-offline.py .
+
+# Desktop tests and packaging smoke checks
+bash desktop/scripts/test.sh -rs
+bash desktop/scripts/package-linux.sh
+bash desktop/scripts/verify-linux-package.sh
+# Windows PowerShell: see desktop/BUILD.md for pytest + package-windows.ps1 + checksum check
 ```
 
 On macOS Apple Silicon additionally run `swift run OpenfallChecks`,
@@ -204,54 +228,76 @@ in `.github/workflows/ci.yml`.
   `ci.yml` and `release.yml` (triggers, permissions, exact-SHA checkout, gated delivery,
   artifact naming/retention, tag-only release publishing).
 
-## Integration needs and unresolved dependencies
+## Integration status and remaining gaps
 
-- **Desktop implementation is a sibling workstream.** This commit owns `.github/workflows/`
-  and the new CI packaging scripts only; it does not commit `desktop/`. The workflow is wired
-  to the contract in `desktop/BUILD.md` (`desktop/tests`, `desktop/scripts/package-linux.sh`,
-  `desktop/scripts/package-windows.ps1`, `desktop/requirements-dev.txt`,
-  `desktop/requirements-windows.txt`). Until those desktop files and the sibling worker's
-  implementation/tests are present in the PR branch, the Linux/Windows jobs cannot build
-  and the gated `deliver` job will correctly refuse to deliver any final artifacts. This is
-  intentional: no checks are skipped, no placeholders are reported as builds, and failures
-  produce `windwake-failure-logs-*` artifacts.
-- **Contract details to confirm once the desktop worker lands:**
-  - `desktop/scripts/package-linux.sh` must create `desktop/dist/linux/Windwake-linux-x86_64.tar.gz`
-    (always) and produce the `.deb` as `windwake_*_amd64.deb` when `dpkg-deb` is available.
-    The stage step includes matching `.deb` files automatically.
-  - `desktop/scripts/package-windows.ps1` must create `desktop/dist/windows/Windwake-windows-x64.zip`
-    (always); the optional `Windwake-Setup-*.exe` installer is staged automatically when
-    Inno Setup (`ISCC.exe`) is installed on the runner. Inno Setup is not installed by
-    `ci.yml`, so the zip is the standard Windows test artifact; install Inno Setup 6 in the
-    Windows job if the installer is wanted for owner testing.
-  - Linux tests need the `python3-gi` / AT-SPI packages from `desktop/BUILD.md`; CI sets
-    `PYTHONPATH=desktop:/usr/lib/python3/dist-packages` so the `setup-python` 3.12
-    interpreter can import system `gi` typelibs. If desktop packaging changes interpreter or
-    dependency layout, update the Linux job and re-run the workflow validator.
-  - Windows runner `windows-2025` is GitHub's Windows Server 2025 x64 image, used for
-    Windows 11 compatible builds; interactive Notepad UI Automation tests require a real
-    interactive Windows 11 session (`WINDWAKE_TEST_REAL_WINDOWS=1` on a self-hosted runner).
+- **Desktop implementation is present.** The `desktop/` tree (shared engine, Linux AT-SPI/X11/
+  portal adapters, Windows UI Automation adapter, PySide6 UI, tests, packaging scripts,
+  `requirements-dev.txt`, `requirements-windows.txt`) and the read-only Swift/desktop tooling
+  are in this branch. The Linux/Windows jobs run the real suite and package outputs; the
+  gated `deliver` job still refuses to deliver any final artifact if any platform job fails.
+- **Read-only offline checks are wired.** `scripts/check-readonly-offline.py` runs on both
+  Linux (static boundary checks; no Swift toolchain is installed there, so it reports the
+  intentional static-only note) and macOS (`macos-26` has Swift, so it also compiles the real
+  `OpenfallCore` sources with the offline harness). The Linux job also runs
+  `scripts/check-control-offline.py` and `scripts/check-workflows-offline.py`. The script no
+  longer contains host-specific Swift/compat paths and only adds the Linux linker flag on
+  Linux, so the same command is CI-portable.
+- **Linux test/package contract confirmed:** `desktop/scripts/test.sh` is the canonical test
+  entry point and CI calls it directly under `dbus-run-session` + `xvfb-run` with
+  `QT_QPA_PLATFORM=offscreen`, provider keys removed, and `AT_SPI_BUS_ADDRESS` left unset
+  (the old empty override suppressed real AT-SPI fixture execution). `package-linux.sh`
+  creates `desktop/dist/linux/Windwake-linux-x86_64.tar.gz` and (when `dpkg-deb` exists)
+  `windwake_<version>_amd64.deb`; it clears stale artifacts first. CI then runs
+  `desktop/scripts/verify-linux-package.sh` to check checksums, archive layout, `--version`,
+  `--self-check` inside a private session bus, and `.deb` metadata/layout before staging.
+- **Windows package contract confirmed:** `desktop/scripts/package-windows.ps1` creates
+  `desktop/dist/windows/Windwake-windows-x64.zip`, verifies the extracted
+  `Windwake\Windwake.exe`/README/LICENSE layout, writes standard `<sha256>  <filename>`
+  checksums, and writes the optional `Windwake-Setup-*.exe` only when Inno Setup (`ISCC.exe`)
+  is installed. CI verifies `desktop/dist/windows` with `scripts/check-ci-checksums.py` before
+  staging. Inno Setup is not installed by `ci.yml`, so the zip is the standard Windows test
+  artifact; the installer path remains optional.
+- **Runner and hardware limits:** `windows-2025` is GitHub's Windows Server 2025 x64 image
+  used for Windows 11 compatible builds; interactive Notepad UI Automation tests require
+  `WINDWAKE_TEST_REAL_WINDOWS=1` on a real interactive Windows 11 desktop. Linux real
+  AT-SPI/X11 fixture tests run when the Xvfb/session bus exposes the accessibility bridge and
+  otherwise skip with a reason; the private mock-portal tests always run. Linux CI installs
+  the base `xdg-desktop-portal`; a desktop user needing real RemoteDesktop/GlobalShortcuts
+  should install a backend such as `xdg-desktop-portal-gnome` as documented in
+  `desktop/BUILD.md`.
+- **macOS runner dependency:** `swift run OpenfallChecks` and the native DMG build require the
+  Apple silicon `macos-26` runner; the Swift suite must compile and pass there for `deliver`
+  to run. The Swift sources are owned by the shared macOS workstreams, and the full suite
+  cannot be executed in a Linux workspace. Shared Linux/macOS static checks plus the
+  read-only Swift harness are runnable locally.
+- **No Windows/Linux publishing:** `release.yml` remains tag-only macOS publishing; Windows
+  and Linux appear only as non-publishing PR/manual CI test artifacts. Do not add tag/release
+  publishing or write permissions to `ci.yml`.
 - **Workflow validator coupling:** `scripts/ci-check-workflows.py` asserts the platform job
-  commands, exact-SHA checkout, artifact names/retention, gated `deliver` job, absence of
-  secrets/writes/`pull_request_target`, and tag-only `release.yml` publishing. If you change
-  commands or artifact paths in `ci.yml`, update its `required_runs`/`ordered_markers` and
-  `docs/next-ci.md` together; run `python3 scripts/ci-check-workflows.py` locally.
+  commands (including read-only/control/workflow checks, canonical `desktop/scripts/test.sh`,
+  package smoke checks, Windows checksum verification), exact-SHA checkout, artifact
+  names/retention, gated `deliver`, absence of secrets/writes/`pull_request_target`, and
+  tag-only `release.yml` publishing. If you change commands or artifact paths in `ci.yml`,
+  update its `required_runs`/`ordered_markers` and `docs/next-ci.md` together; run
+  `python3 scripts/ci-check-workflows.py` locally.
 - **Checksum manifest uniqueness:** the combined `windwake-checksums-...` `SHA256SUMS.txt`
   lists flat deliverable basenames; `finalize` rejects duplicate filenames across platforms.
   Keep platform output filenames distinct (`Windwake-<version>-arm64.dmg`,
   `Windwake-linux-x86_64.tar.gz` + `windwake_*_amd64.deb`, `Windwake-windows-x64.zip` +
   `Windwake-Setup-*.exe`).
-- **No publishing:** do not add `push`/tag triggers, write permissions, secrets,
-  `pull_request_target`, release/publish/deploy steps or PR comments to `ci.yml`. Keep
-  `release.yml` tag-only; do not run tag/release workflows during PR testing. The PR stays
-  open for owner testing; never merge, tag, release or update `main`/website from this flow.
-- **Validation performed locally for this commit:** PyYAML syntax parse of both workflows,
+- **No publishing from PR CI:** keep `ci.yml` on `pull_request`/test-only `workflow_dispatch`
+  with `contents: read`; keep `release.yml` tag-only. Never merge, tag, release or update
+  `main`/website from this flow.
+- **Validation performed locally for this change:** PyYAML syntax parse and
   `scripts/ci-check-workflows.py` guardrail assertions, `scripts/ci-test-artifacts.py
-  selftest`, meta version/SHA shell simulation for PR and manual dispatch, three-platform
-  fake-artifact stage/finalize/verify flow, and Python compilation of the new scripts.
-  Native macOS Swift/DMG build and Linux/Windows desktop pytest/package execution require
-  GitHub runners once the desktop implementation is present; they were not run locally on
-  this Linux host.
+  selftest`, Python compilation and shell syntax, all offline privacy/packaging/capture/voice/
+  control/workflow checks, `scripts/check-readonly-offline.py` (static + Swift harness with the
+  local Swift toolchain; static-only path verified with Swift absent), desktop pytest suite
+  (`98 passed, 4 skipped` on this Ubuntu host), Linux package build plus
+  `desktop/scripts/verify-linux-package.sh` smoke test. Native macOS Swift/DMG builds and
+  Windows pytest/PyInstaller execution still require the GitHub runners; Windows package
+  layout/checksum logic was reviewed and validated through the script/selftest path where
+  possible on Linux.
 
 ## Official release flow (not run here)
 

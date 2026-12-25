@@ -38,6 +38,20 @@ Write-Host "Creating Windwake-windows-x64.zip"
 $zip = Join-Path $Dist "Windwake-windows-x64.zip"
 Compress-Archive -Path $AppDir -DestinationPath $zip -CompressionLevel Optimal
 
+# Verify the archive layout (PyInstaller onedir folder + README/LICENSE) before packaging.
+$verifyDir = Join-Path $Build "zip-check"
+if (Test-Path $verifyDir) { Remove-Item -Recurse -Force $verifyDir }
+Expand-Archive -LiteralPath $zip -DestinationPath $verifyDir -Force
+try {
+    foreach ($relative in @("Windwake\Windwake.exe", "Windwake\README.md", "Windwake\LICENSE")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $verifyDir $relative) -PathType Leaf)) {
+            throw "Windwake-windows-x64.zip is missing $relative"
+        }
+    }
+} finally {
+    Remove-Item -Recurse -Force $verifyDir -ErrorAction SilentlyContinue
+}
+
 $Iscc = $null
 $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
 if ($cmd) { $Iscc = $cmd.Source }
@@ -85,7 +99,7 @@ Write-Host "Writing SHA256SUMS.txt"
 $sums = @()
 Get-ChildItem -Path $Dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
     $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLower()
-    $sums += "$hash *$($_.Name)"
+    $sums += "$hash  $($_.Name)"
 }
 Set-Content -Path (Join-Path $Dist "SHA256SUMS.txt") -Value $sums -Encoding ASCII
 Write-Host "Packaged:"

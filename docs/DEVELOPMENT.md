@@ -57,6 +57,8 @@ Core enforcement lives in `Sources/OpenfallCore/ScreenCapture.swift` and `Source
 
 - **Static audit (Linux & macOS):** `scripts/check-privacy.sh` enforces that ScreenCaptureKit stays isolated in `ScreenCaptureService.swift` / `ScreenCaptureController.swift`, `capturesAudio = false` / `captureMicrophone = false` / `outputType == .screen` / `CGPreflightScreenCaptureAccess()` guards stay intact, `ObservationMode.accessibility` and `localReplayRecordingEnabled = false` stay default, `AuthorizedVisualFrame` stays module-internal behind `VisualUploadGate`, no media payload tokens leak into text-only core files, `NSScreenCaptureUsageDescription` is declared/verified in `build-app.sh` and `build-dmg.sh`, upgrade identity (`app.openfall.desktop`, `Openfall`, `Openfall Local Signing`) stays preserved, and README/`Info.plist` disclosures stay truthful.
 - **Offline capture check (Linux & macOS):** `scripts/check-capture-offline.sh` runs offline behavioral checks covering defaults, exclusions, change detection, bounded ring buffers, consent/vision/video upload gate rules, replay path validation/pruning, and multimodal payload shape invariants.
+- **Offline voice/workflows/controls/read-only checks (Linux & macOS):** `scripts/check-voice-offline.sh`, `scripts/check-control-offline.py`, `scripts/check-workflows-offline.py` and `scripts/check-readonly-offline.py` statically verify their owned invariants without live apps or network; the read-only script additionally compiles the real `OpenfallCore` sources into a temporary offline Swift harness when a Swift toolchain is present (the Linux CI job runs the static boundary checks only).
+- **Desktop (Windows/Linux) checks:** see [desktop/BUILD.md](../desktop/BUILD.md) for `desktop/scripts/test.sh`, pytest, `desktop/scripts/package-linux.sh`, `desktop/scripts/verify-linux-package.sh`, `desktop/scripts/package-windows.ps1` and the desktop privacy/lifecycle test suites. See [platform-support.md](platform-support.md) for the feature/platform matrix.
 - **Swift fixture tests (`Tests/OpenfallCoreTests/PrivacyTests.swift`, `Tests/OpenfallCoreTests/ScreenCaptureTests.swift`):** registered in `Tests/OpenfallCoreTests/main.swift` for Apple silicon macOS runs.
 
 ## Build and launch
@@ -65,6 +67,7 @@ Use Swift 6.2 or later and the macOS 26 SDK on Apple silicon.
 
 ```sh
 scripts/check-privacy.sh
+python3 scripts/check-readonly-offline.py
 swift run OpenfallChecks
 scripts/build-app.sh
 open .build/Windwake.app
@@ -80,7 +83,7 @@ scripts/check-layout.sh /abs/out/folder  # temporary harness rendering idle + Ca
 scripts/build-dmg.sh                     # .build/Windwake-VERSION-arm64.dmg and SHA256SUMS.txt
 ```
 
-- `scripts/check-readiness.sh` runs `00-check-privacy`, `01-openfall-checks`, `02-build-openfall`, then `--check-intake`, `--sample-calculator --check-percentage`, `--check-sequence`, `--check-batch`, `--check-search`, `--check-search-plan`, `--check-workflows`, `--check-cancel`, `--check-agent-ui`, and `--check-bar`. It strips provider keys before running and stores logs under `.build/readiness/`. Note: UI checks launch/activate real Safari and Calculator in an isolated session; the wake-word fixture stays `"Hey Openfall"` until `WakePhrase`/`BarTests`/`BarSmoke` migrate to `"Hey Windwake"`.
+- `scripts/check-readiness.sh` runs `00-check-privacy`, `00a-check-readonly` (static read-only boundary checks plus the Swift `OpenfallCore` harness), `01-openfall-checks`, `02-build-openfall`, then `--check-intake`, `--sample-calculator --check-percentage`, `--check-sequence`, `--check-batch`, `--check-search`, `--check-search-plan`, `--check-workflows`, `--check-cancel`, `--check-agent-ui`, and `--check-bar`. It strips provider keys before running and stores logs under `.build/readiness/`. Note: UI checks launch/activate real Safari and Calculator in an isolated session; the wake-word fixture stays `"Hey Openfall"` until `WakePhrase`/`BarTests`/`BarSmoke` migrate to `"Hey Windwake"`.
 - `scripts/check-layout.sh` builds a temporary copy under `${TMPDIR:-/tmp}/windwake-layout.XXXXXX` and matches either `Windwake` or `Openfall` window titles during transition. It imports `ScreenCaptureKit` **only inside that temporary test harness** (falling back to `layer.render(in:)`), never in the shipped app.
 - `scripts/build-dmg.sh` verifies release-only binary (no `--check-agent-ui`), `codesign --verify --deep --strict`, `scripts/verify-speech-bundle.sh` inside the mounted DMG (unless `ALLOW_MISSING_SPEECH_BUNDLE=1`, never set in release CI), `arm64`-only via `lipo -archs`, preserved `CFBundleIdentifier` (`app.openfall.desktop`) and `CFBundleExecutable` (`Openfall`), `CFBundleName`/`CFBundleDisplayName` (`Windwake`), required `NSScreenCaptureUsageDescription`, non-empty `AppIcon.icns`, mounted `/Applications` symlink, read-only mount, and `SHA256SUMS.txt`.
 
@@ -88,12 +91,12 @@ scripts/build-dmg.sh                     # .build/Windwake-VERSION-arm64.dmg and
 
 Before tagging or publishing a Windwake release:
 
-1. Run on Apple silicon with macOS 26 SDK and Swift 6.2+: `scripts/check-privacy.sh`, `swift run OpenfallChecks` (including `PrivacyTests().all()`), `scripts/check-readiness.sh`, `scripts/check-layout.sh`, `scripts/check-voice.sh`, and `scripts/check-voice-session.sh`.
+1. Run on Apple silicon with macOS 26 SDK and Swift 6.2+: `scripts/check-privacy.sh`, `python3 scripts/check-readonly-offline.py` (static + Swift harness), `python3 scripts/check-control-offline.py`, `python3 scripts/check-workflows-offline.py`, `bash scripts/check-voice-offline.sh`, `swift run OpenfallChecks` (including `PrivacyTests().all()`), `scripts/check-readiness.sh`, `scripts/check-layout.sh`, `scripts/check-voice.sh`, and `scripts/check-voice-session.sh`.
 2. Build `.build/Windwake.app` and `Windwake-<version>-arm64.dmg` with `scripts/build-app.sh` and `scripts/build-dmg.sh`; verify signatures (including any bundled speech helper signed inside-out), `AppIcon.icns` in Dock/menu bar/DMG/About, and `SHA256SUMS.txt`.
 3. Capture real macOS screenshots (launch, listening, acting, approval, error, done, light & dark) via `HomeSmoke` / `check-layout.sh` and regenerate `assets/openfall/icon.png` with `scripts/generate-icon.swift --preview`. Never substitute HTML mockups for real screenshots.
 4. Test both a **clean install** and an **upgrade over Openfall v0.0.2** (verify TCC Accessibility, Keychain key, `UserDefaults`, and `workflows.json`).
 5. Exercise a native window, browser, canvas app with no AX tree, denied Accessibility permission, and a changed target; verify no Screen Recording prompt and no image payload leaves the Mac.
-6. Record an explicit regression report and unresolved platform/account limitations before release.
+6. Record an explicit regression report and unresolved platform/account limitations before release. Cross-platform feature limits and desktop test/package instructions are in [platform-support.md](platform-support.md) and [desktop/BUILD.md](../desktop/BUILD.md).
 
 ---
 

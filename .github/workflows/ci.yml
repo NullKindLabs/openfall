@@ -130,13 +130,16 @@ jobs:
           set -euo pipefail
           python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --disable-pip-version-check --quiet pyyaml
 
-      - name: Run offline static, packaging, capture and speech checks (logged)
+      - name: Run offline static, packaging, capture, speech, read-only, control and workflow checks (logged)
         run: |
           set -euo pipefail
           python3 scripts/ci-run-logged.py offline-privacy -- bash scripts/check-privacy.sh
           python3 scripts/ci-run-logged.py offline-packaging -- bash scripts/check-packaging-offline.sh
           python3 scripts/ci-run-logged.py offline-capture -- bash scripts/check-capture-offline.sh
           python3 scripts/ci-run-logged.py offline-voice -- bash scripts/check-voice-offline.sh
+          python3 scripts/ci-run-logged.py offline-readonly -- python3 scripts/check-readonly-offline.py
+          python3 scripts/ci-run-logged.py offline-control -- python3 scripts/check-control-offline.py .
+          python3 scripts/ci-run-logged.py offline-workflows -- python3 scripts/check-workflows-offline.py .
 
       - name: Validate workflow syntax and non-publishing guardrails (logged)
         run: python3 scripts/ci-run-logged.py workflow-check -- python3 scripts/ci-check-workflows.py
@@ -154,6 +157,9 @@ jobs:
           scripts/check-ci-checksums.py
           scripts/check-capture-offline.py
           scripts/check-voice-offline.py
+          scripts/check-readonly-offline.py
+          scripts/check-control-offline.py
+          scripts/check-workflows-offline.py
 
       - name: Check shell script syntax (logged)
         run: |
@@ -179,7 +185,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             python3-gi gir1.2-gtk-4.0 gir1.2-atspi-2.0 gir1.2-secret-1 \
             libgtk-4-1 libatspi2.0-0 libsecret-1-0 libx11-6 libxtst6 libegl1 libgl1 \
-            libxcb-cursor0 libfontconfig1 libdbus-1-3 xvfb dbus-x11 at-spi2-core \
+            libxcb-cursor0 libfontconfig1 libdbus-1-3 xvfb dbus-x11 xauth at-spi2-core \
             xdg-desktop-portal xdg-utils pipewire-bin
 
       - name: Install Linux desktop Python dependencies (logged)
@@ -194,20 +200,26 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           set -euo pipefail
-          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY || true
+          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY WINDWAKE_CLOUD_API_KEY WINDWAKE_LOCAL_API_KEY || true
           python3 scripts/ci-run-logged.py desktop-tests -- \
             dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" \
-            env WINDWAKE_TEST_REAL_LINUX=1 AT_SPI_BUS_ADDRESS= \
-            python3 -m pytest desktop/tests -q
+            bash desktop/scripts/test.sh -rs
 
       - name: Build Linux desktop test package and .deb (logged)
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY || true
+          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY WINDWAKE_CLOUD_API_KEY WINDWAKE_LOCAL_API_KEY || true
           PYTHONPATH="desktop:/usr/lib/python3/dist-packages" \
             python3 scripts/ci-run-logged.py package-linux -- bash desktop/scripts/package-linux.sh
+
+      - name: Smoke-test Linux package archive and .deb (logged, no provider keys)
+        run: |
+          set -euo pipefail
+          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY WINDWAKE_CLOUD_API_KEY WINDWAKE_LOCAL_API_KEY || true
+          PYTHONPATH="desktop:/usr/lib/python3/dist-packages" \
+            python3 scripts/ci-run-logged.py package-smoke -- bash desktop/scripts/verify-linux-package.sh
 
       - name: Stage Linux x64 test artifact with checksums
         env:
@@ -294,9 +306,10 @@ jobs:
       - name: Run Windows desktop engine and adapter tests (logged, offscreen Qt, no provider keys)
         shell: pwsh
         run: |
-          Remove-Item Env:OPENCODE_API_KEY, Env:OPENCODE_GO_API_KEY, Env:OPENAI_API_KEY, Env:ANTHROPIC_API_KEY, Env:DEEPSEEK_API_KEY -ErrorAction SilentlyContinue
+          Remove-Item Env:OPENCODE_API_KEY, Env:OPENCODE_GO_API_KEY, Env:OPENAI_API_KEY, Env:ANTHROPIC_API_KEY, Env:DEEPSEEK_API_KEY, Env:WINDWAKE_CLOUD_API_KEY, Env:WINDWAKE_LOCAL_API_KEY -ErrorAction SilentlyContinue
           $env:QT_QPA_PLATFORM = "offscreen"
-          python scripts/ci-run-logged.py desktop-tests -- python -m pytest desktop/tests -q
+          $env:WINDWAKE_DISABLE_HOTKEY = "1"
+          python scripts/ci-run-logged.py desktop-tests -- python -m pytest desktop/tests -q -rs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows 11 compatible test package with PyInstaller (logged)
@@ -304,9 +317,17 @@ jobs:
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          Remove-Item Env:OPENCODE_API_KEY, Env:OPENCODE_GO_API_KEY, Env:OPENAI_API_KEY, Env:ANTHROPIC_API_KEY, Env:DEEPSEEK_API_KEY -ErrorAction SilentlyContinue
+          Remove-Item Env:OPENCODE_API_KEY, Env:OPENCODE_GO_API_KEY, Env:OPENAI_API_KEY, Env:ANTHROPIC_API_KEY, Env:DEEPSEEK_API_KEY, Env:WINDWAKE_CLOUD_API_KEY, Env:WINDWAKE_LOCAL_API_KEY -ErrorAction SilentlyContinue
           $env:QT_QPA_PLATFORM = "offscreen"
+          $env:WINDWAKE_DISABLE_HOTKEY = "1"
           python scripts/ci-run-logged.py package-windows -- powershell -NoProfile -ExecutionPolicy Bypass -File desktop\scripts\package-windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Windows package checksums and archive layout (logged)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/ci-run-logged.py package-smoke -- python scripts/check-ci-checksums.py desktop/dist/windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage Windows x64 test artifact with checksums
@@ -395,6 +416,7 @@ jobs:
           python3 scripts/ci-run-logged.py offline-packaging -- bash scripts/check-packaging-offline.sh
           python3 scripts/ci-run-logged.py offline-capture -- bash scripts/check-capture-offline.sh
           python3 scripts/ci-run-logged.py offline-voice -- bash scripts/check-voice-offline.sh
+          python3 scripts/ci-run-logged.py offline-readonly -- python3 scripts/check-readonly-offline.py
           python3 scripts/ci-run-logged.py swift-checks -- swift run OpenfallChecks
           python3 scripts/ci-run-logged.py voice-session -- bash scripts/check-voice-session.sh
 

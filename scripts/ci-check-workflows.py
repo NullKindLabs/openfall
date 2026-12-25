@@ -208,6 +208,7 @@ def validate_ci() -> None:
             "scripts/check-packaging-offline.sh",
             "scripts/check-capture-offline.sh",
             "scripts/check-voice-offline.sh",
+            "scripts/check-readonly-offline.py",
             "swift run OpenfallChecks",
             "scripts/check-voice-session.sh",
             "scripts/build-speech-helper.sh",
@@ -220,6 +221,9 @@ def validate_ci() -> None:
             "scripts/check-packaging-offline.sh",
             "scripts/check-capture-offline.sh",
             "scripts/check-voice-offline.sh",
+            "scripts/check-readonly-offline.py",
+            "scripts/check-control-offline.py",
+            "scripts/check-workflows-offline.py",
             "ci-test-artifacts.py selftest",
             "ci-check-workflows.py",
             "bash -n",
@@ -228,9 +232,9 @@ def validate_ci() -> None:
             "desktop/requirements-dev.txt",
             "dbus-run-session",
             "xvfb-run",
-            "WINDWAKE_TEST_REAL_LINUX=1",
-            "desktop/tests",
+            "desktop/scripts/test.sh",
             "desktop/scripts/package-linux.sh",
+            "desktop/scripts/verify-linux-package.sh",
         ],
         "windows": [
             "desktop/requirements-dev.txt",
@@ -238,18 +242,21 @@ def validate_ci() -> None:
             "desktop/tests",
             "pytest",
             "package-windows.ps1",
+            "check-ci-checksums.py",
         ],
     }
     ordered_markers = {
         "linux": [
             "desktop/requirements-dev.txt",
-            "desktop/tests",
+            "desktop/scripts/test.sh",
             "desktop/scripts/package-linux.sh",
+            "desktop/scripts/verify-linux-package.sh",
         ],
         "windows": [
             "desktop/requirements-dev.txt",
             "desktop/tests",
             "package-windows.ps1",
+            "check-ci-checksums.py",
         ],
         "macos": ["swift run OpenfallChecks", "scripts/build-app.sh", "scripts/build-dmg.sh"],
     }
@@ -389,6 +396,16 @@ def validate_ci() -> None:
                 retention.isdigit() and 1 <= int(retention) <= 14,
                 f"{platform} failure log retention is 1-14 days (got {retention!r})",
             )
+
+    linux_text = job_text(jobs["linux"])
+    check(
+        "AT_SPI_BUS_ADDRESS=" not in linux_text and "WINDWAKE_TEST_REAL_LINUX=1" not in linux_text,
+        "linux job leaves AT-SPI bus discovery intact (no stale bus address override or unused flag)",
+    )
+    check(
+        "desktop/scripts/test.sh" in linux_text,
+        "linux job runs the canonical desktop/scripts/test.sh test entry point",
+    )
 
     deliver = jobs["deliver"]
     needs = deliver.get("needs")

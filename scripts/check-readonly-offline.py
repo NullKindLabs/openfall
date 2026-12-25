@@ -591,11 +591,7 @@ def find_swift() -> str | None:
     env = os.environ.get("SWIFT_BIN") or os.environ.get("SWIFTC")
     if env and Path(env).is_file():
         return env
-    preferred = Path("/home/prakhar-pandey/dev/.tools/swift/usr/bin/swift")
-    if preferred.is_file():
-        return str(preferred)
-    found = shutil.which("swift")
-    return found
+    return shutil.which("swift")
 
 
 def run_swift_harness() -> None:
@@ -640,19 +636,17 @@ let package = Package(
         (harness_dir / "main.swift").write_text(HARNESS, encoding="utf-8")
         env = os.environ.copy()
         env["PATH"] = swift_dir + os.pathsep + env.get("PATH", "")
-        compat = Path("/home/prakhar-pandey/dev/.raytux-builds/ports-tooling/swift-compat")
-        if compat.is_dir():
+        # Optional local toolchain compatibility library directory (never required in CI).
+        compat_env = os.environ.get("SWIFT_COMPAT_LIB_DIR", "").strip()
+        if compat_env and Path(compat_env).is_dir():
             existing = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = str(compat) + (os.pathsep + existing if existing else "")
+            env["LD_LIBRARY_PATH"] = compat_env + (os.pathsep + existing if existing else "")
+        build_cmd = [swift, "build", "--package-path", str(base)]
+        if sys.platform.startswith("linux"):
+            # Linux SwiftPM toolchains may need unresolved shared-library symbols at link time.
+            build_cmd.extend(["-Xlinker", "--allow-shlib-undefined"])
         build = subprocess.run(
-            [
-                swift,
-                "build",
-                "--package-path",
-                str(base),
-                "-Xlinker",
-                "--allow-shlib-undefined",
-            ],
+            build_cmd,
             env=env,
             capture_output=True,
             text=True,
@@ -661,9 +655,23 @@ let package = Package(
             sys.stderr.write(build.stdout)
             sys.stderr.write(build.stderr)
             fail("Swift read-only harness failed to build")
-        binary = base / ".build" / "debug" / "ReadOnlyHarness"
+        bin_path = subprocess.run(
+            [swift, "build", "--package-path", str(base), "--show-bin-path"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if bin_path.returncode != 0:
+            sys.stderr.write(bin_path.stdout)
+            sys.stderr.write(bin_path.stderr)
+            fail("Swift read-only harness bin path is unavailable")
+        bin_lines = [line.strip() for line in bin_path.stdout.splitlines() if line.strip()]
+        if not bin_lines:
+            fail("Swift read-only harness reported an empty bin path")
+        bin_dir = Path(bin_lines[-1])
+        binary = bin_dir / ("ReadOnlyHarness.exe" if os.name == "nt" else "ReadOnlyHarness")
         if not binary.is_file():
-            fail("Swift read-only harness binary is missing")
+            fail(f"Swift read-only harness binary is missing: {binary}")
         result = subprocess.run(
             [str(binary)], env=env, capture_output=True, text=True, timeout=120
         )
