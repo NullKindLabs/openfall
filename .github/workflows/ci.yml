@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: Offline checks and DMG build (Apple silicon)
+    # macos-15 is GitHub's supported arm64 macOS image; fail if a runner ever
+    # lacks Apple silicon so the offline checks and DMG stay arm64-native.
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify Apple silicon runner and show toolchain versions
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "runner architecture: $arch"
+          if [ "$arch" != "arm64" ]; then
+            echo "error: Openfall checks and packaging must run on Apple silicon (got $arch)" >&2
+            exit 1
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Run offline Swift checks
+        run: |
+          set -euo pipefail
+          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY || true
+          swift run OpenfallChecks
+
+      - name: Run offline voice session checks
+        run: ./scripts/check-voice-session.sh
+
+      - name: Build release app, DMG and SHA256SUMS.txt (build only)
+        env:
+          VERSION: 0.0.1-ci
+          DIST_DIR: ${{ github.workspace }}/dist
+        run: |
+          set -euo pipefail
+          ./scripts/build-app.sh
+          ./scripts/build-dmg.sh
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          ls -lh dist
