@@ -45,15 +45,21 @@ public struct ScreenState: Equatable, Sendable {
   public let lines: [ScreenLine]
   /// The lines in view, when the page has more than that.
   public let inView: Range<Int>?
+  /// The app's bundle identifier, when known, so bundle-ID permission rules apply.
+  public let bundleID: String?
+  /// The page address for browser reads, when Accessibility exposes it, so site rules apply.
+  public let url: URL?
   public init(
     app: String, window: String, isBrowser: Bool = false, lines: [ScreenLine],
-    inView: Range<Int>? = nil
+    inView: Range<Int>? = nil, bundleID: String? = nil, url: URL? = nil
   ) {
     self.inView = inView
     self.app = app
     self.window = window
     self.isBrowser = isBrowser
     self.lines = lines
+    self.bundleID = bundleID
+    self.url = url
   }
   public var controls: [ScreenControl] {
     lines.compactMap { if case .control(let control) = $0 { control } else { nil } }

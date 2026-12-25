@@ -11,6 +11,9 @@ import SwiftUI
   @ObservationIgnored let capture = ScreenCaptureController()
   @ObservationIgnored let loop: AgentLoop
   @ObservationIgnored let overlay = ControlOverlayController()
+  /// Live privacy policy consulted at every user-triggered control, voice, dwell and file boundary.
+  /// Wired by `AppModel`; the default policy keeps standalone self-checks working.
+  @ObservationIgnored var privacyPolicyProvider: () -> PrivacyPolicy = { .default }
   @ObservationIgnored private var monitor: Any?
   @ObservationIgnored private var fromBar = false
   /// Where the task was started, to come back to.
@@ -63,6 +66,7 @@ import SwiftUI
   @ObservationIgnored private var dwellTargetID: String?
   @ObservationIgnored private var dwellSamplePoint: ControlPoint?
   @ObservationIgnored private var dwellTargetCheckedAt: TimeInterval = 0
+  @ObservationIgnored private var dwellTargetBlocked = false
 
   private struct LastRun {
     let goal: String
@@ -100,11 +104,86 @@ import SwiftUI
       }
     }
     installControlHooks()
+    installMutationPrivacyGate()
     restoreControlSettings()
   }
   #if DEBUG
-    init(loop: AgentLoop) { self.loop = loop }
+    init(loop: AgentLoop) {
+      self.loop = loop
+      installMutationPrivacyGate()
+    }
   #endif
+
+  private func installMutationPrivacyGate() {
+    loop.mutationEvaluator = { [weak self] context, action in
+      guard let self else { return .refuse("Windwake is closing.") }
+      return self.privacyVerdict(for: context, observationOnly: false, action: action)
+    }
+  }
+
+  func privacyVerdict(
+    for context: PrivacyActionContext,
+    observationOnly: Bool = false,
+    action: String = "action"
+  ) -> PrivacyStepVerdict {
+    PrivacyPolicyEngine.evaluateDirectAction(
+      action, context: context, policy: privacyPolicyProvider(), observationOnly: observationOnly)
+  }
+
+  private func privacyRefusal(
+    for context: PrivacyActionContext,
+    observationOnly: Bool = false,
+    action: String = "action"
+  ) -> String? {
+    if case .refuse(let reason) = privacyVerdict(
+      for: context, observationOnly: observationOnly, action: action)
+    {
+      return reason
+    }
+    return nil
+  }
+
+  private func actionContext(app: String, bundleID: String?) -> PrivacyActionContext {
+    let matched = survey?.app == app ? survey : nil
+    let live = world.currentActionContext(preferTaskApp: loop.state.isActive)
+    let same = live?.app == app ? live : nil
+    let resolvedBundle = bundleID ?? matched?.screen.bundleID ?? same?.bundleID
+    return PrivacyActionContext(
+      app: app,
+      bundleID: resolvedBundle,
+      windowTitle: same?.windowTitle ?? matched?.window,
+      url: same?.url ?? matched?.screen.url,
+      isBrowser: same?.isBrowser
+        ?? matched?.screen.isBrowser
+        ?? PrivateBrowsingDetector.isBrowser(appName: app, bundleID: resolvedBundle))
+  }
+
+  private func fileDropContext(_ window: ControlWindowIdentity) -> PrivacyActionContext {
+    PrivacyActionContext(
+      app: window.app,
+      bundleID: window.bundleID,
+      windowTitle: window.title,
+      url: nil,
+      isBrowser: PrivateBrowsingDetector.isBrowser(
+        appName: window.app, bundleID: window.bundleID))
+  }
+
+  private func privacyRefusalForFileDrop(_ drop: ControlFileDrop) -> String? {
+    if let reason = privacyRefusal(
+      for: fileDropContext(drop.source.window), action: "file drop")
+    {
+      return reason
+    }
+    return privacyRefusal(
+      for: fileDropContext(drop.destination.window), action: "file drop")
+  }
+
+  private func currentObservationRefusal(action: String) -> String? {
+    guard let context = world.currentActionContext(preferTaskApp: loop.state.isActive) else {
+      return nil
+    }
+    return privacyRefusal(for: context, observationOnly: true, action: action)
+  }
 
   private func installControlHooks() {
     world.pace = pace
@@ -361,6 +440,7 @@ import SwiftUI
       dwellTarget = nil
       dwellTargetID = nil
       dwellSamplePoint = nil
+      dwellTargetBlocked = false
       overlay.setDwell(nil, progress: 0)
     }
     dwellEnabled = on
@@ -411,9 +491,21 @@ import SwiftUI
       apply(outcome)
       return outcome
     }
+    if let reason = currentObservationRefusal(action: "numbers") {
+      let outcome = ControlOutcome.refused(reason)
+      apply(outcome)
+      return outcome
+    }
     let result = await world.controlSurvey(preferTaskApp: loop.state.isActive)
     guard case .ready(let fresh) = result else {
       let outcome = surveyFailure(result)
+      apply(outcome)
+      return outcome
+    }
+    if let reason = privacyRefusal(
+      for: PrivacyActionContext(screen: fresh.screen), observationOnly: true, action: "numbers")
+    {
+      let outcome = ControlOutcome.refused(reason)
       apply(outcome)
       return outcome
     }
@@ -448,9 +540,21 @@ import SwiftUI
       apply(outcome)
       return outcome
     }
+    if let reason = currentObservationRefusal(action: "grid") {
+      let outcome = ControlOutcome.refused(reason)
+      apply(outcome)
+      return outcome
+    }
     let result = await world.controlSurvey(preferTaskApp: loop.state.isActive)
     guard case .ready(let fresh) = result else {
       let outcome = surveyFailure(result)
+      apply(outcome)
+      return outcome
+    }
+    if let reason = privacyRefusal(
+      for: PrivacyActionContext(screen: fresh.screen), observationOnly: true, action: "grid")
+    {
+      let outcome = ControlOutcome.refused(reason)
       apply(outcome)
       return outcome
     }
@@ -498,6 +602,12 @@ import SwiftUI
       apply(outcome)
       return outcome
     }
+    let context = PrivacyActionContext(screen: fresh.screen)
+    if let reason = privacyRefusal(for: context, action: "numbered click") {
+      let outcome = ControlOutcome.refused(reason)
+      apply(outcome)
+      return outcome
+    }
     let verdict = AgentPolicy.decide(
       .click(item.target.id), on: fresh.screen, goal: loop.goal, granted: [fresh.app],
       approvals: loop.approvals())
@@ -509,6 +619,13 @@ import SwiftUI
     case .confirm(let reason):
       guard let confirm = confirmPointerAction, await confirm(reason) else {
         let outcome = ControlOutcome.refused(reason + " Not confirmed.")
+        apply(outcome)
+        return outcome
+      }
+      // Policy may have changed while the confirmation was open; use live window/site context too.
+      let refreshed = actionContext(app: fresh.app, bundleID: fresh.screen.bundleID)
+      if let refusal = privacyRefusal(for: refreshed, action: "numbered click") {
+        let outcome = ControlOutcome.refused(refusal)
         apply(outcome)
         return outcome
       }
@@ -640,6 +757,11 @@ import SwiftUI
       sourceFile: sourceReference,
       destinationFolder: destinationReference,
       source: source, destination: destination, operation: operation)
+    if let reason = privacyRefusalForFileDrop(drop) {
+      let outcome = ControlOutcome.refused(reason)
+      apply(outcome)
+      return outcome
+    }
     let granted: Set<String>
     if active {
       granted = loop.grantedApps
@@ -673,6 +795,12 @@ import SwiftUI
         world.cancelPendingFileDrop()
         let outcome = ControlOutcome.refused(
           "File drop cancelled because the task stopped or you took over the mouse. Nothing changed on disk.")
+        apply(outcome)
+        return outcome
+      }
+      if let refusal = privacyRefusalForFileDrop(drop) {
+        world.cancelPendingFileDrop()
+        let outcome = ControlOutcome.refused(refusal)
         apply(outcome)
         return outcome
       }
@@ -738,9 +866,21 @@ import SwiftUI
   }
 
   @discardableResult func explainNumber(_ number: Int) async -> ControlOutcome {
+    if let reason = currentObservationRefusal(action: "explain") {
+      let outcome = ControlOutcome.refused(reason)
+      apply(outcome)
+      return outcome
+    }
     let result = await world.controlSurvey(preferTaskApp: loop.state.isActive)
     guard case .ready(let fresh) = result else {
       let outcome = surveyFailure(result)
+      apply(outcome)
+      return outcome
+    }
+    if let reason = privacyRefusal(
+      for: PrivacyActionContext(screen: fresh.screen), observationOnly: true, action: "explain")
+    {
+      let outcome = ControlOutcome.refused(reason)
       apply(outcome)
       return outcome
     }
@@ -775,6 +915,14 @@ import SwiftUI
     }
     guard let point = Self.pointerLocation(), let target = world.pointerTarget(at: point) else {
       let outcome = ControlOutcome.refused("Point at a control or readable element and try again.")
+      apply(outcome)
+      return outcome
+    }
+    if let reason = privacyRefusal(
+      for: actionContext(app: target.app, bundleID: target.bundleID), observationOnly: true,
+      action: "explain")
+    {
+      let outcome = ControlOutcome.refused(reason)
       apply(outcome)
       return outcome
     }
@@ -830,6 +978,14 @@ import SwiftUI
     case .handBackMouse:
       return returnControl() ? .done("Mouse handed back.") : .refused("Windwake already has the mouse.")
     case .scroll(let direction):
+      guard let context = world.currentActionContext(preferTaskApp: loop.state.isActive) else {
+        outcome = .refused("No app window is available for control.")
+        break
+      }
+      if let reason = privacyRefusal(for: context, action: "scroll") {
+        outcome = .refused(reason)
+        break
+      }
       do {
         outcome = .done(
           try await world.performScrollCommand(
@@ -877,11 +1033,14 @@ import SwiftUI
         "Enable Windwake in System Settings → Privacy & Security → Accessibility first.")
     }
     let app: String
+    let bundleID: String?
     switch gesture {
     case .click(_, let target), .dwell(_, let target):
       app = target?.app ?? ""
+      bundleID = target?.bundleID
     case .drag(_, _, let sourceTarget, _):
       app = sourceTarget.app
+      bundleID = sourceTarget.bundleID
     }
     guard !app.isEmpty else { return .refused("Nothing readable is under that point.") }
     if loop.state.isActive, let taskApp = world.taskAppName, app != taskApp {
@@ -890,8 +1049,15 @@ import SwiftUI
     guard !AgentPolicy.isBlocked(app: app) else {
       return .refused("\(app) is off limits to the agent.")
     }
-    let window = survey?.app == app ? (survey?.window ?? "") : ""
-    let screen = ScreenState(app: app, window: window, lines: [])
+    let context = actionContext(app: app, bundleID: bundleID)
+    if let reason = privacyRefusal(for: context, action: "gesture") {
+      return .refused(reason)
+    }
+    let window =
+      survey?.app == app ? (survey?.window ?? "") : (context.windowTitle ?? "")
+    let screen = ScreenState(
+      app: app, window: window, isBrowser: context.isBrowser, lines: [],
+      bundleID: context.bundleID, url: context.url)
     let verdict = AgentPolicy.judgeGesture(
       gesture, on: screen, goal: loop.goal, granted: [app], approvals: loop.approvals(),
       pointerArmed: pointerControlEnabled)
@@ -901,6 +1067,11 @@ import SwiftUI
     case .confirm(let reason):
       guard let confirm = confirmPointerAction, await confirm(reason) else {
         return .refused(reason + " Not confirmed.")
+      }
+      // Live policy can change while the confirmation prompt is open.
+      let refreshed = actionContext(app: app, bundleID: bundleID)
+      if let refusal = privacyRefusal(for: refreshed, action: "gesture") {
+        return .refused(refusal)
       }
     case .allow:
       break
@@ -926,6 +1097,12 @@ import SwiftUI
     guard AXIsProcessTrusted() else {
       return .refused(
         "Enable Windwake in System Settings → Privacy & Security → Accessibility first.")
+    }
+    guard let context = world.currentActionContext(preferTaskApp: loop.state.isActive) else {
+      return .refused("No app window is available for control.")
+    }
+    if let reason = privacyRefusal(for: context, action: "window command") {
+      return .refused(reason)
     }
     do {
       let message = try await world.performWindowCommand(
@@ -962,6 +1139,7 @@ import SwiftUI
     dwellTarget = nil
     dwellTargetID = nil
     dwellSamplePoint = nil
+    dwellTargetBlocked = false
     overlay.clearTask()
     overlay.setHighContrast(highContrastActive)
     lastControlMessage = ""
@@ -983,6 +1161,7 @@ import SwiftUI
     dwellTarget = nil
     dwellTargetID = nil
     dwellSamplePoint = nil
+    dwellTargetBlocked = false
     overlay.clearTask()
   }
 
@@ -1026,6 +1205,11 @@ import SwiftUI
       overlay.setDwell(nil, progress: 0)
       return
     }
+    if privacyPolicyProvider().isReadOnly {
+      dwellEngine.reset()
+      overlay.setDwell(nil, progress: 0)
+      return
+    }
     guard let point = Self.pointerLocation() else { return }
     let now = ProcessInfo.processInfo.systemUptime
     let moved = dwellSamplePoint.map { hypot(point.x - $0.x, point.y - $0.y) > 2 } ?? true
@@ -1035,6 +1219,17 @@ import SwiftUI
       let target = world.pointerTarget(at: point)
       dwellTarget = target
       dwellTargetID = target.map { "\($0.pid)|\($0.identityKey)" }
+      if let target {
+        dwellTargetBlocked = privacyRefusal(
+          for: actionContext(app: target.app, bundleID: target.bundleID), action: "dwell") != nil
+      } else {
+        dwellTargetBlocked = false
+      }
+    }
+    if dwellTargetBlocked {
+      dwellEngine.reset()
+      overlay.setDwell(nil, progress: 0)
+      return
     }
     let event = dwellEngine.update(
       point: point, targetID: dwellTargetID, now: now, enabled: true)

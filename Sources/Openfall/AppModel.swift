@@ -120,6 +120,8 @@ enum KeyStore {
       everyday: defaults.bool(forKey: "asksEveryday"),
       serious: defaults.object(forKey: "asksSerious") as? Bool ?? true,
       pointer: !asksPointer)
+    agent.privacyPolicyProvider = { [weak self] in self?.privacy.policy ?? .default }
+    bar.privacyPolicyProvider = { [weak self] in self?.privacy.policy ?? .default }
   }
 
   /// Shared automation controller; created on first use with real desktop closures.
@@ -133,13 +135,19 @@ enum KeyStore {
       },
       perform: { [weak self] step, screen in
         guard let self else { throw Problem("Windwake is closing.") }
+        if case .refuse(let reason) = self.evaluatePrivacy(
+          step, on: screen, granted: [], treatScrollAsMutation: true)
+        {
+          throw Problem(reason)
+        }
         try await self.agent.world.perform(step, on: screen)
       },
       approvals: { [weak self] in self?.approvals ?? Approvals() },
       safetyCheck: { [weak self] context in
         guard let self else { return .refuse("Windwake is closing.") }
         if case .refuse(let reason) = self.evaluatePrivacy(
-          context.step, on: context.screen, granted: context.granted)
+          context.step, on: context.screen, granted: context.granted,
+          treatScrollAsMutation: true)
         {
           return .refuse(reason)
         }
@@ -352,6 +360,8 @@ enum KeyStore {
       guard let self else { return .allow }
       return self.evaluatePrivacy(step, on: screen, granted: granted)
     }
+    agent.privacyPolicyProvider = { [weak self] in self?.privacy.policy ?? .default }
+    bar.privacyPolicyProvider = { [weak self] in self?.privacy.policy ?? .default }
     agent.loop.memoryContext = { [weak self] goal, taskID in
       guard let self, self.memory.canUseMemory else { return nil }
       return self.memory.promptContext(goal: goal, taskID: taskID)
@@ -511,14 +521,18 @@ enum KeyStore {
 
   /// Applies privacy policy, read-only mode, profiles, and private browsing to an agent step.
   private func evaluatePrivacy(
-    _ step: AgentStep, on screen: ScreenState, granted: Set<String>
+    _ step: AgentStep, on screen: ScreenState, granted: Set<String>,
+    treatScrollAsMutation: Bool = false
   ) -> PrivacyStepVerdict {
     let policy = privacy.policy
     let verdict = PrivacyPolicyEngine.evaluate(
-      step: step, on: screen, policy: policy, granted: granted)
+      step: step, on: screen, policy: policy, granted: granted,
+      resolveBundleID: { Desktop.apps[$0] },
+      treatScrollAsMutation: treatScrollAsMutation)
     if case .allow = verdict, case .open(let app) = step,
       let profile = policy.activeProfile,
-      PrivacyPolicyEngine.permission(forApp: app, bundleID: nil, in: profile) == .readOnly
+      PrivacyPolicyEngine.permission(
+        forApp: app, bundleID: Desktop.apps[app], in: profile) == .readOnly
     {
       return .refuse("\(ScreenState.clean(app, 60)) is read-only in the active permission profile.")
     }

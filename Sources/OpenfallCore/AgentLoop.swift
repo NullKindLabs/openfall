@@ -400,6 +400,9 @@ public enum AgentPrompt {
   /// reading a screen into a provider prompt.
   @ObservationIgnored public var privacyEvaluator:
     ((AgentStep, ScreenState, Set<String>) -> PrivacyStepVerdict)?
+  /// Gate for reversible undo mutations, evaluated live at the execution boundary.
+  @ObservationIgnored public var mutationEvaluator:
+    ((PrivacyActionContext, String) -> PrivacyStepVerdict)?
   /// Optional opted-in local memory context. Bounded/redacted by the memory provider.
   @ObservationIgnored public var memoryContext: ((_ goal: String, _ taskID: UUID) -> String?)?
   /// Called just before a remote model request with the exact prompt text and visual flag.
@@ -593,6 +596,24 @@ public enum AgentPrompt {
       guard let windowWorld = world as? any AgentWindowUndoWorld else {
         return .refused("Window changes cannot be undone here.")
       }
+      if let mutationEvaluator {
+        let snapshot: ControlWindowSnapshot
+        switch change {
+        case .restoreMinimized(let window):
+          snapshot = window
+        case .restoreFrame(let window, _):
+          snapshot = window
+        case .switchBack(let from, _):
+          snapshot = from
+        }
+        let context = PrivacyActionContext(
+          app: snapshot.app, bundleID: snapshot.bundleID, windowTitle: snapshot.title,
+          isBrowser: PrivateBrowsingDetector.isBrowser(
+            appName: snapshot.app, bundleID: snapshot.bundleID))
+        if case .refuse(let reason) = mutationEvaluator(context, "undo") {
+          return .refused(reason)
+        }
+      }
       do {
         let message = try await windowWorld.restoreWindowChange(change)
         undoStack.removeLast()
@@ -606,6 +627,11 @@ public enum AgentPrompt {
       let screen = try await world.observe()
       guard !AgentPolicy.isBlocked(app: screen.app) else {
         return .refused("\(screen.app) is off limits to the agent.")
+      }
+      if let mutationEvaluator,
+        case .refuse(let reason) = mutationEvaluator(PrivacyActionContext(screen: screen), "undo")
+      {
+        return .refused(reason)
       }
       switch entry {
       case .text(let kind, let label, let previous, let typed):
@@ -897,7 +923,7 @@ public enum AgentPrompt {
           ? screen
           : ScreenState(
             app: screen.app, window: "", isBrowser: screen.isBrowser,
-            lines: [.text(hiddenText)])
+            lines: [.text(hiddenText)], bundleID: screen.bundleID, url: screen.url)
         let text = isShown ? screenText : visible.rendered
 
         let step: AgentStep
@@ -1148,7 +1174,7 @@ public enum AgentPrompt {
         if step != .wait { typed = nil }
         let approvals = approvals()
         if let privacyEvaluator {
-          switch privacyEvaluator(judged.0, judged.1, granted) {
+          switch privacyEvaluator(judged.0, screen, granted) {
           case .allow:
             break
           case .refuse(let reason):
@@ -1211,6 +1237,20 @@ public enum AgentPrompt {
           planned = []
           state = .thinking
           continue
+        }
+        // The user may have enabled read-only mode, blocked the app/site, or changed profile
+        // while an approval or pause was open. Re-check live before the mutation boundary.
+        if let privacyEvaluator {
+          switch privacyEvaluator(judged.0, screen, granted) {
+          case .allow:
+            break
+          case .refuse(let reason):
+            failures += 1
+            guard failures < Self.maxFailures else { throw Problem(reason) }
+            history.append("Refused by privacy policy after approval: \(summary). \(reason)")
+            planned = []
+            continue
+          }
         }
 
         state = .acting

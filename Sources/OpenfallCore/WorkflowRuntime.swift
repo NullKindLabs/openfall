@@ -528,7 +528,15 @@ public struct WorkflowRunResult: Identifiable, Equatable, Sendable {
           let decision = await hooks.requestApproval(request)
           switch decision {
           case .approved:
-            break
+            // The policy, profile, read-only mode or site rules may have changed while the
+            // approval sheet was open. Re-run the safety gate before any mutation.
+            if case .refuse(let reason) = hooks.safetyCheck(context) {
+              let safeReason = ScreenState.clean(reason, 160)
+              steps[index].status = .refused(safeReason)
+              finalOutcome = .refused(stepIndex: index, reason: safeReason)
+              ended = true
+              break actionLoop
+            }
           case .denied(_):
             steps[index].status = .declined
             finalOutcome = .declined(stepIndex: index, action: action.summary)

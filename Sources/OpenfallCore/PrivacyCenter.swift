@@ -605,6 +605,38 @@ public enum PrivacyStepVerdict: Equatable, Sendable {
   case refuse(String)
 }
 
+/// App/window/site identity used to gate user-triggered desktop actions at execution boundaries.
+public struct PrivacyActionContext: Equatable, Sendable {
+  public let app: String
+  public let bundleID: String?
+  public let windowTitle: String?
+  public let url: URL?
+  public let isBrowser: Bool
+
+  public init(
+    app: String,
+    bundleID: String? = nil,
+    windowTitle: String? = nil,
+    url: URL? = nil,
+    isBrowser: Bool = false
+  ) {
+    self.app = app
+    self.bundleID = bundleID
+    self.windowTitle = windowTitle
+    self.url = url
+    self.isBrowser = isBrowser
+  }
+
+  public init(screen: ScreenState) {
+    self.init(
+      app: screen.app,
+      bundleID: screen.bundleID,
+      windowTitle: screen.window,
+      url: screen.url,
+      isBrowser: screen.isBrowser)
+  }
+}
+
 public struct PrivacyCaptureAssessment: Equatable, Sendable {
   public enum Decision: Equatable, Sendable {
     case allow
@@ -758,57 +790,121 @@ public enum PrivacyPolicyEngine {
     }
   }
 
+  private static func siteRulesRestrict(_ profile: PermissionProfile?) -> Bool {
+    guard let profile else { return false }
+    return profile.defaultSitePermission != .allow || !profile.siteRules.isEmpty
+  }
+
+  /// Gate for user-triggered actions: Control Center gestures, voice control, dwell, file drops,
+  /// undo, local bar/Panel commands and workflow replay. Observation stays available in read-only
+  /// mode, while blocked apps, private browsing windows, read-only app/site rules and unknown
+  /// browser sites under restricted profiles fail closed for mutations.
+  public static func evaluateDirectAction(
+    _ action: String,
+    context: PrivacyActionContext,
+    policy: PrivacyPolicy,
+    observationOnly: Bool = false
+  ) -> PrivacyStepVerdict {
+    let profile = policy.activeProfile
+    if policy.isReadOnly && !observationOnly {
+      return .refuse("Read-only mode is on; Windwake will only observe and answer.")
+    }
+    if AgentPolicy.isBlocked(app: context.app) {
+      return .refuse("\(ScreenState.clean(context.app, 60)) is off limits to the agent.")
+    }
+    if policy.excludePrivateBrowsing,
+      PrivateBrowsingDetector.isPrivateBrowsingWindow(
+        appName: context.app, bundleID: context.bundleID, windowTitle: context.windowTitle)
+    {
+      return .refuse("Private browsing windows are excluded.")
+    }
+    let screenPermission = permission(
+      forApp: context.app, bundleID: context.bundleID, in: profile)
+    if screenPermission == .block {
+      return .refuse(
+        "\(ScreenState.clean(context.app, 60)) is blocked by the active permission profile.")
+    }
+    if screenPermission == .readOnly && !observationOnly {
+      return .refuse(
+        "\(ScreenState.clean(context.app, 60)) is read-only in the active permission profile.")
+    }
+    if let url = context.url {
+      let sitePermission = permission(for: url, in: profile)
+      if sitePermission == .block {
+        return .refuse("This site is blocked by the active permission profile.")
+      }
+      if sitePermission == .readOnly && !observationOnly {
+        return .refuse("This site is read-only in the active permission profile.")
+      }
+    } else if context.isBrowser, !observationOnly, siteRulesRestrict(profile) {
+      return .refuse(
+        "The current site could not be identified; site rules are active in the permission profile.")
+    }
+    return .allow
+  }
+
+  /// Site-only gate for local commands that resolve an address before the browser is chosen.
+  public static func evaluateSite(
+    _ url: URL,
+    policy: PrivacyPolicy,
+    observationOnly: Bool = false
+  ) -> PrivacyStepVerdict {
+    if policy.isReadOnly && !observationOnly {
+      return .refuse("Read-only mode is on; Windwake will only observe and answer.")
+    }
+    let profile = policy.activeProfile
+    let sitePermission = permission(for: url, in: profile)
+    if sitePermission == .block {
+      return .refuse("This site is blocked by the active permission profile.")
+    }
+    if sitePermission == .readOnly && !observationOnly {
+      return .refuse("This site is read-only in the active permission profile.")
+    }
+    return .allow
+  }
+
   /// Evaluates a candidate agent step against read-only mode, app/site profiles, and private
   /// browsing exclusions. Refusals are fail-closed and contain no untrusted content excerpts.
   public static func evaluate(
     step: AgentStep,
     on screen: ScreenState,
     policy: PrivacyPolicy,
-    granted: Set<String> = []
+    granted: Set<String> = [],
+    resolveBundleID: ((String) -> String?)? = nil,
+    treatScrollAsMutation: Bool = false
   ) -> PrivacyStepVerdict {
-    let profile = policy.activeProfile
-    if policy.isReadOnly && !isObservationOnly(step) {
-      return .refuse("Read-only mode is on; Windwake will only observe and answer.")
-    }
-    if let profile, profile.excludePrivateBrowsing, policy.capture.excludePrivateBrowsing,
-      PrivateBrowsingDetector.isPrivateBrowsingWindow(
-        appName: screen.app, bundleID: nil, windowTitle: screen.window)
+    var observationOnly = isObservationOnly(step)
+    if case .scroll = step, treatScrollAsMutation { observationOnly = false }
+    let context = PrivacyActionContext(screen: screen)
+    if case .refuse(let reason) = evaluateDirectAction(
+      "step", context: context, policy: policy, observationOnly: observationOnly)
     {
-      return .refuse("Private browsing windows are excluded.")
+      return .refuse(reason)
     }
-    let screenPermission = permission(forApp: screen.app, bundleID: nil, in: profile)
-    if screenPermission == .block {
-      return .refuse("\(ScreenState.clean(screen.app, 60)) is blocked by the active permission profile.")
-    }
-    if screenPermission == .readOnly && !isObservationOnly(step) {
-      return .refuse("\(ScreenState.clean(screen.app, 60)) is read-only in the active permission profile.")
-    }
+    let profile = policy.activeProfile
     switch step {
     case .open(let app):
       if AgentPolicy.isBlocked(app: app) {
         return .refuse("\(ScreenState.clean(app, 60)) is off limits to the agent.")
       }
-      let targetPermission = permission(forApp: app, bundleID: nil, in: profile)
+      let resolvedBundle =
+        resolveBundleID?(app)
+        ?? (app.caseInsensitiveCompare(screen.app) == .orderedSame ? screen.bundleID : nil)
+      let targetPermission = permission(
+        forApp: app, bundleID: resolvedBundle, in: profile)
       if targetPermission == .block {
         return .refuse("\(ScreenState.clean(app, 60)) is blocked by the active permission profile.")
       }
       return .allow
     case .url(let url):
-      let sitePermission = permission(for: url, in: profile)
-      if sitePermission == .block {
-        return .refuse("This site is blocked by the active permission profile.")
-      }
-      if sitePermission == .readOnly && !isObservationOnly(step) {
-        return .refuse("This site is read-only in the active permission profile.")
-      }
-      return .allow
+      return evaluateSite(url, policy: policy, observationOnly: observationOnly)
     case .search:
       // Search navigates a browser to the default engine; evaluate a conservative host.
       let sitePermission = permission(forHost: "www.google.com", in: profile)
       if sitePermission == .block {
         return .refuse("Web search is blocked by the active permission profile.")
       }
-      if sitePermission == .readOnly {
+      if sitePermission == .readOnly && !observationOnly {
         return .refuse("Web search is read-only in the active permission profile.")
       }
       return .allow

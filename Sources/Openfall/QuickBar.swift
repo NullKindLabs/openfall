@@ -56,6 +56,8 @@ import SwiftUI
   @ObservationIgnored var onRetry: ((String) -> Void)?
   /// Opens an app or address at once. Replaced in checks.
   @ObservationIgnored var perform: (BarRoute, NSRunningApplication?) async throws -> Void = QuickBar.run
+  /// Live privacy policy for local open/search/site actions, wired by `AppModel`.
+  @ObservationIgnored var privacyPolicyProvider: () -> PrivacyPolicy = { .default }
 
   @ObservationIgnored private(set) var panel: NSPanel?
   @ObservationIgnored private var intake = CommandIntake()
@@ -602,6 +604,7 @@ import SwiftUI
       listenAgain()
       Task {
         do {
+          if let refusal = self.privacyRefusal(for: route) { throw Problem(refusal) }
           try await perform(route, front)
           if message == "Opening…" { message = "Done. What next?" }
           onInstant?(request, "Opened")
@@ -630,6 +633,58 @@ import SwiftUI
 
   private func route(_ request: String) -> BarRoute {
     BarRoute.route(request, installedApps: Array(Desktop.apps.keys), sites: sites())
+  }
+
+  /// Enforces read-only mode, app/site exclusions and blocked apps immediately before a local
+  /// bar action opens an app or address. Agent requests are gated inside `AgentLoop` instead.
+  private func privacyRefusal(for route: BarRoute) -> String? {
+    let policy = privacyPolicyProvider()
+    switch route {
+    case .result, .agent:
+      return nil
+    case .open(let name):
+      let bundle = Desktop.apps[name]
+      let browser = PrivateBrowsingDetector.isBrowser(appName: name, bundleID: bundle)
+      let verdict = PrivacyPolicyEngine.evaluateDirectAction(
+        "open",
+        context: PrivacyActionContext(app: name, bundleID: bundle, isBrowser: browser),
+        policy: policy)
+      if case .refuse(let reason) = verdict { return reason }
+      return nil
+    case .search(let query):
+      let url =
+        (try? WebSearch.url(for: query))
+        ?? URL(string: "https:" + "\u{2F}\u{2F}www.google.com/")!
+      return browserPrivacyRefusal(for: url, policy: policy)
+    case .site(let site):
+      return browserPrivacyRefusal(for: site.url, policy: policy)
+    }
+  }
+
+  /// Checks both the target site and the browser app that will receive the address.
+  private func browserPrivacyRefusal(for url: URL, policy: PrivacyPolicy) -> String? {
+    if case .refuse(let reason) = PrivacyPolicyEngine.evaluateSite(url, policy: policy) {
+      return reason
+    }
+    let front = NSWorkspace.shared.frontmostApplication
+    let frontIsBrowser = front.flatMap {
+      ScreenReader.isBrowser($0.bundleIdentifier) ? $0 : nil
+    }
+    let targetURL =
+      frontIsBrowser?.bundleURL
+      ?? NSWorkspace.shared.urlForApplication(toOpen: url)
+    let bundle = targetURL.flatMap { Bundle(url: $0)?.bundleIdentifier }
+    let name =
+      Desktop.apps.first { $0.value.caseInsensitiveCompare(bundle ?? "") == .orderedSame }?.key
+      ?? frontIsBrowser?.localizedName
+      ?? targetURL?.deletingPathExtension().lastPathComponent
+      ?? "Browser"
+    let verdict = PrivacyPolicyEngine.evaluateDirectAction(
+      "open site",
+      context: PrivacyActionContext(app: name, bundleID: bundle, url: url, isBrowser: true),
+      policy: policy)
+    if case .refuse(let reason) = verdict { return reason }
+    return nil
   }
 
   private static func run(_ route: BarRoute, _ front: NSRunningApplication?) async throws {

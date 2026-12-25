@@ -561,6 +561,47 @@ struct Panel: View {
     .preferredColorScheme(.dark)
   }
 
+  /// Live privacy gate for legacy local actions that call `Desktop.perform` directly.
+  private func privacyRefusal(for action: Action, target: String) -> String? {
+    guard let policy = model?.privacy.policy else { return nil }
+    switch action {
+    case .search(let query):
+      let url =
+        (try? WebSearch.url(for: query))
+        ?? URL(string: "https:" + "\u{2F}\u{2F}www.google.com/")!
+      let bundle = Desktop.apps["Safari"]
+      let verdict = PrivacyPolicyEngine.evaluateDirectAction(
+        "search",
+        context: PrivacyActionContext(
+          app: "Safari", bundleID: bundle, url: url, isBrowser: true),
+        policy: policy)
+      if case .refuse(let reason) = verdict { return reason }
+      return nil
+    case .open(let name):
+      let bundle = Desktop.apps[name]
+      let verdict = PrivacyPolicyEngine.evaluateDirectAction(
+        "open",
+        context: PrivacyActionContext(
+          app: name, bundleID: bundle,
+          isBrowser: PrivateBrowsingDetector.isBrowser(appName: name, bundleID: bundle)),
+        policy: policy)
+      if case .refuse(let reason) = verdict { return reason }
+      return nil
+    case .click, .shortcut, .scroll:
+      let bundle = Desktop.apps[target]
+      let verdict = PrivacyPolicyEngine.evaluateDirectAction(
+        "legacy action",
+        context: PrivacyActionContext(
+          app: target, bundleID: bundle,
+          isBrowser: PrivateBrowsingDetector.isBrowser(appName: target, bundleID: bundle)),
+        policy: policy)
+      if case .refuse(let reason) = verdict { return reason }
+      return nil
+    case .done, .ask:
+      return nil
+    }
+  }
+
   private func proposedActionCard(_ action: Action) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 8) {
@@ -604,6 +645,10 @@ struct Panel: View {
           Spacer(minLength: 0)
           Button {
             run {
+              if let refusal = privacyRefusal(for: action, target: target) {
+                status = "Refused: " + refusal
+                return
+              }
               if case .search = action {
                 status = "Sending search to Google in Safari…"
                 try await Desktop.perform(action, target: "Safari", pid: pid, expected: nil)
@@ -2312,6 +2357,10 @@ struct Panel: View {
     guard !busy, let plan = sequence, let step = plan.current else { return }
     run {
       let isSearch = isSearchStep(step)
+      if let refusal = privacyRefusal(for: step, target: isSearch ? "Safari" : target) {
+        status = "Refused: " + refusal
+        return
+      }
       status = isSearch ? "Sending search to Google in Safari…" : "Running " + step.description + "…"
       try await Desktop.perform(
         step, target: isSearch ? "Safari" : target, pid: pid, expected: nil)
@@ -2365,6 +2414,11 @@ struct Panel: View {
         let previousPid = pid
         let previousButtons = buttons
         let previousHistory = history
+        if let refusal = privacyRefusal(for: step, target: previousTarget) {
+          status = "Refused: " + refusal
+          sequence = plan
+          return
+        }
         do {
           try await Desktop.perform(step, target: previousTarget, pid: previousPid, expected: nil)
           var next = plan

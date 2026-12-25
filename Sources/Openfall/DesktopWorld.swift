@@ -111,9 +111,31 @@ enum ScreenReader {
       ?? element(attribute(app, kAXMainWindowAttribute))
   }
 
+  /// Reads only the page address from a window's AXWebArea, for site-permission checks.
+  static func webAreaAddress(of window: AXUIElement) -> URL? {
+    var visited = 0
+    func find(_ node: AXUIElement, _ depth: Int) -> URL? {
+      guard visited < 400, depth < 24 else { return nil }
+      visited += 1
+      if string(attribute(node, kAXRoleAttribute)) == "AXWebArea" {
+        return attribute(node, kAXURLAttribute) as? URL
+      }
+      guard let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] else {
+        return nil
+      }
+      for child in children {
+        if let url = find(child, depth + 1) { return url }
+      }
+      return nil
+    }
+    return find(window, 0)
+  }
+
   /// Walks the front window depth first, which is reading order, keeping what is in view.
   /// The titles of other tabs and the bookmarks bar are left out unless the task is about them.
-  static func read(pid: pid_t, app: String, browser: Bool, tabs: Bool = true) -> ScreenRead {
+  static func read(
+    pid: pid_t, app: String, bundleID: String? = nil, browser: Bool, tabs: Bool = true
+  ) -> ScreenRead {
     var lines: [ScreenLine] = []
     var elements: [Int: AXRef] = [:]
     var hasPage = false
@@ -281,7 +303,8 @@ enum ScreenReader {
     return ScreenRead(
       state: ScreenState(
         app: app, window: title, isBrowser: browser, lines: lines,
-        inView: inView.map { $0.first..<min($0.last + 1, lines.count) }),
+        inView: inView.map { $0.first..<min($0.last + 1, lines.count) },
+        bundleID: bundleID, url: browser ? address : nil),
       elements: elements, pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded,
       address: address, isBusy: isBusy, pageText: pageText)
   }
@@ -453,7 +476,8 @@ enum ControlSurveyResult {
     let tabs = tabs
     func read() async -> ScreenRead {
       await Task.detached(priority: .userInitiated) {
-        ScreenReader.read(pid: pid, app: label, browser: browser, tabs: tabs)
+        ScreenReader.read(
+          pid: pid, app: label, bundleID: app.bundleIdentifier, browser: browser, tabs: tabs)
       }.value
     }
 
@@ -1343,6 +1367,24 @@ enum ControlSurveyResult {
     return preferred ?? frontmostExternalApp() ?? current
   }
 
+  /// App, bundle ID, front-window title and browser page address for live policy gates.
+  func currentActionContext(preferTaskApp: Bool = true) -> PrivacyActionContext? {
+    guard let app = controlApp(preferTaskApp: preferTaskApp), !app.isTerminated else {
+      return nil
+    }
+    let appName = name(of: app)
+    let browser = ScreenReader.isBrowser(app.bundleIdentifier)
+    guard let window = ScreenReader.window(of: app.processIdentifier) else {
+      return PrivacyActionContext(
+        app: appName, bundleID: app.bundleIdentifier, isBrowser: browser)
+    }
+    let title = ScreenReader.string(ScreenReader.attribute(window, kAXTitleAttribute))
+    let url = browser ? ScreenReader.webAreaAddress(of: window) : nil
+    return PrivacyActionContext(
+      app: appName, bundleID: app.bundleIdentifier, windowTitle: title, url: url,
+      isBrowser: browser)
+  }
+
   /// Read-only survey of the task app (when preferred) or the frontmost other app.
   func controlSurvey(preferTaskApp: Bool = true) async -> ControlSurveyResult {
     guard AXIsProcessTrusted() else {
@@ -1359,7 +1401,8 @@ enum ControlSurveyResult {
     let pid = app.processIdentifier
     let browser = ScreenReader.isBrowser(app.bundleIdentifier)
     let read = await Task.detached(priority: .userInitiated) {
-      ScreenReader.read(pid: pid, app: appName, browser: browser, tabs: true)
+      ScreenReader.read(
+        pid: pid, app: appName, bundleID: app.bundleIdentifier, browser: browser, tabs: true)
     }.value
     let windowFrame =
       ScreenReader.window(of: pid).flatMap { Self.frame(of: $0) }.flatMap { Self.controlRect($0) }
@@ -1376,7 +1419,7 @@ enum ControlSurveyResult {
     }
     let screen = ScreenState(
       app: appName, window: read.state.window, isBrowser: browser, lines: read.state.lines,
-      inView: read.state.inView)
+      inView: read.state.inView, bundleID: app.bundleIdentifier, url: read.state.url)
     return .ready(
       ControlSurvey(
         app: appName, window: read.state.window, windowFrame: windowFrame, targets: targets,
