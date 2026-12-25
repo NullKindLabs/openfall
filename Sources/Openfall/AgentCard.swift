@@ -120,7 +120,7 @@ struct AgentCard: View {
 
   private var statusSubtitle: String {
     let liveStatus = observationStatus().trimmingCharacters(in: .whitespacesAndNewlines)
-    switch phase {
+    return switch phase {
     case .idle: ""
     case .typing: "Drafting"
     case .listening: "Microphone live"
@@ -327,7 +327,7 @@ struct AgentCard: View {
     return parts.joined(separator: " ")
   }
 
-  private func question(_ text: String) -> some View {
+  @ViewBuilder private func question(_ text: String) -> some View {
     if let consentID = loop.pendingVisualConsentID {
       VStack(alignment: .leading, spacing: 10) {
         long(text, Look.ours(14, .medium), limit: 120)

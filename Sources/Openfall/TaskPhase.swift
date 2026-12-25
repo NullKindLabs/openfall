@@ -233,7 +233,7 @@ enum TaskPhase: Equatable, Sendable {
     return .failed(reason)
   }
 
-  static func from(loop: AgentLoop) -> TaskPhase {
+  @MainActor static func from(loop: AgentLoop) -> TaskPhase {
     switch loop.state {
     case .idle:
       return .idle

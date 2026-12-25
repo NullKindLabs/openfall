@@ -494,6 +494,117 @@ struct Panel: View {
     .preferredColorScheme(.dark)
   }
 
+  private func proposedActionCard(_ action: Action) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 8) {
+        HStack(spacing: 5) {
+          Image(systemName: "bolt.fill")
+            .font(.system(size: 10, weight: .semibold))
+          Text("PROPOSED ACTION")
+            .font(.system(size: 10.5, weight: .semibold))
+            .tracking(0.6)
+        }
+        .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
+        Spacer(minLength: 6)
+        if let aiSource {
+          HStack(spacing: 4) {
+            Image(systemName: "sparkles").font(.system(size: 9, weight: .bold))
+            Text(aiSource).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
+          }
+          .foregroundStyle(Color(red: 0.78, green: 0.8, blue: 1.0))
+          .padding(.horizontal, 7)
+          .padding(.vertical, 3)
+          .background(
+            Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.16),
+            in: Capsule()
+          )
+          .overlay { Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75) }
+          .accessibilityElement(children: .ignore)
+          .accessibilityLabel("AI source: " + aiSource)
+        }
+      }
+      Text(action.description)
+        .font(.system(size: 17, weight: .semibold))
+        .foregroundStyle(Color.white.opacity(0.95))
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      if case .search(let query) = action {
+        searchReview(query)
+      }
+      if action.executable {
+        HStack(spacing: 8) {
+          Spacer(minLength: 0)
+          Button {
+            run {
+              if case .search = action {
+                status = "Sending search to Google in Safari…"
+                try await Desktop.perform(action, target: "Safari", pid: pid, expected: nil)
+                self.action = nil
+                context = nil
+                target = "Safari"
+                pid = Desktop.running(target)?.processIdentifier
+                buttons = []
+                status = "Google search sent in Safari. Review the results before the next step."
+                return
+              }
+              status = "Running " + action.description + "…"
+              let element: AXUIElement?
+              if case .click(let label) = action {
+                element = buttons.first { $0.0 == label }?.1
+              } else {
+                element = nil
+              }
+              try await Desktop.perform(action, target: target, pid: pid, expected: element)
+              self.action = nil
+              context = nil
+              if case .open(let name) = action {
+                target = name
+                pid = Desktop.running(target)?.processIdentifier
+                buttons = []
+              }
+              history.append(action.description)
+              if case .open(let name) = action {
+                status =
+                  name == "Calculator"
+                  ? "Calculator is open. Its window was verified."
+                  : "Opened " + name
+              } else {
+                status =
+                  action == .shortcut("newTab")
+                  ? "Safari accepted the new page request. Check the Safari window."
+                  : "Dispatched. Check the result before previewing another step."
+              }
+            }
+          } label: {
+            Label {
+              Text("Approve and run once").font(.system(size: 12.5, weight: .semibold))
+            } icon: {
+              Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
+            }
+            .accessibilityLabel("Approve and run once")
+          }
+          .buttonStyle(.borderedProminent)
+          .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
+          .controlSize(.regular)
+          .buttonBorderShape(.roundedRectangle(radius: 8))
+          .disabled(busy)
+          .testButton("Approve and run once")
+        }
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+    )
+    .overlay {
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
+    }
+    .environment(\.colorScheme, .dark)
+  }
+
   var body: some View {
     ScrollView(.vertical) {
       VStack(alignment: .leading, spacing: 14) {
@@ -893,114 +1004,7 @@ struct Panel: View {
         .environment(\.colorScheme, .dark)
       }
       if let action {
-        VStack(alignment: .leading, spacing: 10) {
-          HStack(spacing: 8) {
-            HStack(spacing: 5) {
-              Image(systemName: "bolt.fill")
-                .font(.system(size: 10, weight: .semibold))
-              Text("PROPOSED ACTION")
-                .font(.system(size: 10.5, weight: .semibold))
-                .tracking(0.6)
-            }
-            .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
-            Spacer(minLength: 6)
-            if let aiSource {
-              HStack(spacing: 4) {
-                Image(systemName: "sparkles").font(.system(size: 9, weight: .bold))
-                Text(aiSource).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
-              }
-              .foregroundStyle(Color(red: 0.78, green: 0.8, blue: 1.0))
-              .padding(.horizontal, 7)
-              .padding(.vertical, 3)
-              .background(
-                Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.16),
-                in: Capsule()
-              )
-              .overlay { Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75) }
-              .accessibilityElement(children: .ignore)
-              .accessibilityLabel("AI source: " + aiSource)
-            }
-          }
-          Text(action.description)
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.95))
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-          if case .search(let query) = action {
-            searchReview(query)
-          }
-          if action.executable {
-            HStack(spacing: 8) {
-              Spacer(minLength: 0)
-              Button {
-                run {
-                  if case .search = action {
-                    status = "Sending search to Google in Safari…"
-                    try await Desktop.perform(action, target: "Safari", pid: pid, expected: nil)
-                    self.action = nil
-                    context = nil
-                    target = "Safari"
-                    pid = Desktop.running(target)?.processIdentifier
-                    buttons = []
-                    status = "Google search sent in Safari. Review the results before the next step."
-                    return
-                  }
-                  status = "Running " + action.description + "…"
-                  let element: AXUIElement?
-                  if case .click(let label) = action {
-                    element = buttons.first { $0.0 == label }?.1
-                  } else {
-                    element = nil
-                  }
-                  try await Desktop.perform(action, target: target, pid: pid, expected: element)
-                  self.action = nil
-                  context = nil
-                  if case .open(let name) = action {
-                    target = name
-                    pid = Desktop.running(target)?.processIdentifier
-                    buttons = []
-                  }
-                  history.append(action.description)
-                  if case .open(let name) = action {
-                    status =
-                      name == "Calculator"
-                      ? "Calculator is open. Its window was verified."
-                      : "Opened " + name
-                  } else {
-                    status =
-                      action == .shortcut("newTab")
-                      ? "Safari accepted the new page request. Check the Safari window."
-                      : "Dispatched. Check the result before previewing another step."
-                  }
-                }
-              } label: {
-                Label {
-                  Text("Approve and run once").font(.system(size: 12.5, weight: .semibold))
-                } icon: {
-                  Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-                }
-                .accessibilityLabel("Approve and run once")
-              }
-              .buttonStyle(.borderedProminent)
-              .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
-              .controlSize(.regular)
-              .buttonBorderShape(.roundedRectangle(radius: 8))
-              .disabled(busy)
-              .testButton("Approve and run once")
-            }
-          }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-          Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-          RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
-        }
-        .environment(\.colorScheme, .dark)
+        proposedActionCard(action)
       }
       if batchRunning {
         HStack(spacing: 8) {

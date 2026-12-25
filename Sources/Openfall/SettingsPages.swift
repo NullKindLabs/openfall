@@ -92,8 +92,9 @@ struct SettingsForm: View {
   }
 
   @ViewBuilder private var ai: some View {
+    @Bindable var providers = model.providers
     Section {
-      Picker(selection: $model.providers.provider) {
+      Picker(selection: $providers.provider) {
         ForEach(Provider.allCases) { Text($0.rawValue).tag($0) }
       } label: {
         Text("Provider")
@@ -102,7 +103,7 @@ struct SettingsForm: View {
       if model.providers.provider.isOpenCode {
         LabeledContent {
           HStack(spacing: 8) {
-            SecureField("OpenCode key", text: $model.providers.key, prompt: Text("Paste key"))
+            SecureField("OpenCode key", text: $providers.key, prompt: Text("Paste key"))
               .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 170)
             if model.providers.hasSavedKey, model.providers.isKeySaved || model.providers.key.isEmpty {
               Button("Remove") { model.providers.forgetKey() }

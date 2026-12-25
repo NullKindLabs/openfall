@@ -355,7 +355,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       config.showsCursor = recordingReplay
       // Hard-locked off: no system audio and no microphone capture.
       config.capturesAudio = false
-      config.capturesMicrophone = false
+      config.captureMicrophone = false
       config.scalesToFit = true
       config.queueDepth = forLiveStream ? 3 : 1
       if forLiveStream {

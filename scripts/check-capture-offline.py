@@ -171,7 +171,7 @@ def check_native_service_and_ui() -> None:
         "SCRecordingOutputConfiguration()",
         "SCRecordingOutput(configuration:",
         "config.capturesAudio = false",
-        "config.capturesMicrophone = false",
+        "config.captureMicrophone = false",
         "guard outputType == .screen",
         "status == .complete",
         "import CoreImage",

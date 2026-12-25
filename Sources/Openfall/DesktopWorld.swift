@@ -181,6 +181,8 @@ enum ScreenReader {
           if address == nil { address = attribute(node, kAXURLAttribute) as? URL }
         }
       }
+      // Chromium gives what is scrolled away no size, other browsers a place outside the window.
+      let isVisible = isInside && (rect.map { $0.width > 1 && $0.height > 1 } ?? !page)
       let isSecure = Self.isSecure(role: role, subrole: subrole)
       let label = Self.label(
         title: string(values[2]), detail: string(values[3]), placeholder: string(values[9]))
@@ -212,8 +214,6 @@ enum ScreenReader {
         children = (element(attribute(node, kAXHeaderAttribute)).map { [$0] } ?? []) + rows
       }
 
-      // Chromium gives what is scrolled away no size, other browsers a place outside the window.
-      let isVisible = isInside && (rect.map { $0.width > 1 && $0.height > 1 } ?? !page)
       if isVisible, role == kAXProgressIndicatorRole || role == kAXBusyIndicatorRole { isBusy = true }
       if role == "AXStaticText" {
         guard isVisible || page else { return "" }

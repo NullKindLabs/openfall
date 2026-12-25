@@ -3,6 +3,9 @@ import OpenfallCore
 #if canImport(AppKit)
   import AppKit
 #endif
+#if canImport(ScreenCaptureKit)
+  import ScreenCaptureKit
+#endif
 
 /// Coordinates observation mode, ScreenCaptureKit permissions, target selection, exclusions,
 /// task-scoped live capture, optional local MP4 replay recording, consent preview, and teardown.

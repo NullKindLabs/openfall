@@ -71,7 +71,7 @@ for path in prod_files:
 capture_service = strip_swift_comments(read("Sources/Openfall/ScreenCaptureService.swift"))
 for token in (
     "config.capturesAudio = false",
-    "config.capturesMicrophone = false",
+    "config.captureMicrophone = false",
     "guard outputType == .screen",
     "CGPreflightScreenCaptureAccess()",
 ):
