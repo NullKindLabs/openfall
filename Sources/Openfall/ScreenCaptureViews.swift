@@ -48,6 +48,7 @@ struct CaptureSettingsSection: View {
         exclusionControls
         remoteConsentControls
         replayControls
+        capturePrivacyControls
       } else {
         Text("Accessibility-only is active. No Screen Recording prompt is requested and no screenshots or video are captured.")
           .font(Look.ours(11.5))
@@ -228,6 +229,76 @@ struct CaptureSettingsSection: View {
         }
         .controlSize(.small)
       }
+    }
+  }
+
+  @ViewBuilder private var capturePrivacyControls: some View {
+    DisclosureGroup("Privacy, redaction & battery savings") {
+      VStack(alignment: .leading, spacing: 7) {
+        Toggle(
+          isOn: Binding(
+            get: { capture.privacyPolicy.capture.excludePrivateBrowsing },
+            set: { capture.privacyPolicy.capture.excludePrivateBrowsing = $0 })
+        ) {
+          Text("Exclude private browsing windows")
+          Text("Private/incognito windows are never captured, observed, or uploaded.")
+        }
+        .font(Look.ours(12))
+        Toggle(
+          isOn: Binding(
+            get: { capture.privacyPolicy.capture.pauseOnSensitiveContent },
+            set: { capture.privacyPolicy.capture.pauseOnSensitiveContent = $0 })
+        ) {
+          Text("Pause capture on sensitive content")
+          Text("Detected passwords, tokens, payment cards, or private keys pause screen capture.")
+        }
+        .font(Look.ours(12))
+        Toggle(
+          isOn: Binding(
+            get: { capture.privacyPolicy.capture.requireRedactionAttestation },
+            set: { capture.privacyPolicy.capture.requireRedactionAttestation = $0 })
+        ) {
+          Text("Require redaction attestation before upload")
+          Text("Fails closed if a frame has no verified redaction pass.")
+        }
+        .font(Look.ours(12))
+        Toggle(
+          isOn: Binding(
+            get: { capture.privacyPolicy.performance.adaptiveSampling.isEnabled },
+            set: { capture.privacyPolicy.performance.adaptiveSampling.isEnabled = $0 })
+        ) {
+          Text("Adaptive frame sampling")
+          Text("Backs off while idle and speeds up only when the screen changes.")
+        }
+        .font(Look.ours(12))
+        Toggle(
+          isOn: Binding(
+            get: { capture.privacyPolicy.performance.batterySaverEnabled },
+            set: { capture.privacyPolicy.performance.batterySaverEnabled = $0 })
+        ) {
+          Text("Battery savings")
+          Text("Slower sampling and lower frame rates on Low Power Mode, low battery, or thermal pressure.")
+        }
+        .font(Look.ours(12))
+        Toggle(
+          isOn: Binding(
+            get: { capture.privacyPolicy.performance.pauseReplayInBatterySaver },
+            set: { capture.privacyPolicy.performance.pauseReplayInBatterySaver = $0 })
+        ) {
+          Text("Pause replay in battery saver")
+          Text("Keeps local recordings off while battery saver is active.")
+        }
+        .font(Look.ours(12))
+        if capture.privacyPolicy.privateMode {
+          Text("Private mode is on: replay recording and screenshot history files are disabled.")
+            .font(Look.ours(11))
+            .foregroundStyle(Look.amber)
+        }
+        Text("Full permission profiles, redaction regions, outgoing data preview, network log, retention, and wipe are in Privacy settings.")
+          .font(Look.ours(11))
+          .foregroundStyle(.secondary)
+      }
+      .padding(.vertical, 4)
     }
   }
 }
