@@ -1,4 +1,8 @@
-import Darwin
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#endif
 import Foundation
 
 /// A saved sequence with no approval progress. Loaded plans always start at step zero.

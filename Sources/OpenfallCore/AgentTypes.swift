@@ -166,7 +166,7 @@ public struct ScreenState: Equatable, Sendable {
   }
 
   /// One line without control characters or quotes, and at most `limit` characters long.
-  static func clean(_ text: String, _ limit: Int) -> String {
+  public static func clean(_ text: String, _ limit: Int) -> String {
     var text = text
     // Most text is plain ASCII, where a byte is a character.
     let plain: String? = text.withUTF8 { bytes in

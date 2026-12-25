@@ -9,9 +9,10 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 build_dir="$root/.build"
-app="$build_dir/Openfall.app"
+app="$build_dir/Windwake.app"
 exe="$app/Contents/MacOS/Openfall"
 plist="$app/Contents/Info.plist"
+icon="$app/Contents/Resources/AppIcon.icns"
 
 if [[ ! -d "$app" ]]; then
 	echo "error: missing app bundle at $app; build it first with scripts/build-app.sh" >&2
@@ -23,6 +24,11 @@ if [[ ! -f "$exe" || ! -r "$exe" ]]; then
 fi
 if [[ ! -f "$plist" ]]; then
 	echo "error: missing Info.plist at $plist" >&2
+	exit 1
+fi
+
+if [[ ! -f "$icon" || ! -s "$icon" ]]; then
+	echo "error: missing app icon at $icon" >&2
 	exit 1
 fi
 
@@ -39,7 +45,23 @@ fi
 
 /usr/bin/plutil -lint "$plist" >/dev/null
 if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" != "app.openfall.desktop" ]]; then
-	echo "error: unexpected CFBundleIdentifier in $plist" >&2
+	echo "error: unexpected CFBundleIdentifier in $plist (expected preserved upgrade identity app.openfall.desktop)" >&2
+	exit 1
+fi
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")" != "Openfall" ]]; then
+	echo "error: unexpected CFBundleExecutable in $plist (expected preserved executable Openfall)" >&2
+	exit 1
+fi
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$plist")" != "Windwake" ]]; then
+	echo "error: unexpected CFBundleName in $plist (expected Windwake)" >&2
+	exit 1
+fi
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$plist")" != "Windwake" ]]; then
+	echo "error: unexpected CFBundleDisplayName in $plist (expected Windwake)" >&2
+	exit 1
+fi
+if ! /usr/libexec/PlistBuddy -c 'Print :NSScreenCaptureUsageDescription' "$plist" >/dev/null 2>&1; then
+	echo "error: $plist must declare NSScreenCaptureUsageDescription for opt-in ScreenCaptureKit modes" >&2
 	exit 1
 fi
 
@@ -58,7 +80,7 @@ fi
 
 archs="$(/usr/bin/lipo -archs "$exe")"
 if [[ "$archs" != "arm64" ]]; then
-	echo "error: expected an arm64-only Openfall executable, got '$archs'" >&2
+	echo "error: expected an arm64-only Windwake executable, got '$archs'" >&2
 	exit 1
 fi
 
@@ -69,7 +91,7 @@ else
 fi
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd -P)"
-out="$out_dir/Openfall-$version-arm64.dmg"
+out="$out_dir/Windwake-$version-arm64.dmg"
 sums="$out_dir/SHA256SUMS.txt"
 rm -f "$sums"
 
@@ -93,14 +115,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap cleanup EXIT
 
-tmp_dir="$(mktemp -d "$build_dir/.Openfall.dmg.XXXXXX")"
+tmp_dir="$(mktemp -d "$build_dir/.Windwake.dmg.XXXXXX")"
 stage="$tmp_dir/stage"
 mkdir -p "$stage"
-ditto "$app" "$stage/Openfall.app"
+ditto "$app" "$stage/Windwake.app"
 ln -s /Applications "$stage/Applications"
-tmp_dmg="$tmp_dir/Openfall-$version.dmg"
+tmp_dmg="$tmp_dir/Windwake-$version.dmg"
 
-hdiutil create -volname "Openfall" -srcfolder "$stage" -ov -format UDZO "$tmp_dmg"
+hdiutil create -volname "Windwake" -srcfolder "$stage" -ov -format UDZO "$tmp_dmg"
 hdiutil verify "$tmp_dmg"
 
 mountpoint="$tmp_dir/mnt"
@@ -108,20 +130,32 @@ mkdir -p "$mountpoint"
 hdiutil attach "$tmp_dmg" -readonly -nobrowse -noautoopen -mountpoint "$mountpoint"
 attached=1
 
-if ! codesign --verify --deep --strict --verbose=2 "$mountpoint/Openfall.app"; then
-	echo "error: code signature verification failed for Openfall.app inside the DMG" >&2
+if ! codesign --verify --deep --strict --verbose=2 "$mountpoint/Windwake.app"; then
+	echo "error: code signature verification failed for Windwake.app inside the DMG" >&2
 	exit 1
 fi
-if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$mountpoint/Openfall.app/Contents/Info.plist")" != "$version" ]]; then
+if [[ "${ALLOW_MISSING_SPEECH_BUNDLE:-0}" == "1" ]]; then
+	echo "warning: ALLOW_MISSING_SPEECH_BUNDLE=1; skipping bundled speech helper verification" >&2
+elif [[ -x "$root/scripts/verify-speech-bundle.sh" ]]; then
+	"$root/scripts/verify-speech-bundle.sh" "$mountpoint/Windwake.app/Contents/Resources/speech" --expected-arch arm64
+else
+	echo "error: scripts/verify-speech-bundle.sh is missing or not executable; cannot verify bundled speech helper inside DMG" >&2
+	exit 1
+fi
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$mountpoint/Windwake.app/Contents/Info.plist")" != "$version" ]]; then
 	echo "error: mounted app version does not match $version" >&2
 	exit 1
 fi
-if ! cmp -s "$exe" "$mountpoint/Openfall.app/Contents/MacOS/Openfall"; then
+if ! cmp -s "$exe" "$mountpoint/Windwake.app/Contents/MacOS/Openfall"; then
 	echo "error: mounted app executable differs from $exe" >&2
 	exit 1
 fi
-if ! cmp -s "$plist" "$mountpoint/Openfall.app/Contents/Info.plist"; then
+if ! cmp -s "$plist" "$mountpoint/Windwake.app/Contents/Info.plist"; then
 	echo "error: mounted app Info.plist differs from $plist" >&2
+	exit 1
+fi
+if ! cmp -s "$icon" "$mountpoint/Windwake.app/Contents/Resources/AppIcon.icns"; then
+	echo "error: mounted app icon differs from $icon" >&2
 	exit 1
 fi
 if [[ ! -L "$mountpoint/Applications" ]]; then
@@ -133,8 +167,8 @@ if [[ "$target" != "/Applications" ]]; then
 	echo "error: Applications link points to '$target', expected '/Applications'" >&2
 	exit 1
 fi
-if ( touch "$mountpoint/.openfall-write-test" ) >/dev/null 2>&1; then
-	rm -f "$mountpoint/.openfall-write-test" 2>/dev/null || true
+if ( touch "$mountpoint/.windwake-write-test" ) >/dev/null 2>&1; then
+	rm -f "$mountpoint/.windwake-write-test" 2>/dev/null || true
 	echo "error: read-only DMG mount accepted a write" >&2
 	exit 1
 fi
@@ -145,7 +179,7 @@ attached=0
 mv "$tmp_dmg" "$out"
 
 shopt -s nullglob
-for old in "$out_dir"/Openfall-*.dmg; do
+for old in "$out_dir"/Windwake-*.dmg; do
 	if [[ "$old" == "$out" ]]; then
 		continue
 	fi

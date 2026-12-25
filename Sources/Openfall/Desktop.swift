@@ -53,6 +53,8 @@ import OpenfallCore
     return found
   }
   static func hasWindow(_ pid: pid_t) -> Bool {
+    // Metadata only (owner PID and layer, never kCGWindowName or pixel capture), so no Screen
+    // Recording permission is requested.
     let windows =
       CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
       as? [[String: Any]]
@@ -174,7 +176,7 @@ import OpenfallCore
       return
     }
     guard AXIsProcessTrusted() else {
-      throw Problem("Enable Openfall in Privacy & Security → Accessibility.")
+      throw Problem("Enable Windwake in Privacy & Security → Accessibility.")
     }
     guard let app = running(target), app.processIdentifier == pid else {
       throw Problem("Open the target app and preview again.")

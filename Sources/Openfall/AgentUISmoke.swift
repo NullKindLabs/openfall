@@ -50,6 +50,15 @@
       agent.loop.start(goal: goal, granted: ["Mail"], brain: DemoBrain())
 
       guard await wait({ isConfirming }) else { fail("no question before Send") }
+      if case .confirming(let step, let reason) = agent.loop.state {
+        let details = ApprovalDetails.parse(step: step, reason: reason)
+        guard !details.action.isEmpty, details.destination == "Send" else {
+          fail("approval semantics missing destination: \(details)")
+        }
+        guard TaskPhase.from(loop: agent.loop).badgeText == "Needs approval" else {
+          fail("approval phase mismatch")
+        }
+      }
       await capture(folder, "confirm")
       await press("Agent Decline")
       guard await wait({ agent.loop.log.last?.outcome == .declined && isConfirming }),
@@ -59,10 +68,16 @@
       guard await wait({ if case .asking = agent.loop.state { true } else { false } }),
         world.performed.last == .click(2), world.performed.count == 2
       else { fail("Allow did not run the step once") }
+      guard TaskPhase.from(loop: agent.loop).badgeText == "Needs input" else {
+        fail("question phase mismatch")
+      }
       await capture(folder, "ask")
       agent.loop.answer("Work")
       guard await wait({ if case .finished = agent.loop.state { true } else { false } }) else {
         fail("did not finish")
+      }
+      guard TaskPhase.from(loop: agent.loop).badgeText == "Completed" else {
+        fail("completed phase mismatch")
       }
       await capture(folder, "done")
       await press("Agent Clear")
@@ -72,17 +87,28 @@
       guard await wait({ isConfirming }) else { fail("second run did not ask") }
       let before = world.performed.count
       await press("Agent Stop")
-      guard await wait({ agent.loop.state == .stopped("Stopped.") }) else { fail("Stop did nothing") }
+      guard await wait({ if case .stopped = agent.loop.state { true } else { false } }) else {
+        fail("Stop did nothing")
+      }
+      if case .stopped(let reason) = agent.loop.state {
+        guard case .cancelled = TaskPhase.classifyStopped(reason) else {
+          fail("user Stop misclassified: \(reason)")
+        }
+      }
       try? await Task.sleep(for: .milliseconds(300))
       guard world.performed.count == before else { fail("a step ran after Stop") }
+      // Late approval reply after Stop must remain ignored (no stale approval).
+      agent.loop.respond(true)
+      try? await Task.sleep(for: .milliseconds(100))
+      guard world.performed.count == before else { fail("stale approval ran after Stop") }
       await capture(folder, "stopped")
-      print("PASS agent UI → decline → allow once → question → done → clear → stop")
+      print("PASS agent UI → approval semantics → decline → allow once → question → done → clear → stop → no stale approval")
       exit(0)
     }
 
     private func capture(_ folder: String, _ name: String) async {
       try? await Task.sleep(for: .milliseconds(500))
-      guard let window = NSApp.windows.first(where: { $0.title.hasPrefix("Openfall") }),
+      guard let window = NSApp.windows.first(where: { $0.title.hasPrefix("Windwake") }),
         let content = try? await SCShareableContent.currentProcess,
         let shared = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) })
       else { return print("no capture of", name) }

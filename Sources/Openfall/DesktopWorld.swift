@@ -56,7 +56,7 @@ enum ScreenReader {
       kAXEnabledAttribute, kAXPlaceholderValueAttribute,
     ] as [String]
 
-  private static func kind(_ role: String) -> ScreenControl.Kind? {
+  fileprivate static func kind(_ role: String) -> ScreenControl.Kind? {
     switch role {
     case "AXButton", "AXDisclosureTriangle": .button
     case "AXLink": .link
@@ -68,6 +68,15 @@ enum ScreenReader {
     case "AXTab": .tab
     default: nil
     }
+  }
+
+  static func isSecure(role: String, subrole: String) -> Bool {
+    subrole == "AXSecureTextField" || role == "AXSecureTextField"
+  }
+
+  static func label(title: String, detail: String, placeholder: String) -> String {
+    let primary = title.isEmpty ? detail : title
+    return primary.isEmpty ? placeholder : primary
   }
 
   static func string(_ value: Any?) -> String {
@@ -115,7 +124,8 @@ enum ScreenReader {
     guard let window = window(of: pid) else {
       return ScreenRead(
         state: ScreenState(
-          app: app, window: "", isBrowser: browser, lines: [.text("(no window is open)")]),
+          app: app, window: "", isBrowser: browser,
+          lines: [.text("(no window is open or exposed to Accessibility)")]),
         elements: [:], pid: pid, hasPage: false)
     }
     let title = string(attribute(window, kAXTitleAttribute))
@@ -171,11 +181,30 @@ enum ScreenReader {
           if address == nil { address = attribute(node, kAXURLAttribute) as? URL }
         }
       }
-      let isSecure = subrole == "AXSecureTextField"
-      let titleText = string(values[2])
-      let detail = string(values[3])
-      var label = titleText.isEmpty ? detail : titleText
-      if label.isEmpty { label = string(values[9]) }
+      // Chromium gives what is scrolled away no size, other browsers a place outside the window.
+      let isVisible = isInside && (rect.map { $0.width > 1 && $0.height > 1 } ?? !page)
+      let isSecure = Self.isSecure(role: role, subrole: subrole)
+      let label = Self.label(
+        title: string(values[2]), detail: string(values[3]), placeholder: string(values[9]))
+      if isSecure {
+        // Never read the value or descend into children of a secure control.
+        let enabled = (values[8] as? Bool) ?? true
+        if let kind = kind(role), enabled, isVisible || page {
+          let id = elements.count + 1
+          elements[id] = AXRef(element: node)
+          lines.append(
+            .control(
+              ScreenControl(
+                id: id, kind: kind, label: label, value: "", isSecure: true,
+                isAddressBar: false, isBrowserUI: browser && !page, isSearch: false)))
+          if page, isVisible {
+            let slot = lines.count - 1
+            inView = (min(inView?.first ?? slot, slot), max(inView?.last ?? slot, slot))
+          }
+          lastText = label
+        }
+        return label
+      }
       var children = (values[7] as? [AXUIElement]) ?? []
       // A long list names every row it has. Each costs a question to the app only to be left out,
       // so take the rows in view when the list can tell them.
@@ -185,8 +214,6 @@ enum ScreenReader {
         children = (element(attribute(node, kAXHeaderAttribute)).map { [$0] } ?? []) + rows
       }
 
-      // Chromium gives what is scrolled away no size, other browsers a place outside the window.
-      let isVisible = isInside && (rect.map { $0.width > 1 && $0.height > 1 } ?? !page)
       if isVisible, role == kAXProgressIndicatorRole || role == kAXBusyIndicatorRole { isBusy = true }
       if role == "AXStaticText" {
         guard isVisible || page else { return "" }
@@ -210,6 +237,7 @@ enum ScreenReader {
         lines.append(.text(""))
         let isText = kind == .field || kind == .area
         var inner = ""
+        var label = label
         // Links and buttons are named by what is inside them when they have no name.
         if !isText, label.isEmpty {
           let mark = lines.count
@@ -222,7 +250,7 @@ enum ScreenReader {
           pageText = before
           label = inner
         }
-        let value = isSecure ? "" : (isText || kind == .checkbox || kind == .radio ? string(values[4]) : "")
+        let value = isText || kind == .checkbox || kind == .radio ? string(values[4]) : ""
         lines[slot] = .control(
           ScreenControl(
             id: id, kind: kind, label: label, value: value, isSecure: isSecure,
@@ -244,6 +272,12 @@ enum ScreenReader {
       return inner.isEmpty ? label : inner.joined(separator: " ")
     }
     _ = walk(window, depth: 0, inPage: false)
+    if lines.isEmpty && elements.isEmpty {
+      lines.append(
+        .text(
+          "(insufficient Accessibility context: no readable controls or text were exposed; do not guess visual details or coordinates — ask the user for guidance or stop)"
+        ))
+    }
     return ScreenRead(
       state: ScreenState(
         app: app, window: title, isBrowser: browser, lines: lines,
@@ -256,7 +290,7 @@ enum ScreenReader {
 /// The real Mac behind the agent loop.
 @MainActor final class DesktopWorld: AgentWorld {
   /// Marks the agent's own events, so that its Escape is not taken for the user's.
-  static let eventTag: Int64 = 0x4F50_454E
+  nonisolated static let eventTag: Int64 = 0x4F50_454E
   /// The app the task works in: the last one opened, or the one in front when it started.
   private var current: NSRunningApplication?
   private var last: ScreenRead?
@@ -287,7 +321,10 @@ enum ScreenReader {
   private var isUntouched = false
   private var tabs = true
 
-  /// Starts in the app selected in Openfall when the task may use it. Otherwise that app is only
+  /// Optional truthful observation status for UI surfaces (for example, "Reading Finder controls").
+  var onStatus: ((String) -> Void)?
+
+  /// Starts in the app selected in Windwake when the task may use it. Otherwise that app is only
   /// mentioned, and opening it asks first.
   func begin(with target: String, allowed: Bool, tabs: Bool = true, browser: URL? = nil) {
     self.browser = browser
@@ -305,6 +342,7 @@ enum ScreenReader {
   func end() {
     last = nil
     listen(to: nil)
+    onStatus?("")
   }
 
   private func listen(to app: NSRunningApplication?) {
@@ -314,7 +352,7 @@ enum ScreenReader {
     heard = 0
   }
 
-  /// Gives every app back the accessibility flag it had. Called when Openfall quits: building the
+  /// Gives every app back the accessibility flag it had. Called when Windwake quits: building the
   /// tree again takes Chromium several seconds.
   func restore() {
     for (pid, flag) in woken where NSRunningApplication(processIdentifier: pid) != nil {
@@ -341,18 +379,21 @@ enum ScreenReader {
   func observe() async throws -> ScreenState {
     guard let app = current, !app.isTerminated else {
       last = nil
+      onStatus?("")
       return ScreenState(
         app: "Desktop", window: "", lines: [
-          .text("(no app is open for this task yet; the app selected in Openfall is \(selected))")
+          .text("(no app is open for this task yet; the app selected in Windwake is \(selected))")
         ])
     }
     let label = name(of: app)
     guard !AgentPolicy.isBlocked(app: label) else {
       last = nil
+      onStatus?("Blocked: \(label) is off limits")
       return ScreenState(app: label, window: "", lines: [])
     }
     guard AXIsProcessTrusted() else {
-      throw Problem("Openfall needs Accessibility access to read \(label). Turn it on in Settings.")
+      onStatus?("Waiting for Accessibility access for \(label)")
+      throw Problem("Windwake needs Accessibility access to read \(label). Turn it on in Settings.")
     }
     // A window that is covered or on another Space often has no readable page.
     let wasInFront = app.isActive
@@ -360,6 +401,7 @@ enum ScreenReader {
     listen(to: app)
     let isFirst = wake(app)
     let browser = ScreenReader.isBrowser(app.bundleIdentifier)
+    onStatus?(browser ? "Reading \(label) page text and controls" : "Reading \(label) controls")
     let pid = app.processIdentifier
     let tabs = tabs
     func read() async -> ScreenRead {
@@ -418,8 +460,17 @@ enum ScreenReader {
         try await Task.sleep(until: again, clock: .continuous)
       }
     }
-    guard let previous else { throw CancellationError() }
+    guard let previous else {
+      onStatus?("")
+      throw CancellationError()
+    }
+    guard AXIsProcessTrusted() else {
+      last = nil
+      onStatus?("Waiting for Accessibility access for \(label)")
+      throw Problem("Windwake needs Accessibility access to read \(label). Turn it on in Settings.")
+    }
     last = previous
+    onStatus?("")
     self.oldPage = previous.address
     heard = changes?.count ?? 0
     #if DEBUG
@@ -544,6 +595,9 @@ enum ScreenReader {
 
   /// Brings the task's app forward and proves it is the one the step was decided for.
   private func front(_ screen: ScreenState) async throws -> NSRunningApplication {
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access to act in \(screen.app). Turn it on in Settings.")
+    }
     guard let app = current, let last, last.state == screen, last.pid == app.processIdentifier,
       !app.isTerminated
     else { throw Problem("The app changed since the screen was read.") }
@@ -560,26 +614,40 @@ enum ScreenReader {
       throw Problem("That control is gone.")
     }
     AXUIElementSetMessagingTimeout(element, axTimeout)
-    guard ScreenReader.attribute(element, kAXRoleAttribute) != nil else {
+    var elementPid: pid_t = 0
+    guard AXUIElementGetPid(element, &elementPid) == .success, elementPid == app.processIdentifier
+    else { throw Problem("That control changed since the screen was read.") }
+    let role = ScreenReader.string(ScreenReader.attribute(element, kAXRoleAttribute))
+    guard !role.isEmpty else {
       throw Problem("That control is gone.")
     }
-    let title = ScreenReader.string(ScreenReader.attribute(element, kAXTitleAttribute))
-    let detail = ScreenReader.string(ScreenReader.attribute(element, kAXDescriptionAttribute))
-    let now = title.isEmpty ? detail : title
+    let subrole = ScreenReader.string(ScreenReader.attribute(element, kAXSubroleAttribute))
+    guard !ScreenReader.isSecure(role: role, subrole: subrole) else {
+      throw Problem("Password fields are off limits.")
+    }
+    guard ScreenReader.kind(role) == shown.kind else {
+      throw Problem("That control changed since the screen was read.")
+    }
+    guard (ScreenReader.attribute(element, kAXEnabledAttribute) as? Bool) ?? true else {
+      throw Problem("That control is no longer available.")
+    }
+    let now = ScreenReader.label(
+      title: ScreenReader.string(ScreenReader.attribute(element, kAXTitleAttribute)),
+      detail: ScreenReader.string(ScreenReader.attribute(element, kAXDescriptionAttribute)),
+      placeholder: ScreenReader.string(ScreenReader.attribute(element, kAXPlaceholderValueAttribute)))
     guard now.isEmpty || now == shown.label else {
       throw Problem("That control changed since the screen was read.")
     }
-    guard
-      ScreenReader.string(ScreenReader.attribute(element, kAXSubroleAttribute))
-        != "AXSecureTextField"
-    else { throw Problem("Password fields are off limits.") }
     return (app, element)
   }
 
   private func click(_ element: AXUIElement, in app: NSRunningApplication) throws {
     if AXUIElementPerformAction(element, kAXPressAction as CFString) == .success { return }
-    // No press action: click its center, only if nothing of another app covers it.
-    guard let rect = Self.frame(of: element) else { throw Problem("That control cannot be clicked.") }
+    // No press action: click the center of its Accessibility frame, never guessed coordinates,
+    // and only if nothing of another app covers it.
+    guard let rect = Self.frame(of: element), rect.width > 0, rect.height > 0 else {
+      throw Problem("That control cannot be clicked.")
+    }
     let point = CGPoint(x: rect.midX, y: rect.midY)
     try requireOwner(of: point, app)
     for type in [CGEventType.leftMouseDown, .leftMouseUp] {
@@ -656,7 +724,8 @@ enum ScreenReader {
     _ = try await Self.wait(.milliseconds(150)) { value().hasSuffix(text) && value() != old + text }
     // Never send or search for the old text and the new one run together.
     if !old.isEmpty, value() == old + text {
-      throw Problem("The old text could not be replaced; the field now has “\(old + text)”.")
+      let preview = String((old + text).prefix(120))
+      throw Problem("The old text could not be replaced; the field now has “\(preview)”.")
     }
     if submit { try post(36, [], to: app) }
   }
@@ -723,12 +792,12 @@ enum ScreenReader {
 
   private func scroll(_ direction: String, in app: NSRunningApplication) throws {
     guard let window = ScreenReader.window(of: app.processIdentifier),
-      let rect = Self.frame(of: window),
+      let rect = Self.frame(of: window), rect.width > 0, rect.height > 0,
       let event = CGEvent(
         scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
         wheel1: Int32(rect.height * 0.7) * (direction == "up" ? 1 : -1), wheel2: 0, wheel3: 0)
     else { throw Problem("Nothing to scroll.") }
-    // Openfall itself floats over a corner, so try more than the middle.
+    // Windwake itself floats over a corner, so try more than the middle.
     let points = [(0.5, 0.5), (0.35, 0.6), (0.65, 0.75), (0.25, 0.8)].map {
       CGPoint(x: rect.minX + rect.width * $0.0, y: rect.minY + rect.height * $0.1)
     }

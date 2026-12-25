@@ -19,7 +19,7 @@ if [[ ! -d "$out_dir" || ! -w "$out_dir" ]]; then
 fi
 out_dir="$(cd "$out_dir" && pwd -P)"
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/openfall-layout.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/windwake-layout.XXXXXX")"
 pid=""
 names=(idle-500 idle-800 calculator-preview-500 calculator-preview-800)
 
@@ -77,6 +77,8 @@ cat > "$pkg/Sources/Openfall/LayoutSmoke.swift" <<'SWIFT'
   import AppKit
   import Foundation
   import OpenfallCore
+  // ScreenCaptureKit is used ONLY in this temporary debug harness to render Windwake's own window
+  // (never shipped in the app bundle), and falls back to layer.render(in:) if unavailable.
   import ScreenCaptureKit
 
   @MainActor extension Panel {
@@ -135,7 +137,9 @@ cat > "$pkg/Sources/Openfall/LayoutSmoke.swift" <<'SWIFT'
     }
 
     private func layoutWindow() -> NSWindow? {
-      NSApp.windows.first(where: { $0.title.hasPrefix("Openfall") })
+      NSApp.windows.first(where: {
+        $0.title.hasPrefix("Windwake") || $0.title.hasPrefix("Openfall")
+      })
     }
 
     private func layoutWait(
@@ -250,7 +254,7 @@ cat > "$pkg/Sources/Openfall/LayoutSmoke.swift" <<'SWIFT'
       do {
         let content = try await SCShareableContent.currentProcess
         guard let shareable = content.windows.first(where: { $0.windowID == windowID }) else {
-          print("ScreenCaptureKit did not list Openfall window \(windowID)")
+          print("ScreenCaptureKit did not list Windwake window \(windowID)")
           return nil
         }
         let filter = SCContentFilter(desktopIndependentWindow: shareable)
@@ -300,7 +304,7 @@ SWIFT
 swift build --package-path "$pkg" --scratch-path "$tmp/build" --product Openfall
 exe="$tmp/build/debug/Openfall"
 if [[ ! -x "$exe" ]]; then
-  echo "error: temporary Openfall executable missing: $exe" >&2
+  echo "error: temporary executable missing: $exe" >&2
   exit 1
 fi
 

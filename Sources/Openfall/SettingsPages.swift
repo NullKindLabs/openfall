@@ -78,84 +78,122 @@ struct SettingsForm: View {
     @Bindable var bar = model.bar
     Section {
       toggle(
-        "Listen for “Hey Openfall”",
-        "Keeps the microphone on while Openfall runs. Anything without the name is thrown away.",
+        "Listen for “Hey Windwake”",
+        "Keeps the microphone on while Windwake runs. Anything without the name is thrown away.",
         $bar.listensForName)
       toggle(
         "Wait longer before starting",
-        "Openfall starts soon after you stop talking. Turn this on if it cuts you off.", $bar.isPatient)
+        "Windwake starts soon after you stop talking. Turn this on if it cuts you off.", $bar.isPatient)
     } footer: {
       Text("While the bar is listening, talk nearby that sounds like a request can start one. The microphone button silences it.")
         .foregroundStyle(.secondary)
     }
-    Section {
-      Picker(selection: $bar.usesParakeet) {
-        Text("Parakeet").tag(true)
-        Text("Whisper Turbo").tag(false)
-      } label: {
-        Text("Speech model")
-        Text(bar.usesParakeet ? "Fast. English only." : "Many languages. A little slower.")
-      }
-      LabeledContent {
-        Status(isGood: AppModel.hasTranscriber, text: AppModel.hasTranscriber ? "Installed" : "Missing")
-      } label: {
-        Text("Hex")
-        Text(
-          AppModel.hasTranscriber
-            ? "Turns speech into text on this Mac. Audio never leaves it."
-            : "Not found in Applications. Voice needs it; typing works without.")
-      }
-    }
+    SpeechSettingsSection(service: model.speech)
   }
 
   @ViewBuilder private var ai: some View {
+    @Bindable var providers = model.providers
     Section {
-      Picker(selection: $model.provider) {
-        ForEach(Provider.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+      Picker(selection: $providers.provider) {
+        ForEach(Provider.allCases) { Text($0.rawValue).tag($0) }
       } label: {
         Text("Provider")
-        Text(model.provider == .go ? "Uses your OpenCode Go plan." : "Each request uses paid credits.")
+        Text(providerSummary)
       }
-      LabeledContent {
-        HStack(spacing: 8) {
-          SecureField("OpenCode key", text: $model.key, prompt: Text("Paste key"))
-            .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 170)
-          if model.hasSavedKey, model.isKeySaved || model.key.isEmpty {
-            Button("Remove") { model.forgetKey() }
-          } else {
-            Button("Save") { model.saveKey() }.disabled(model.key.isEmpty)
+      if model.providers.provider.isOpenCode {
+        LabeledContent {
+          HStack(spacing: 8) {
+            SecureField("OpenCode key", text: $providers.key, prompt: Text("Paste key"))
+              .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 170)
+            if model.providers.hasSavedKey, model.providers.isKeySaved || model.providers.key.isEmpty {
+              Button("Remove") { model.providers.forgetKey() }
+            } else {
+              Button("Save") { model.providers.saveKey() }.disabled(model.providers.key.isEmpty)
+            }
+          }
+        } label: {
+          Text("OpenCode key")
+          Text(
+            model.providers.key.isEmpty
+              ? "Tasks need a key. Opening apps and sites works without one."
+              : model.providers.isKeySaved
+                ? "Saved in your Keychain."
+                : "In use until Windwake quits. Save keeps it in your Keychain.")
+        }
+        if !model.providers.key.isEmpty {
+          LabeledContent {
+            Button("Clear session key", role: .destructive) {
+              model.providers.clearOpenCodeSessionKey()
+            }
+            .controlSize(.small)
+          } label: {
+            Text("Session access")
+            Text("Cancels active OpenCode requests and removes the key from memory and Keychain.")
           }
         }
-      } label: {
-        Text("OpenCode key")
-        Text(
-          model.key.isEmpty
-            ? "Tasks need a key."
-            : model.isKeySaved
-              ? "Saved in your Keychain." : "In use until Openfall quits. Save keeps it in your Keychain.")
+      } else {
+        ChatGPTConnectionView(providers: model.providers)
       }
+    } footer: {
+      if model.providers.provider == .go {
+        Text("Go is designed for coding workflows. Check your plan’s balance fallback setting.")
+          .foregroundStyle(.secondary)
+      } else if model.providers.provider == .console {
+        Text("Console requests use paid credits.")
+          .foregroundStyle(.secondary)
+      }
+    }
+
+    Section("Model") {
+      ModelPickerView(
+        providers: model.providers,
+        isTaskRunning: model.agent.loop.state.isActive
+      )
+    }
+
+    Section("Connection test") {
       LabeledContent {
         HStack(spacing: 10) {
-          if model.connection?.isGood == true { Status(isGood: true, text: "Works") }
-          Button(model.isTesting ? "Testing…" : "Test") { model.testConnection() }
-            .disabled(model.key.isEmpty || model.isTesting)
+          if let conn = model.providers.connection {
+            Status(isGood: conn.isGood, text: conn.isGood ? "Ready" : "Needs attention")
+          }
+          Button(model.providers.isTesting ? "Testing…" : "Test") {
+            model.providers.testConnection()
+          }
+          .disabled(model.providers.selectionSnapshot() == nil || model.providers.isTesting)
         }
       } label: {
-        Text("Connection")
-        Text(model.connection?.text ?? "Sends one small made-up task.")
+        Text(model.providers.activeSourceLabel)
+        Text(testStatusDetail)
       }
-    }
-    Section {
-      LabeledContent("Model", value: "DeepSeek V4.1 Flash")
       LabeledContent("Tokens this session", value: model.tokens.formatted())
     }
+  }
+
+  private var providerSummary: String {
+    switch model.providers.provider {
+    case .go: "Uses your OpenCode Go plan."
+    case .console: "Each request uses paid credits."
+    case .chatGPT: "Optional ChatGPT plan usage via browser sign-in."
+    }
+  }
+
+  private var testStatusDetail: String {
+    if let result = model.providers.testResult {
+      if let detail = result.detail, !detail.isEmpty {
+        return "\(result.summary). \(detail)"
+      }
+      return result.summary
+    }
+    if let conn = model.providers.connection { return conn.text }
+    return "Sends one small made-up TextEdit task to check auth and action JSON format. May use plan allowance or credits."
   }
 
   @ViewBuilder private var permissions: some View {
     Section {
       toggle(
         "Ask before each new app or site",
-        "When off, Openfall uses the apps and pages your request needs without asking.",
+        "When off, Windwake uses the apps and pages your request needs without asking.",
         $model.approvals.everyday)
       toggle(
         "Ask before something serious",
@@ -173,7 +211,7 @@ struct SettingsForm: View {
         }
       } label: {
         Text("Accessibility")
-        Text("Lets Openfall read and use your apps.")
+        Text("Lets Windwake read and use your apps.")
       }
       LabeledContent {
         if model.microphone == .authorized { Status(isGood: true, text: "Allowed") } else {
@@ -184,6 +222,7 @@ struct SettingsForm: View {
         Text("Used while the bar listens.")
       }
     }
+    CaptureSettingsSection(capture: model.capture, providers: model.providers)
   }
 }
 

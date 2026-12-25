@@ -12,7 +12,7 @@ public enum AgentPolicy {
   static let blockedApps: Set<String> = [
     "terminal", "iterm", "iterm2", "warp", "ghostty", "kitty", "alacritty", "keychain access",
     "passwords", "1password", "bitwarden", "lastpass", "dashlane", "keepassxc", "system settings",
-    "openfall", "script editor", "automator",
+    "openfall", "windwake", "script editor", "automator",
   ]
   public static func isBlocked(app: String) -> Bool {
     blockedApps.contains(app.lowercased().trimmingCharacters(in: .whitespaces))

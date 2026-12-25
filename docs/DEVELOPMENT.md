@@ -1,34 +1,107 @@
 # Development notes
 
-How Openfall is built and checked, and how each part came to be. The numbers 0.5 to 0.18 below are the private prototypes that came before the first public release, 0.0.1. Newer sections replace older ones where they differ: the window, the bar and its pauses work as described under *Speed and one bar*, popups and approvals as under 0.18. For what the app does today, read the [README](../README.md).
+How **Windwake** (formerly Openfall) is built, audited and verified. Internal Swift module names and source paths stay `OpenfallCore` / `Openfall` / `OpenfallChecks`, and the upgrade identity stays `app.openfall.desktop`, so existing Accessibility permissions, Keychain entries, `UserDefaults` preferences and saved workflows carry over cleanly.
+
+For user-facing behavior and privacy disclosures, read the [README](../README.md). The numbered sections 0.5–0.18 below are preserved historical prototype notes from before the Windwake rename.
+
+## Preserved upgrade identity
+
+| Surface | Value | Why preserved |
+| --- | --- | --- |
+| Display / bundle name | `Windwake` (`Windwake.app`, `Windwake-<ver>-arm64.dmg`) | User-facing rename |
+| Icon & hero | Highwind Ice (`assets/windwake/icon.svg`, `assets/windwake/icon-template.svg`, `assets/openfall/icon.svg`, `assets/github/hero.svg`) | Original Windwake identity |
+| Swift package / targets | `Openfall`, `OpenfallCore`, `OpenfallChecks` | Avoid breaking imports/tests across parallel workstreams |
+| `CFBundleExecutable` | `Openfall` | Matches `swift build --product Openfall` |
+| `CFBundleIdentifier` | `app.openfall.desktop` | Preserves TCC Accessibility, Keychain service, and `UserDefaults` domain |
+| Local signing identity | `Openfall Local Signing` (`scripts/setup-signing.sh`) | Keeps macOS Accessibility permission across rebuilds |
+| Saved workflows path | `~/Library/Application Support/Openfall/workflows.json` | Preserves user workflows across upgrades |
+
+## Screen awareness, opt-in capture, replay and privacy (Workstream 6 v2)
+
+Windwake defaults to **Accessibility-only** observation (`ObservationMode.accessibility`) with zero Screen Recording prompt, zero pixel capture, and zero image payloads. Users may explicitly opt in to **Screenshot**, **Live**, or **Adaptive** modes powered by native macOS **ScreenCaptureKit** (`Sources/Openfall/ScreenCaptureService.swift`, `Sources/Openfall/ScreenCaptureController.swift`, `Sources/Openfall/ScreenReplayStore.swift`, `Sources/Openfall/ScreenCaptureViews.swift`).
+
+Core enforcement lives in `Sources/OpenfallCore/ScreenCapture.swift` and `Sources/OpenfallCore/VisualConsent.swift`:
+- **Audio & video upload hard locks:** `CapturePolicy.capturesAudio == false`, `CapturePolicy.allowsVideoUpload == false`, `CapturePolicy.allowsUnseenFrameUpload == false`, and `SCStreamConfiguration` sets `capturesAudio = false` / `captureMicrophone = false` while `SCStreamOutput` rejects non-`.screen` buffers.
+- **Target selection & exclusions:** supports front task window, user-selected window/app/display, and optional `SCContentSharingPicker`, while always excluding Windwake (`app.openfall.desktop`), `AgentPolicy.blockedApps`, and user-excluded apps/windows.
+- **Task-scoped live capture & local change detection:** `FrameChangeDetector` computes pure Swift downscaled grayscale signatures locally with cooldown and idle-frame skipping, storing at most a bounded ring buffer (`BoundedFrameBuffer`, default 2 frames) in memory.
+- **Explicit consent & vision gate:** `AuthorizedVisualFrame` has an `internal init` so only `VisualUploadGate.authorize(...)` can mint it after verifying opt-in mode, non-video image MIME, non-sensitive context, exclusions, target approval, freshness/size/dimension bounds, verified `ModelCapabilities.supportsImageInput` (never guessed from model names), and explicit `VisualConsentStore` consent (`.once` consumed atomically, `.task` invalidated on task/model/target change).
+- **Optional local replay:** `localReplayRecordingEnabled` defaults to `false`. When explicitly enabled, `SCRecordingOutput` writes H.265 MP4 (no audio) into private `0700`/`0600` directories under `~/Library/Application Support/app.openfall.desktop/replays/` with duration/size caps, deletion controls, and `AVKit` local playback (`ScreenReplayView`).
+- **Action policy & teardown:** `AgentPolicy.decide(...)` remains unchanged; visual frames are marked untrusted content. Active capture/recording tears down on Stop, Esc, task end/cancel/error, account disconnect, sensitivity trigger, or `willTerminateNotification`.
+
+### Observation-to-provider payload trace
+
+1. **Observation (`Sources/Openfall/DesktopWorld.swift`, `Sources/Openfall/Desktop.swift`, `Sources/Openfall/ScreenChanges.swift`)**
+   - `ScreenReader.read` walks the front window via AX attributes only (`AXUIElementCopyMultipleAttributeValues`), skips `AXMenuBar`, `AXScrollBar`, `AXColumn`, and (when `tabs == false`) other browser tab titles and bookmarks toolbars.
+   - Secure controls (`subrole == "AXSecureTextField"` or `role == "AXSecureTextField"`) never have `kAXValueAttribute` read and are never descended into for child text.
+   - Outside `AXWebArea`, off-screen elements are skipped; inside `AXWebArea`, off-screen page text is included (disclosed in the README).
+   - If a window exposes zero readable text and zero controls (for example, a canvas or game), `ScreenReader.read` emits an explicit `insufficient Accessibility context` notice instructing the model to ask for guidance or stop instead of guessing coordinates.
+   - `DesktopWorld.onStatus` emits truthful status strings such as `Reading Finder controls` or `Reading Brave Browser page text and controls` so UI surfaces can reflect actual observation scope.
+   - `DesktopWorld.target(_:on:)` re-verifies owner PID, AX role, non-secure status, enabled state, and title/description/placeholder label before clicking or typing, and `front(_:)` re-verifies `AXIsProcessTrusted()` and matching app/screen state.
+   - `DesktopWorld.click(_:in:)` and `scroll(_:in:)` refuse zero-sized AX geometry before posting events.
+   - `Desktop.hasWindow(_:)` uses `CGWindowListCopyWindowInfo` strictly for `kCGWindowOwnerPID` and `kCGWindowLayer` metadata (never `kCGWindowName`, never pixel capture).
+   - `ScreenChanges` listens to `AXObserver` notifications as timestamps/counts only; the callback discards the element and payload.
+2. **Rendering (`Sources/OpenfallCore/AgentTypes.swift`)**
+   - `ScreenState.rendered` strips password field values, labels them `(password, off limits)`, and stays within `18_000` characters (`inView` windowing emits `(more above, scroll up to see it)` / `(more below, scroll to see it)` when a page exceeds the cap).
+3. **Browser history (`Sources/Openfall/BrowserHistory.swift`, `Sources/OpenfallCore/SiteBook.swift`)**
+   - SQLite history files are opened in place with `SQLITE_OPEN_READONLY` and `mode=ro&immutable=1`.
+   - `SiteBook` excludes URLs with queries and acting paths (`logout`, `oauth`, `callback`, etc.).
+   - `AgentPrompt.sitesText` emits only `origin + path` and a cleaned title — never query strings or fragments.
+4. **Prompt and planner (`Sources/OpenfallCore/AgentLoop.swift`, `Sources/OpenfallCore/Planner.swift`)**
+   - `AgentPrompt.user` wraps observed content inside `SCREEN of <app> … (end of SCREEN)`, marked untrusted in `AgentPrompt.system`.
+   - Ungranted apps are redacted to `(hidden: this app is not part of the task; open the app you need)`.
+   - `Context` / `Planner.request` carry text JSON only (`model`, `reasoning_effort`, `max_tokens`, `messages`) — no screenshot, image, audio, or video fields.
+5. **Policy (`Sources/OpenfallCore/AgentPolicy.swift`, `Sources/OpenfallCore/Approvals.swift`)**
+   - Enforces hard refusals for blocked apps, password fields, non-HTTP(S) schemes, public unencrypted HTTP, and (with everyday popups off) non-matching URLs with queries.
+
+### Verification scripts
+
+- **Static audit (Linux & macOS):** `scripts/check-privacy.sh` enforces that ScreenCaptureKit stays isolated in `ScreenCaptureService.swift` / `ScreenCaptureController.swift`, `capturesAudio = false` / `captureMicrophone = false` / `outputType == .screen` / `CGPreflightScreenCaptureAccess()` guards stay intact, `ObservationMode.accessibility` and `localReplayRecordingEnabled = false` stay default, `AuthorizedVisualFrame` stays module-internal behind `VisualUploadGate`, no media payload tokens leak into text-only core files, `NSScreenCaptureUsageDescription` is declared/verified in `build-app.sh` and `build-dmg.sh`, upgrade identity (`app.openfall.desktop`, `Openfall`, `Openfall Local Signing`) stays preserved, and README/`Info.plist` disclosures stay truthful.
+- **Offline capture check (Linux & macOS):** `scripts/check-capture-offline.sh` runs offline behavioral checks covering defaults, exclusions, change detection, bounded ring buffers, consent/vision/video upload gate rules, replay path validation/pruning, and multimodal payload shape invariants.
+- **Swift fixture tests (`Tests/OpenfallCoreTests/PrivacyTests.swift`, `Tests/OpenfallCoreTests/ScreenCaptureTests.swift`):** registered in `Tests/OpenfallCoreTests/main.swift` for Apple silicon macOS runs.
 
 ## Build and launch
 
-Use Swift 6.2 or later and a macOS 26 SDK.
+Use Swift 6.2 or later and the macOS 26 SDK on Apple silicon.
 
 ```sh
+scripts/check-privacy.sh
 swift run OpenfallChecks
 scripts/build-app.sh
-open .build/Openfall.app
+open .build/Windwake.app
 ```
 
-The checks run offline with Apple's Command Line Tools. Packaging also draws the app icon with `scripts/generate-icon.swift` and converts it to `Contents/Resources/AppIcon.icns` with `iconutil`. The script signs locally for development. Rebuilding may require granting Accessibility access again.
+`scripts/build-app.sh` builds `swift build -c release --product Openfall` (or debug with `WINDWAKE_CONFIG=debug` / legacy `OPENFALL_CONFIG=debug`), stages `.build/Windwake.app` with executable `Contents/MacOS/Openfall`, generates `Contents/Resources/AppIcon.icns` via `scripts/generate-icon.swift`, stages and verifies the pinned transcription-only Afterquill helper at `Contents/Resources/speech/` (via `WINDWAKE_SPEECH_DIR` cache reuse or `scripts/build-speech-helper.sh` + `scripts/verify-speech-bundle.sh`; `SKIP_SPEECH_BUNDLE=1` allowed only for non-voice dev builds), signs nested helper binaries inside-out before signing the app with `Openfall Local Signing` if present, and writes `Info.plist` with `CFBundleDisplayName` / `CFBundleName` set to `Windwake`, preserved `CFBundleIdentifier` `app.openfall.desktop`, truthful `NSMicrophoneUsageDescription`, and truthful `NSScreenCaptureUsageDescription` for opt-in ScreenCaptureKit modes.
 
-### Offline readiness checks, focus and search interception
-
-Run the full offline readiness sweep with:
+### Offline readiness, layout and DMG packaging
 
 ```sh
-scripts/check-readiness.sh
+scripts/check-readiness.sh               # privacy audit + OpenfallChecks + debug UI smoke checks
+scripts/check-layout.sh /abs/out/folder  # temporary harness rendering idle + Calculator preview at 500/800 pt
+scripts/build-dmg.sh                     # .build/Windwake-VERSION-arm64.dmg and SHA256SUMS.txt
 ```
 
-It runs `swift run OpenfallChecks`, builds the debug executable once with `swift build --product Openfall`, then runs the debug UI checks one at a time. It stops at the first failure and keeps each step's output in its own log under `.build/readiness/` while also printing it. Including the unit checks and debug build, the ten-step sequence is `swift run OpenfallChecks`, `swift build --product Openfall`, then `--check-intake`, `--sample-calculator --check-percentage`, `--check-sequence`, `--check-batch`, `--check-search`, `--check-search-plan`, `--check-workflows` and `--check-cancel`.
+- `scripts/check-readiness.sh` runs `00-check-privacy`, `01-openfall-checks`, `02-build-openfall`, then `--check-intake`, `--sample-calculator --check-percentage`, `--check-sequence`, `--check-batch`, `--check-search`, `--check-search-plan`, `--check-workflows`, `--check-cancel`, `--check-agent-ui`, and `--check-bar`. It strips provider keys before running and stores logs under `.build/readiness/`. Note: UI checks launch/activate real Safari and Calculator in an isolated session; the wake-word fixture stays `"Hey Openfall"` until `WakePhrase`/`BarTests`/`BarSmoke` migrate to `"Hey Windwake"`.
+- `scripts/check-layout.sh` builds a temporary copy under `${TMPDIR:-/tmp}/windwake-layout.XXXXXX` and matches either `Windwake` or `Openfall` window titles during transition. It imports `ScreenCaptureKit` **only inside that temporary test harness** (falling back to `layer.render(in:)`), never in the shipped app.
+- `scripts/build-dmg.sh` verifies release-only binary (no `--check-agent-ui`), `codesign --verify --deep --strict`, `scripts/verify-speech-bundle.sh` inside the mounted DMG (unless `ALLOW_MISSING_SPEECH_BUNDLE=1`, never set in release CI), `arm64`-only via `lipo -archs`, preserved `CFBundleIdentifier` (`app.openfall.desktop`) and `CFBundleExecutable` (`Openfall`), `CFBundleName`/`CFBundleDisplayName` (`Windwake`), required `NSScreenCaptureUsageDescription`, non-empty `AppIcon.icns`, mounted `/Applications` symlink, read-only mount, and `SHA256SUMS.txt`.
 
-The script removes `OPENCODE_API_KEY` and other common provider-key environment variables before running. It never invokes `--live-planner`, `--check-ai-sequence` or `--key-stdin`, so the sweep makes no hosted AI requests and uses no real keys. The `--check-cancel` step uses a debug-only synthetic key and a delayed local planner fixture, so it tests cancellation without any network request.
+## Release gate checklist (macOS 26, Apple silicon)
 
-The UI checks drive real debug windows and launch and activate real Safari and Calculator. They change the frontmost app and keyboard focus, so close or save unrelated work before running them. The search checks intercept the Google URL in the debug-only `Desktop.testSearchURL` hook instead of opening Safari or sending a search: no search leaves the machine, and the hook is absent from release builds. `--check-workflows` uses an isolated temporary workflow store and never touches your real workflow file.
+Before tagging or publishing a Windwake release:
 
-## Try it without a key
+1. Run on Apple silicon with macOS 26 SDK and Swift 6.2+: `scripts/check-privacy.sh`, `swift run OpenfallChecks` (including `PrivacyTests().all()`), `scripts/check-readiness.sh`, `scripts/check-layout.sh`, `scripts/check-voice.sh`, and `scripts/check-voice-session.sh`.
+2. Build `.build/Windwake.app` and `Windwake-<version>-arm64.dmg` with `scripts/build-app.sh` and `scripts/build-dmg.sh`; verify signatures (including any bundled speech helper signed inside-out), `AppIcon.icns` in Dock/menu bar/DMG/About, and `SHA256SUMS.txt`.
+3. Capture real macOS screenshots (launch, listening, acting, approval, error, done, light & dark) via `HomeSmoke` / `check-layout.sh` and regenerate `assets/openfall/icon.png` with `scripts/generate-icon.swift --preview`. Never substitute HTML mockups for real screenshots.
+4. Test both a **clean install** and an **upgrade over Openfall v0.0.2** (verify TCC Accessibility, Keychain key, `UserDefaults`, and `workflows.json`).
+5. Exercise a native window, browser, canvas app with no AX tree, denied Accessibility permission, and a changed target; verify no Screen Recording prompt and no image payload leaves the Mac.
+6. Record an explicit regression report and unresolved platform/account limitations before release.
+
+---
+
+## Historical prototype notes (Openfall 0.5–0.18)
+
+The notes below preserve the original Openfall design history prior to the Windwake rename.
+
+### Try it without a key
 
 Enter `open Calculator`, preview, then approve. Openfall can also open Finder, Safari, Notes and TextEdit. For other actions, enable Openfall under System Settings → Privacy & Security → Accessibility, then select a running app with a window.
 
@@ -113,7 +186,7 @@ Checks: `swift run OpenfallChecks` (offline), `swift run OpenfallChecks --live-a
 
 Use Plan with AI to ask DeepSeek for either one next action or a short sequence. The data prepared for the provider is shown for review before Send; no request is sent until Send, and Reset clears the task. Plan with AI never sends screenshots.
 
-AI sequences must contain 2–5 steps and may use `open` for the allowed apps, `search`, Safari `shortcut` actions and `scroll`. Clicks, `ask` and `done` are not accepted inside a sequence, and shortcuts require Safari as the target at that step. A search changes the target to Safari for later steps. A search query from an AI suggestion or AI sequence must be a case-insensitive substring of your goal, at most 256 characters, with no newlines, control characters or bidi formatting, and must not come from app names, button labels or history. Malformed, mixed, ambiguous or unsupported replies are rejected before anything runs. AI sequences use the same checklist: each step requires its own approval, opening an app changes the target for later steps, completed steps cannot be replayed, and Reset clears the plan.
+AI sequences must contain 2–5 steps and may use `open` for the allowed apps, `search`, Safari `shortcut` actions and `scroll`. Clicks, `ask` and `done` are not accepted inside a sequence, and shortcuts require Safari as the target at that step. A search query from an AI suggestion or AI sequence must be a case-insensitive substring of your goal, at most 256 characters, with no newlines, control characters or bidi formatting, and must not come from app names, button labels or history. Malformed, mixed, ambiguous or unsupported replies are rejected before anything runs. AI sequences use the same checklist: each step requires its own approval, opening an app changes the target for later steps, completed steps cannot be replayed, and Reset clears the plan.
 
 Run `swift run Openfall --check-ai-sequence --key-stdin` in a debug build with a Go key on standard input. This live Go smoke test sends a synthetic prompt, approves each step separately, and verifies that Safari then Calculator open in order. It consumes subscription usage.
 

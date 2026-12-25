@@ -32,6 +32,7 @@ enum InstalledApps {
   static let apps: [String: String] = catalog.apps
 
   private static let openfallBundleID = "app.openfall.desktop"
+  private static let selfNames = ["Openfall", "Windwake"]
 
   // System apps outrank admin-writable /Applications, which outranks user Applications.
   private static let searchRoots: [URL] = {
@@ -214,11 +215,16 @@ enum InstalledApps {
       })
   }
 
-  private static func isOpenfall(url: URL, name: String, bundleID: String) -> Bool {
-    bundleID.caseInsensitiveCompare(openfallBundleID) == .orderedSame
-      || name.caseInsensitiveCompare("Openfall") == .orderedSame
-      || url.deletingPathExtension().lastPathComponent.caseInsensitiveCompare("Openfall")
-        == .orderedSame
+  static func isOpenfall(url: URL, name: String, bundleID: String) -> Bool {
+    let trimmedID = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let bundleName = url.deletingPathExtension().lastPathComponent
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmedID.caseInsensitiveCompare(openfallBundleID) == .orderedSame
+      || selfNames.contains {
+        trimmedName.caseInsensitiveCompare($0) == .orderedSame
+          || bundleName.caseInsensitiveCompare($0) == .orderedSame
+      }
   }
 
   private static func hasExecutable(at appURL: URL, info: [String: Any]) -> Bool {

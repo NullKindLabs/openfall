@@ -3,7 +3,7 @@ import OpenfallCore
 import SQLite3
 
 /// Reads which pages the user has been to from the browsers' own files, read-only. Nothing is
-/// copied, kept or sent; the list lives in memory while Openfall runs.
+/// copied, kept or sent; the list lives in memory while Windwake runs.
 @MainActor @Observable final class BrowserHistory {
   private(set) var book = SiteBook()
   var isUsed: Bool {

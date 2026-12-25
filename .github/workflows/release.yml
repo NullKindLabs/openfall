@@ -67,7 +67,7 @@ jobs:
     name: Offline checks, DMG and SHA256SUMS (Apple silicon)
     needs: meta
     # macos-26 is GitHub's arm64 macOS 26 image with the Xcode 26 / Swift 6.2
-    # and macOS 26 SDK needed by Openfall; fail if a runner lacks Apple silicon.
+    # and macOS 26 SDK needed by Windwake; fail if a runner lacks Apple silicon.
     runs-on: macos-26
     timeout-minutes: 40
     permissions:
@@ -84,11 +84,14 @@ jobs:
           arch="$(uname -m)"
           echo "runner architecture: $arch"
           if [ "$arch" != "arm64" ]; then
-            echo "error: Openfall release builds must run on Apple silicon (got $arch)" >&2
+            echo "error: Windwake release builds must run on Apple silicon (got $arch)" >&2
             exit 1
           fi
           xcodebuild -version
           swift --version
+
+      - name: Run offline privacy audit
+        run: ./scripts/check-privacy.sh
 
       - name: Run offline Swift checks
         run: |
@@ -99,10 +102,25 @@ jobs:
       - name: Run offline voice session checks
         run: ./scripts/check-voice-session.sh
 
+      - name: Restore cached Afterquill speech bundle
+        id: speech-cache
+        uses: actions/cache@v4
+        with:
+          path: .build/speech-bundle
+          key: macos-arm64-speech-${{ hashFiles('scripts/build-speech-helper.sh', 'scripts/verify-speech-bundle.sh') }}
+
+      - name: Build and verify pinned Afterquill speech bundle (transcription-only)
+        if: steps.speech-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ./scripts/build-speech-helper.sh --out .build/speech-bundle
+          ./scripts/verify-speech-bundle.sh .build/speech-bundle --expected-arch arm64
+
       - name: Build release app, DMG and SHA256SUMS.txt
         env:
           VERSION: ${{ needs.meta.outputs.version }}
           DIST_DIR: ${{ github.workspace }}/dist
+          WINDWAKE_SPEECH_DIR: ${{ github.workspace }}/.build/speech-bundle
         run: |
           set -euo pipefail
           ./scripts/build-app.sh
@@ -114,7 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          expected="Openfall-${VERSION}-arm64.dmg"
+          expected="Windwake-${VERSION}-arm64.dmg"
           test -f "$expected"
           test -f SHA256SUMS.txt
           [ "$(wc -l < SHA256SUMS.txt | tr -d ' ')" = "1" ]
@@ -128,9 +146,9 @@ jobs:
       - name: Upload unsigned arm64 DMG and SHA256SUMS.txt
         uses: actions/upload-artifact@v4
         with:
-          name: openfall-macos
+          name: windwake-macos
           path: |
-            dist/Openfall-*-arm64.dmg
+            dist/Windwake-*-arm64.dmg
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
@@ -147,7 +165,7 @@ jobs:
       - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
-          name: openfall-macos
+          name: windwake-macos
           path: dist
 
       - name: Verify SHA256SUMS.txt and expected release assets
@@ -156,7 +174,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          expected="Openfall-${VERSION}-arm64.dmg"
+          expected="Windwake-${VERSION}-arm64.dmg"
           test -f "$expected"
           test -f SHA256SUMS.txt
           [ "$(wc -l < SHA256SUMS.txt | tr -d ' ')" = "1" ]
@@ -184,9 +202,9 @@ jobs:
             args+=(--prerelease)
           fi
           gh release create "$TAG" \
-            "dist/Openfall-${VERSION}-arm64.dmg" \
+            "dist/Windwake-${VERSION}-arm64.dmg" \
             dist/SHA256SUMS.txt \
-            --title "Openfall $TAG" \
+            --title "Windwake $TAG" \
             --generate-notes \
             --verify-tag \
             "${args[@]}"

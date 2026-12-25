@@ -47,6 +47,14 @@ struct BarTests {
   }
 
   func hearsTheName() {
+    expect(WakePhrase.command(in: "Hey Windwake, open Brave.") == "open Brave.")
+    expect(WakePhrase.command(in: "hey wind wake what is on this page") == "what is on this page")
+    expect(WakePhrase.command(in: "Wind wake.") == "")
+    expect(WakePhrase.command(in: "Hey, WindWake!") == "")
+    expect(WakePhrase.command(in: "Hey wind-wake, stop.") == "stop.")
+    expect(WakePhrase.command(in: "Hey wind wait, open Notes") == "open Notes")
+    expect(WakePhrase.command(in: "Okay win wake, open Brave") == "open Brave")
+    expect(WakePhrase.command(in: "Hey wind wave, stop") == "stop")
     expect(WakePhrase.command(in: "Hey Openfall, open Brave.") == "open Brave.")
     expect(WakePhrase.command(in: "hey open fall what is on this page") == "what is on this page")
     expect(WakePhrase.command(in: "Open Fall.") == "")
@@ -54,7 +62,9 @@ struct BarTests {
     expect(WakePhrase.command(in: "Hey open fault, open Notes") == "open Notes")
     for other in [
       "Open Safari", "open full screen", "Hey, open for business", "I fell in the fall",
-      "They said hey Openfall open Brave", "Hey, open the door", "",
+      "They said hey Openfall open Brave", "They said hey Windwake open Brave",
+      "Hey, open the door", "Wind wait for me", "Wind wave at sea", "Win wake up",
+      "A wind way to the beach", "Windwakeful", "Openfullness", "",
     ] { expect(WakePhrase.command(in: other) == nil) }
   }
 
@@ -165,14 +175,25 @@ struct BarTests {
   }
 
   func closesWhenTold() {
-    for text in ["Close.", "close it", "Okay, close", "Close Openfall", "close the bar please", "That's all."] {
+    for text in [
+      "Close.", "close it", "Okay, close", "Close Windwake", "close wind wake",
+      "hide Windwake", "Windwake, close", "wind wake close",
+      "Close Openfall", "close open fall", "hide Openfall", "openfall close",
+      "close the bar please", "stop listening", "That's all.",
+    ] {
       expect(SpokenRequest.closesBar(text))
     }
-    for text in ["close the tab", "close Brave", "open close", "", "close the window"] {
+    for text in [
+      "close the tab", "close Brave", "open close", "", "close the window",
+      "stop Windwake", "stop wind wake", "stop Openfall", "Windwake stop",
+    ] {
       expect(!SpokenRequest.closesBar(text))
     }
     expect(!SpokenRequest.closesBar("close it", isAnswer: true))
     expect(SpokenRequest.closesBar("close the bar", isAnswer: true))
+    expect(SpokenRequest.closesBar("close Windwake", isAnswer: true))
+    expect(SpokenRequest.closesBar("close wind wake", isAnswer: true))
+    expect(SpokenRequest.closesBar("close Openfall", isAnswer: true))
   }
 
   /// Without everyday questions only what is hard to undo and was not asked for stops the agent.

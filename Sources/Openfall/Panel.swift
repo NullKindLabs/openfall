@@ -9,58 +9,9 @@ private enum Palette {
   static let composerBottom = Color(red: 21.0 / 255.0, green: 22.0 / 255.0, blue: 27.0 / 255.0)
   static let border = Color.white.opacity(0.085)
   static let accent = Color(red: 0.37, green: 0.42, blue: 0.82)
-  static let accentDeep = Color(red: 0.24, green: 0.26, blue: 0.56)
   static let lavender = Color(red: 0.72, green: 0.75, blue: 1.0)
-  static let lavenderBright = Color(red: 0.85, green: 0.86, blue: 1.0)
   static let textPrimary = Color.white.opacity(0.95)
   static let textSecondary = Color.white.opacity(0.56)
-}
-
-private struct DescendingArrow: Shape {
-  func path(in rect: CGRect) -> Path {
-    var path = Path()
-    let tip = CGPoint(x: rect.midX, y: rect.maxY - rect.height * 0.08)
-    let headHalfWidth = rect.width * 0.30
-    let headTop = rect.maxY - rect.height * 0.46
-    path.move(to: CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.12))
-    path.addLine(to: tip)
-    path.move(to: CGPoint(x: rect.midX - headHalfWidth, y: headTop))
-    path.addLine(to: tip)
-    path.addLine(to: CGPoint(x: rect.midX + headHalfWidth, y: headTop))
-    return path
-  }
-}
-
-private struct OpenfallGlyph: View {
-  var body: some View {
-    ZStack {
-      RoundedRectangle(cornerRadius: 6, style: .continuous)
-        .fill(
-          LinearGradient(
-            colors: [Palette.accent, Palette.accentDeep],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-          )
-        )
-      DescendingArrow()
-        .stroke(
-          LinearGradient(
-            colors: [Palette.lavenderBright, Palette.lavender],
-            startPoint: .top,
-            endPoint: .bottom
-          ),
-          style: StrokeStyle(lineWidth: 1.9, lineCap: .round, lineJoin: .round)
-        )
-        .padding(5)
-    }
-    .frame(width: 22, height: 22)
-    .overlay {
-      RoundedRectangle(cornerRadius: 6, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
-    }
-    .shadow(color: Palette.accent.opacity(0.28), radius: 6, x: 0, y: 2)
-    .accessibilityHidden(true)
-  }
 }
 
 struct Panel: View {
@@ -68,9 +19,14 @@ struct Panel: View {
   var model: AppModel?
   @State var goal = ""
   @State var target = "Safari"
+  @State private var localProviders = ProviderController(isTestHost: true)
   @State private var key = ""
   @State private var provider = Provider.go
+  @State private var reviewSelection: ModelSelection?
+  @State private var activeCloudAccount: ProviderAccountRef?
   @State private var sessionID = UUID()
+
+  private var activeProviders: ProviderController { model?.providers ?? localProviders }
   @State private var showSettings = false
   @State private var loaded = false
   @State private var connection = ""
@@ -81,7 +37,7 @@ struct Panel: View {
   @State private var intake = CommandIntake()
   @State private var cloudTask: Task<Void, Never>?
   @State private var cloudRequestID: UUID?
-  @State var voice = VoiceSession()
+  @State var voice: VoiceSession
   @State private var voiceToken: UUID?
 
   @State var history = [String]()
@@ -100,10 +56,16 @@ struct Panel: View {
   @State private var tokens = 0
   @State var agent = AgentController()
   @State private var agentTokens = 0
-  @State var bar = QuickBar()
+  @State var bar: QuickBar
   @State var visited = BrowserHistory()
   @State private var paletteHeight: CGFloat = 200
   @FocusState private var goalFocused: Bool
+
+  init(model: AppModel? = nil) {
+    self.model = model
+    _voice = State(initialValue: VoiceSession(speech: model?.speech))
+    _bar = State(initialValue: QuickBar(speech: model?.speech))
+  }
 
   private static let builtInApps: Set<String> = [
     "Safari", "Finder", "Notes", "Calculator", "TextEdit",
@@ -140,11 +102,17 @@ struct Panel: View {
     cancelVoice()
     let request = goal
     reset()
-    showSettings = key.isEmpty
+    guard let selection = activeProviders.selectionSnapshot() else {
+      showSettings = true
+      status = activeProviders.startBlockerMessage() ?? "Choose an AI provider and model in Settings."
+      return
+    }
+    showSettings = false
     status =
       agent.start(
-        goal: request, target: target, key: key, provider: provider, sites: visited.book)
-      ?? "Reads the apps you name through \(provider.rawValue). Esc stops it at any time."
+        goal: request, target: target, selection: selection,
+        credentialProvider: activeProviders.credentialProvider(for: selection), sites: visited.book)
+      ?? "Reads the apps you name through \(selection.sourceLabel). Esc stops it at any time."
     if agentActive { model?.record(request, .running, "") }
   }
 
@@ -154,8 +122,8 @@ struct Panel: View {
 
   private var header: some View {
     HStack(spacing: 8) {
-      OpenfallGlyph()
-      Text("Openfall")
+      WindwakeIcon(size: 22)
+      Text("Windwake")
         .font(.system(size: 14.5, weight: .semibold))
         .foregroundStyle(Palette.textPrimary)
         .tracking(0.15)
@@ -209,7 +177,7 @@ struct Panel: View {
   private var composer: some View {
     VStack(alignment: .leading, spacing: 11) {
       TextField(
-        "What should Openfall do?",
+        "What should Windwake do?",
         text: Binding(
           get: { goal },
           set: {
@@ -217,7 +185,7 @@ struct Panel: View {
             goal = $0
             reset()
           }),
-        prompt: Text("What should Openfall do?")
+        prompt: Text("What should Windwake do?")
           .foregroundStyle(Color.white.opacity(0.32)),
         axis: .vertical
       )
@@ -406,69 +374,73 @@ struct Panel: View {
       }
       .foregroundStyle(Palette.lavender)
       VStack(alignment: .leading, spacing: 8) {
-        Picker("Provider", selection: $provider) {
-          ForEach(Provider.allCases, id: \.self) { Text($0.rawValue) }
+        Picker(
+          "Provider",
+          selection: Binding(
+            get: { activeProviders.provider },
+            set: { newProvider in
+              activeProviders.provider = newProvider
+              provider = newProvider
+              reset()
+              cancelCloudRequest()
+              connection = ""
+            })
+        ) {
+          ForEach(Provider.allCases) { Text($0.rawValue).tag($0) }
         }
         .pickerStyle(.menu)
         .fixedSize()
-        .onChange(of: provider) {
-          reset()
-          connection = ""
-        }
         Text(
-          provider == .go
+          activeProviders.provider == .go
             ? "Go is designed for coding workflows. Check your plan’s balance fallback setting."
-            : "Console requests use paid credits."
+            : activeProviders.provider == .console
+              ? "Console requests use paid credits."
+              : "Optional ChatGPT plan usage via Sign in with ChatGPT."
         )
         .font(.system(size: 11))
         .foregroundStyle(Palette.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
-        SecureField("OpenCode key · session only", text: $key)
+        if activeProviders.provider.isOpenCode {
+          SecureField(
+            "OpenCode key · session only",
+            text: Binding(
+              get: { activeProviders.key },
+              set: {
+                activeProviders.key = $0
+                key = $0
+                connection = ""
+              })
+          )
           .textFieldStyle(.roundedBorder)
-          .onChange(of: key) { connection = "" }
+        } else {
+          ChatGPTConnectionView(providers: activeProviders)
+        }
         HStack(spacing: 8) {
-          Button("Test connection") {
-            run {
-              connection = ""
-              let count = try await Planner.testConnection(key: key, provider: provider)
-              tokens += count ?? 0
-              connection = "Connected · Save selected"
-            }
-          }.disabled(key.isEmpty)
-          Text(connection)
+          Text("Model")
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(Color.white.opacity(0.72))
+          Spacer(minLength: 8)
+          ModelPickerPopoverButton(providers: activeProviders, isTaskRunning: agentActive)
+        }
+        HStack(spacing: 8) {
+          Button(activeProviders.isTesting ? "Testing…" : "Test connection") {
+            activeProviders.testConnection()
+          }
+          .disabled(activeProviders.selectionSnapshot() == nil || activeProviders.isTesting)
+          Text(activeProviders.connection?.text ?? connection)
             .font(.system(size: 11))
             .foregroundStyle(Palette.textSecondary)
             .lineLimit(2)
         }
-        Text("One synthetic Swift editor task. No desktop data.")
+        Text("One synthetic TextEdit task. Checks auth and JSON format; may use allowance or credits.")
           .font(.system(size: 11))
           .foregroundStyle(Color.white.opacity(0.42))
+          .fixedSize(horizontal: false, vertical: true)
       }
       .disabled(busy)
       Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
       VStack(alignment: .leading, spacing: 8) {
-        HStack(spacing: 8) {
-          Text("Mic model")
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(Color.white.opacity(0.72))
-          Spacer(minLength: 8)
-          Picker(
-            "Mic model",
-            selection: Binding(
-              get: { voice.useParakeet },
-              set: { voice.useParakeet = $0 }
-            )
-          ) {
-            Text("Whisper Turbo").tag(false)
-            Text("Parakeet English").tag(true)
-          }
-          .pickerStyle(.menu)
-          .labelsHidden()
-          .fixedSize()
-          .disabled(voice.isActive)
-          .accessibilityLabel("Mic model")
-          .testButton("Mic model")
-        }
+        SpeechModelPicker(service: model?.speech ?? .shared)
         Toggle(
           "⌥Space opens the request bar",
           isOn: Binding(get: { bar.usesHotKey }, set: { bar.usesHotKey = $0 }))
@@ -478,16 +450,16 @@ struct Panel: View {
             .font(.system(size: 11)).foregroundStyle(.orange)
         }
         Toggle(
-          "Listen for “Hey Openfall”",
+          "Listen for “Hey Windwake”",
           isOn: Binding(get: { bar.listensForName }, set: { bar.listensForName = $0 }))
           .font(.system(size: 11.5, weight: .medium))
-          .help("Keeps the microphone on while Openfall runs")
+          .help("Keeps the microphone on while Windwake runs")
         Toggle(
           "Find my sites in the browser history",
           isOn: Binding(get: { visited.isUsed }, set: { visited.isUsed = $0 }))
           .font(.system(size: 11.5, weight: .medium))
           .help("Searched on this Mac. For a task, the few closest page names and addresses go to your AI provider")
-        Text("Local transcription via Hex · audio stays on this Mac.")
+        Text("Local transcription on this Mac · audio is never sent to an AI provider.")
           .font(.system(size: 11))
           .foregroundStyle(Color.white.opacity(0.42))
           .fixedSize(horizontal: false, vertical: true)
@@ -522,6 +494,117 @@ struct Panel: View {
     .preferredColorScheme(.dark)
   }
 
+  private func proposedActionCard(_ action: Action) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 8) {
+        HStack(spacing: 5) {
+          Image(systemName: "bolt.fill")
+            .font(.system(size: 10, weight: .semibold))
+          Text("PROPOSED ACTION")
+            .font(.system(size: 10.5, weight: .semibold))
+            .tracking(0.6)
+        }
+        .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
+        Spacer(minLength: 6)
+        if let aiSource {
+          HStack(spacing: 4) {
+            Image(systemName: "sparkles").font(.system(size: 9, weight: .bold))
+            Text(aiSource).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
+          }
+          .foregroundStyle(Color(red: 0.78, green: 0.8, blue: 1.0))
+          .padding(.horizontal, 7)
+          .padding(.vertical, 3)
+          .background(
+            Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.16),
+            in: Capsule()
+          )
+          .overlay { Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75) }
+          .accessibilityElement(children: .ignore)
+          .accessibilityLabel("AI source: " + aiSource)
+        }
+      }
+      Text(action.description)
+        .font(.system(size: 17, weight: .semibold))
+        .foregroundStyle(Color.white.opacity(0.95))
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      if case .search(let query) = action {
+        searchReview(query)
+      }
+      if action.executable {
+        HStack(spacing: 8) {
+          Spacer(minLength: 0)
+          Button {
+            run {
+              if case .search = action {
+                status = "Sending search to Google in Safari…"
+                try await Desktop.perform(action, target: "Safari", pid: pid, expected: nil)
+                self.action = nil
+                context = nil
+                target = "Safari"
+                pid = Desktop.running(target)?.processIdentifier
+                buttons = []
+                status = "Google search sent in Safari. Review the results before the next step."
+                return
+              }
+              status = "Running " + action.description + "…"
+              let element: AXUIElement?
+              if case .click(let label) = action {
+                element = buttons.first { $0.0 == label }?.1
+              } else {
+                element = nil
+              }
+              try await Desktop.perform(action, target: target, pid: pid, expected: element)
+              self.action = nil
+              context = nil
+              if case .open(let name) = action {
+                target = name
+                pid = Desktop.running(target)?.processIdentifier
+                buttons = []
+              }
+              history.append(action.description)
+              if case .open(let name) = action {
+                status =
+                  name == "Calculator"
+                  ? "Calculator is open. Its window was verified."
+                  : "Opened " + name
+              } else {
+                status =
+                  action == .shortcut("newTab")
+                  ? "Safari accepted the new page request. Check the Safari window."
+                  : "Dispatched. Check the result before previewing another step."
+              }
+            }
+          } label: {
+            Label {
+              Text("Approve and run once").font(.system(size: 12.5, weight: .semibold))
+            } icon: {
+              Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
+            }
+            .accessibilityLabel("Approve and run once")
+          }
+          .buttonStyle(.borderedProminent)
+          .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
+          .controlSize(.regular)
+          .buttonBorderShape(.roundedRectangle(radius: 8))
+          .disabled(busy)
+          .testButton("Approve and run once")
+        }
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+    )
+    .overlay {
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
+    }
+    .environment(\.colorScheme, .dark)
+  }
+
   var body: some View {
     ScrollView(.vertical) {
       VStack(alignment: .leading, spacing: 14) {
@@ -543,7 +626,7 @@ struct Panel: View {
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, 4)
           .frame(maxWidth: .infinity, alignment: .leading)
-      AgentCard(loop: agent.loop)
+      AgentCard(loop: agent.loop, observationStatus: { agent.observationStatus })
       if offerAIPlan {
         HStack(spacing: 10) {
           Image(systemName: "sparkles")
@@ -859,7 +942,7 @@ struct Panel: View {
             }
             .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
             Spacer(minLength: 6)
-            Text("DeepSeek V4.1 Flash · Max")
+            Text((reviewSelection ?? activeProviders.activeSelection)?.reviewLabel ?? "Choose a model")
               .font(.system(size: 10.5, weight: .medium))
               .foregroundStyle(Color.white.opacity(0.56))
               .lineLimit(1)
@@ -894,17 +977,18 @@ struct Panel: View {
               sendToPlanner()
             } label: {
               Label {
-                Text("Send to " + provider.rawValue).font(.system(size: 12.5, weight: .semibold))
+                Text("Send to " + activeProviders.provider.shortName)
+                  .font(.system(size: 12.5, weight: .semibold))
               } icon: {
                 Image(systemName: "paperplane.fill").font(.system(size: 11, weight: .semibold))
               }
-              .accessibilityLabel("Send to " + provider.rawValue)
+              .accessibilityLabel("Send to " + activeProviders.provider.shortName)
             }
             .buttonStyle(.borderedProminent)
             .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
             .controlSize(.regular)
             .buttonBorderShape(.roundedRectangle(radius: 8))
-            .disabled(key.isEmpty || busy)
+            .disabled(activeProviders.selectionSnapshot() == nil || busy)
             .testButton("Send")
           }
         }
@@ -920,114 +1004,7 @@ struct Panel: View {
         .environment(\.colorScheme, .dark)
       }
       if let action {
-        VStack(alignment: .leading, spacing: 10) {
-          HStack(spacing: 8) {
-            HStack(spacing: 5) {
-              Image(systemName: "bolt.fill")
-                .font(.system(size: 10, weight: .semibold))
-              Text("PROPOSED ACTION")
-                .font(.system(size: 10.5, weight: .semibold))
-                .tracking(0.6)
-            }
-            .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
-            Spacer(minLength: 6)
-            if let aiSource {
-              HStack(spacing: 4) {
-                Image(systemName: "sparkles").font(.system(size: 9, weight: .bold))
-                Text(aiSource).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
-              }
-              .foregroundStyle(Color(red: 0.78, green: 0.8, blue: 1.0))
-              .padding(.horizontal, 7)
-              .padding(.vertical, 3)
-              .background(
-                Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.16),
-                in: Capsule()
-              )
-              .overlay { Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75) }
-              .accessibilityElement(children: .ignore)
-              .accessibilityLabel("AI source: " + aiSource)
-            }
-          }
-          Text(action.description)
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.95))
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-          if case .search(let query) = action {
-            searchReview(query)
-          }
-          if action.executable {
-            HStack(spacing: 8) {
-              Spacer(minLength: 0)
-              Button {
-                run {
-                  if case .search = action {
-                    status = "Sending search to Google in Safari…"
-                    try await Desktop.perform(action, target: "Safari", pid: pid, expected: nil)
-                    self.action = nil
-                    context = nil
-                    target = "Safari"
-                    pid = Desktop.running(target)?.processIdentifier
-                    buttons = []
-                    status = "Google search sent in Safari. Review the results before the next step."
-                    return
-                  }
-                  status = "Running " + action.description + "…"
-                  let element: AXUIElement?
-                  if case .click(let label) = action {
-                    element = buttons.first { $0.0 == label }?.1
-                  } else {
-                    element = nil
-                  }
-                  try await Desktop.perform(action, target: target, pid: pid, expected: element)
-                  self.action = nil
-                  context = nil
-                  if case .open(let name) = action {
-                    target = name
-                    pid = Desktop.running(target)?.processIdentifier
-                    buttons = []
-                  }
-                  history.append(action.description)
-                  if case .open(let name) = action {
-                    status =
-                      name == "Calculator"
-                      ? "Calculator is open. Its window was verified."
-                      : "Opened " + name
-                  } else {
-                    status =
-                      action == .shortcut("newTab")
-                      ? "Safari accepted the new page request. Check the Safari window."
-                      : "Dispatched. Check the result before previewing another step."
-                  }
-                }
-              } label: {
-                Label {
-                  Text("Approve and run once").font(.system(size: 12.5, weight: .semibold))
-                } icon: {
-                  Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-                }
-                .accessibilityLabel("Approve and run once")
-              }
-              .buttonStyle(.borderedProminent)
-              .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
-              .controlSize(.regular)
-              .buttonBorderShape(.roundedRectangle(radius: 8))
-              .disabled(busy)
-              .testButton("Approve and run once")
-            }
-          }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-          Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-          RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
-        }
-        .environment(\.colorScheme, .dark)
+        proposedActionCard(action)
       }
       if batchRunning {
         HStack(spacing: 8) {
@@ -1226,11 +1203,6 @@ struct Panel: View {
             let arguments = CommandLine.arguments
             let path =
               arguments.indices.contains(flagIndex + 1) ? arguments[flagIndex + 1] : ""
-            if arguments.indices.contains(flagIndex + 2),
-              arguments[(flagIndex + 2)...].contains("--parakeet")
-            {
-              voice.useParakeet = true
-            }
             Task { await checkVoice(path) }
           }
         #endif
@@ -1238,15 +1210,29 @@ struct Panel: View {
         if let model {
           key = model.key
           provider = model.provider
-        } else if CommandLine.arguments.contains("--key-stdin") {
-          key = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-          FileHandle.standardInput.closeFile()
-          showSettings = key.isEmpty
-          FileHandle.standardError.write(
-            Data((key.isEmpty ? "Missing key\n" : "Session key loaded\n").utf8))
         } else {
-          key = ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? ""
+          localProviders.onTokensUsed = { used in tokens += used }
+          localProviders.onDisconnectAccount = { account in
+            agent.stopIfUsing(account: account, reason: "Account disconnected.")
+            if activeCloudAccount == account || reviewSelection?.account == account {
+              cancelCloudRequest()
+            }
+          }
+          if CommandLine.arguments.contains("--key-stdin") {
+            let loadedKey = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+            FileHandle.standardInput.closeFile()
+            localProviders.key = loadedKey
+            key = loadedKey
+            showSettings = loadedKey.isEmpty
+            FileHandle.standardError.write(
+              Data((loadedKey.isEmpty ? "Missing key\n" : "Session key loaded\n").utf8))
+          } else {
+            let envKey = ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? ""
+            localProviders.key = envKey
+            key = envKey
+          }
+          provider = localProviders.provider
         }
         #if DEBUG
           if let flag = CommandLine.arguments.firstIndex(of: "--check-screen"),
@@ -1256,6 +1242,7 @@ struct Panel: View {
             Task { await checkScreen(task) }
           }
           if CommandLine.arguments.contains("--check-cancel") {
+            localProviders.key = "fixture-only"
             key = "fixture-only"
           }
         #endif
@@ -1268,12 +1255,38 @@ struct Panel: View {
         cancelVoice()
       }
       .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
-        if let window = note.object as? NSWindow, window.title.hasPrefix("Openfall") {
+        if let window = note.object as? NSWindow, window.title.hasPrefix("Windwake") {
           cancelVoice()
         }
       }
-      .onChange(of: model?.key) { if let model { key = model.key } }
-      .onChange(of: model?.provider) { if let model { provider = model.provider } }
+      .onChange(of: model?.key) {
+        if let model {
+          if key != model.key {
+            key = model.key
+            if cloudTask != nil, activeCloudAccount?.provider.isOpenCode == true {
+              cancelCloudRequest()
+            }
+          }
+        }
+      }
+      .onChange(of: model?.provider) {
+        if let model {
+          if provider != model.provider {
+            provider = model.provider
+            reviewSelection = nil
+            cancelCloudRequest()
+          }
+        }
+      }
+      .onChange(of: activeProviders.activeAccount) {
+        reviewSelection = nil
+        if let activeCloudAccount, activeCloudAccount != activeProviders.activeAccount {
+          cancelCloudRequest()
+        }
+      }
+      .onChange(of: activeProviders.selectedModel) {
+        if context != nil { reviewSelection = activeProviders.activeSelection }
+      }
       .onChange(of: agentActive) {
         guard !agentActive else { return }
         tokens += agent.loop.tokens - agentTokens
@@ -1576,6 +1589,16 @@ struct Panel: View {
     invalidateStalePreview()
     let token = UUID()
     voiceToken = token
+    voice.onUncertain = { [self] transcript, id in
+      guard voiceToken == token else { return }
+      guard !busy else {
+        cancelVoice()
+        return
+      }
+      voiceToken = nil
+      receiveInput(transcript.text, id: id, isFinal: false)
+      status = "Uncertain transcript · review the draft before running."
+    }
     return { [self] text, id in
       guard voiceToken == token else { return }
       guard !busy else {
@@ -1597,6 +1620,7 @@ struct Panel: View {
     offerAIPlan = false
     history = []
     context = nil
+    reviewSelection = nil
     buttons = []
     pid = nil
     status = "Ready"
@@ -1899,24 +1923,27 @@ struct Panel: View {
     pid = Desktop.running(target)?.processIdentifier
     buttons = []
     if let pid { buttons = Desktop.buttons(pid) }
-    if key.isEmpty { showSettings = true }
+    if activeProviders.selectionSnapshot() == nil { showSettings = true }
+    reviewSelection = activeProviders.activeSelection
     context = Context(
       goal: goal, app: target, buttons: buttons.map { $0.0 }, history: Array(history.suffix(8)),
       installedApps: installedApps)
     status =
-      key.isEmpty
-      ? "Review the exact context. Add a key, then choose Send."
+      activeProviders.selectionSnapshot() == nil
+      ? (activeProviders.startBlockerMessage() ?? "Review the exact context. Configure a provider and model, then choose Send.")
       : "Review the exact context, then choose Send to plan with AI."
   }
-  func applySuggestion(_ suggestion: Suggestion) {
+  func applySuggestion(_ suggestion: Suggestion, selection: ModelSelection? = nil) {
     offerAIPlan = false
     context = nil
-    let source = provider.rawValue
+    let chosen = selection ?? reviewSelection ?? activeProviders.activeSelection
+    let source = chosen?.provider.shortName ?? activeProviders.provider.shortName
+    let badge = chosen?.sourceLabel ?? activeProviders.activeSourceLabel
     switch suggestion {
     case .single(let proposal):
       sequence = nil
       action = proposal
-      aiSource = "\(source) · \(Planner.model)"
+      aiSource = badge
       status =
         proposal.executable
         ? "\(source) proposed a step. Approve below to run it."
@@ -1929,7 +1956,7 @@ struct Panel: View {
         status = "\(source) proposed no steps. Nothing was scheduled."
       } else {
         sequence = proposed
-        aiSource = "\(source) · \(Planner.model)"
+        aiSource = badge
         buttons = []
         pid = Desktop.running(target)?.processIdentifier
         if let current = proposed.current, case .search = current {
@@ -1987,6 +2014,7 @@ struct Panel: View {
     action = nil
     sequence = nil
     context = nil
+    reviewSelection = nil
     aiSource = nil
     offerAIPlan = false
     buttons = []
@@ -1995,30 +2023,39 @@ struct Panel: View {
   }
   private func sendToPlanner() {
     guard !busy, let reviewedContext = context else { return }
+    guard let requestSelection = activeProviders.selectionSnapshot() else {
+      showSettings = true
+      status = activeProviders.startBlockerMessage() ?? "Choose a provider and model first."
+      return
+    }
     if voiceToken != nil { cancelVoice() }
     let requestID = UUID()
-    let requestKey = key
-    let requestProvider = provider
+    let credProvider = activeProviders.credentialProvider(for: requestSelection)
     let requestSession = sessionID
+    reviewSelection = requestSelection
+    activeCloudAccount = requestSelection.account
     cloudRequestID = requestID
     busy = true
     cloudTask = Task {
       defer {
         if cloudRequestID == requestID {
           cloudRequestID = nil
+          activeCloudAccount = nil
           cloudTask = nil
           busy = false
         }
       }
       do {
-        let result = try await Planner.suggest(
-          reviewedContext, key: requestKey, provider: requestProvider, sessionID: requestSession)
+        let credential = try await credProvider()
+        let result = try await ProviderInference.suggest(
+          reviewedContext, credential: credential, selection: requestSelection,
+          sessionID: requestSession)
         guard !Task.isCancelled, cloudRequestID == requestID else { return }
         tokens += result.1 ?? 0
-        applySuggestion(result.0)
+        applySuggestion(result.0, selection: requestSelection)
       } catch {
         guard !Task.isCancelled, cloudRequestID == requestID else { return }
-        if !(error is CancellationError) { status = error.localizedDescription }
+        if !(error is CancellationError) { status = SecretRedactor.redact(error.localizedDescription) }
       }
     }
   }
@@ -2027,6 +2064,7 @@ struct Panel: View {
     guard let task = cloudTask else { return false }
     cloudTask = nil
     cloudRequestID = nil
+    activeCloudAccount = nil
     context = nil
     task.cancel()
     busy = false
@@ -2056,7 +2094,7 @@ struct Panel: View {
   }
   func preview(_ input: String) {
     guard sequence == nil else { return }
-    if !key.isEmpty { showSettings = false }
+    if activeProviders.selectionSnapshot() != nil { showSettings = false }
     aiSource = nil
     offerAIPlan = false
     #if DEBUG
@@ -2127,7 +2165,7 @@ struct Panel: View {
       if let pid { buttons = Desktop.buttons(pid) }
     }
     if action == nil {
-      if key.isEmpty { showSettings = true }
+      if activeProviders.selectionSnapshot() == nil { showSettings = true }
       context = Context(
         goal: input, app: target, buttons: buttons.map { $0.0 }, history: Array(history.suffix(8)),
         installedApps: installedApps)
@@ -2170,7 +2208,7 @@ struct Panel: View {
           + sequenceStatus(
             for: upcoming, index: next.index, count: next.steps.count,
             canBatch: canRunRemainingSteps(next))
-        NSApp.windows.first(where: { $0.title.hasPrefix("Openfall") })?.makeKeyAndOrderFront(nil)
+        NSApp.windows.first(where: { $0.title.hasPrefix("Windwake") })?.makeKeyAndOrderFront(nil)
         NSApp.activate()
       } else {
         status =
@@ -2235,7 +2273,7 @@ struct Panel: View {
         }
         status =
           "Step \(plan.index + 1) of \(plan.steps.count): \(upcoming.description). Next launch in 2 seconds. Choose Stop to pause."
-        NSApp.windows.first(where: { $0.title.hasPrefix("Openfall") })?.makeKeyAndOrderFront(nil)
+        NSApp.windows.first(where: { $0.title.hasPrefix("Windwake") })?.makeKeyAndOrderFront(nil)
         NSApp.activate()
         for _ in 0..<40 {
           if stopRequested { break }
@@ -2356,7 +2394,9 @@ struct Panel: View {
   @MainActor extension Panel {
     func checkVoice(_ path: String) async {
       let url = URL(fileURLWithPath: path)
-      let model = voice.useParakeet ? "Parakeet English" : "Whisper Turbo"
+      let model =
+        voice.selectedModelID ?? (self.model?.speech ?? .shared).selectedModelID
+        ?? LocalSpeechService.defaultModelID
       guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
         voiceFail("missing synthesized audio file at '\(path)'")
       }

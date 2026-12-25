@@ -20,10 +20,10 @@
       case 2: return (#"{"do":"press","key":"new"}"#, 0)
       case 3:
         guard let area = id("area") else { return (#"{"do":"wait"}"#, 0) }
-        return (#"{"do":"type","id":\#(area),"text":"Openfall agent check"}"#, 0)
+        return (#"{"do":"type","id":\#(area),"text":"Windwake agent check"}"#, 0)
       default:
         return (
-          user.contains("Openfall agent check")
+          user.contains("Windwake agent check")
             ? #"{"do":"answer","text":"typed and read back"}"# : #"{"do":"wait"}"#, 0)
       }
     }
@@ -50,7 +50,7 @@
       let loop = AgentLoop(world: world)
       let brain = ScriptedBrain()
       world.begin(with: "Finder", allowed: false)
-      loop.start(goal: "Write in TextEdit: Openfall agent check", granted: ["TextEdit"], brain: brain)
+      loop.start(goal: "Write in TextEdit: Windwake agent check", granted: ["TextEdit"], brain: brain)
       for _ in 0..<400 where loop.state.isActive { try? await Task.sleep(for: .milliseconds(100)) }
       world.end()
       for entry in loop.log { print(" ·", entry.text, entry.outcome) }

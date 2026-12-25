@@ -5,11 +5,19 @@ import Observation
 @MainActor
 @Observable
 final class VoiceSession {
-  var isActive: Bool = false
-  var isRecording: Bool = false
-  var message: String = ""
-  var useParakeet: Bool = false
+  var isActive = false
+  var isRecording = false
+  var message = ""
 
+  @ObservationIgnored var selectedModelID: String?
+  @ObservationIgnored var language = "auto"
+  private(set) var lastTranscript: SpeechTranscript?
+  /// Called instead of `onFinal` when the transcript carries uncertainty flags, so callers never
+  /// execute sensitive actions from unreviewed uncertain text.
+  @ObservationIgnored var onUncertain: (@MainActor (SpeechTranscript, UUID) -> Void)?
+
+  @ObservationIgnored private let speech: LocalSpeechService
+  @ObservationIgnored private let injectedTranscriber: (any SpeechTranscribing)?
   @ObservationIgnored private var recorder: AVAudioRecorder?
   @ObservationIgnored private var autoFinishTask: Task<Void, Never>?
   @ObservationIgnored private var transcriptionTask: Task<Void, Never>?
@@ -29,12 +37,21 @@ final class VoiceSession {
     AVLinearPCMIsBigEndianKey: false,
   ]
 
+  init(
+    speech: LocalSpeechService? = nil,
+    transcriber: (any SpeechTranscribing)? = nil
+  ) {
+    self.speech = speech ?? .shared
+    self.injectedTranscriber = transcriber
+  }
+
   func start(onFinal: @escaping @MainActor (String, UUID) -> Void) {
     guard !isActive else { return }
     let id = UUID()
     operationID = id
     utteranceID = UUID()
     finalHandler = onFinal
+    lastTranscript = nil
     isActive = true
     isRecording = false
     message = "Requesting microphone access…"
@@ -56,13 +73,13 @@ final class VoiceSession {
         } else {
           self.fail(
             id,
-            "Microphone access was denied. Allow it in System Settings > Privacy & Security > Microphone."
+            "Microphone access was denied. Allow Windwake in System Settings > Privacy & Security > Microphone."
           )
         }
       case .denied, .restricted:
         self.fail(
           id,
-          "Microphone access was denied. Allow it in System Settings > Privacy & Security > Microphone."
+          "Microphone access was denied. Allow Windwake in System Settings > Privacy & Security > Microphone."
         )
       @unknown default:
         self.fail(id, "Microphone access is unavailable.")
@@ -84,6 +101,7 @@ final class VoiceSession {
     recorder?.stop()
     recorder = nil
     finalHandler = nil
+    lastTranscript = nil
     isRecording = false
     isActive = false
     discardTemporaryRecording()
@@ -91,16 +109,18 @@ final class VoiceSession {
   }
 
   #if DEBUG
-  func testFile(_ url: URL, onFinal: @escaping @MainActor (String, UUID) -> Void) {
-    guard !isActive else { return }
-    let id = UUID()
-    operationID = id
-    utteranceID = UUID()
-    finalHandler = onFinal
-    isActive = true
-    isRecording = false
-    beginTranscription(id: id, fileURL: url)
-  }
+    func testFile(_ url: URL, onFinal: @escaping @MainActor (String, UUID) -> Void) {
+      guard !isActive else { return }
+      let id = UUID()
+      operationID = id
+      utteranceID = UUID()
+      finalHandler = onFinal
+      lastTranscript = nil
+      isActive = true
+      isRecording = false
+      // Caller owns `url`; `ownedDirectory` stays nil so supplied fixtures are never deleted.
+      beginTranscription(id: id, fileURL: url)
+    }
   #endif
 
   private func isCurrent(_ id: UUID) -> Bool {
@@ -164,14 +184,33 @@ final class VoiceSession {
 
   private func beginTranscription(id: UUID, fileURL: URL) {
     guard isCurrent(id) else { return }
-    let parakeet = useParakeet
-    message = "Transcribing…"
+    let chosenModelID = selectedModelID
+    let chosenLanguage = language
+    let localSpeech = speech
+    let overrideTranscriber = injectedTranscriber
+    message = "Transcribing locally…"
     transcriptionTask?.cancel()
     transcriptionTask = Task { @MainActor [weak self] in
-      let outcome: Result<String, Error>
+      let outcome: Result<SpeechTranscript, Error>
       do {
-        let text = try await HexTranscriber.transcribe(fileURL, useParakeet: parakeet)
-        outcome = .success(text)
+        try SpeechWAVValidator.validateFile(at: fileURL)
+        let transcript: SpeechTranscript
+        if let overrideTranscriber {
+          let modelID = chosenModelID ?? localSpeech.selectedModelID ?? LocalSpeechService.defaultModelID
+          transcript = try await overrideTranscriber.transcribe(
+            wavURL: fileURL,
+            modelID: modelID,
+            language: chosenLanguage,
+            timeout: .seconds(180)
+          )
+        } else {
+          transcript = try await localSpeech.transcribe(
+            fileURL,
+            language: chosenLanguage,
+            modelID: chosenModelID
+          )
+        }
+        outcome = .success(transcript)
       } catch {
         outcome = .failure(error)
       }
@@ -180,9 +219,10 @@ final class VoiceSession {
     }
   }
 
-  private func completeTranscription(id: UUID, outcome: Result<String, Error>) {
+  private func completeTranscription(id: UUID, outcome: Result<SpeechTranscript, Error>) {
     guard isCurrent(id) else { return }
     let handler = finalHandler
+    let uncertainHandler = onUncertain
     let receivedID = utteranceID
     transcriptionTask = nil
     finalHandler = nil
@@ -191,15 +231,28 @@ final class VoiceSession {
     isRecording = false
     isActive = false
     switch outcome {
-    case .success(let text):
-      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    case .success(let transcript):
+      let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else {
+        lastTranscript = nil
         message = "No speech detected. Try again."
+        return
+      }
+      lastTranscript = transcript
+      if transcript.isUncertain {
+        if let uncertainHandler {
+          message = "Check what I heard before running."
+          uncertainHandler(transcript, receivedID)
+          return
+        }
+        message = "Review the transcript before running."
+        handler?(trimmed, receivedID)
         return
       }
       message = ""
       handler?(trimmed, receivedID)
     case .failure(let error):
+      lastTranscript = nil
       message = Self.message(for: error)
     }
   }
@@ -214,6 +267,7 @@ final class VoiceSession {
     recorder?.stop()
     recorder = nil
     finalHandler = nil
+    lastTranscript = nil
     isRecording = false
     isActive = false
     discardTemporaryRecording()
@@ -221,15 +275,11 @@ final class VoiceSession {
   }
 
   private func makeTemporaryRecording() throws -> (directory: URL, file: URL) {
-    let directory = FileManager.default.temporaryDirectory
-      .appendingPathComponent("OpenfallVoice-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(
-      at: directory, withIntermediateDirectories: false,
-      attributes: [.posixPermissions: 0o700])
+    let directory = try SpeechTempFiles.createPrivateDirectory(prefix: "WindwakeVoice")
     let file = directory.appendingPathComponent(Self.recordingFileName, isDirectory: false)
     guard
       FileManager.default.createFile(
-        atPath: file.path, contents: nil,
+        atPath: file.path(percentEncoded: false), contents: nil,
         attributes: [.posixPermissions: 0o600])
     else {
       try? FileManager.default.removeItem(at: directory)
@@ -241,12 +291,15 @@ final class VoiceSession {
   private func discardTemporaryRecording() {
     guard let directory = ownedDirectory else { return }
     ownedDirectory = nil
-    try? FileManager.default.removeItem(at: directory)
+    SpeechTempFiles.removeIfPresent(directory)
   }
 
   private static func message(for error: Error) -> String {
-    if error is CancellationError {
+    if error is CancellationError || (error as? SpeechError) == .cancelled {
       return "Transcription was canceled."
+    }
+    if let speechError = error as? SpeechError, let detail = speechError.errorDescription {
+      return detail
     }
     let description = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
     let lowered = description.lowercased()
