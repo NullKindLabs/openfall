@@ -66,7 +66,9 @@ jobs:
   macos:
     name: Offline checks, DMG and SHA256SUMS (Apple silicon)
     needs: meta
-    runs-on: macos-15
+    # macos-26 is GitHub's arm64 macOS 26 image with the Xcode 26 / Swift 6.2
+    # and macOS 26 SDK needed by Openfall; fail if a runner lacks Apple silicon.
+    runs-on: macos-26
     timeout-minutes: 40
     permissions:
       contents: read

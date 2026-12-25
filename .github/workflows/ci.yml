@@ -16,9 +16,9 @@ concurrency:
 jobs:
   macos:
     name: Offline checks and DMG build (Apple silicon)
-    # macos-15 is GitHub's supported arm64 macOS image; fail if a runner ever
-    # lacks Apple silicon so the offline checks and DMG stay arm64-native.
-    runs-on: macos-15
+    # macos-26 is GitHub's arm64 macOS 26 image with the Xcode 26 / Swift 6.2
+    # and macOS 26 SDK needed by Openfall; fail if a runner lacks Apple silicon.
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - name: Check out repository
