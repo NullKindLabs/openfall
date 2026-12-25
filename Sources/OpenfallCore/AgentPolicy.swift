@@ -153,4 +153,83 @@ public enum AgentPolicy {
     default: return .allow
     }
   }
+
+  private static func pointerQuestion(_ approvals: Approvals, _ reason: String) -> Verdict {
+    // Drags and unnamed spots ask unless the user has turned pointer questions off.
+    approvals.everyday || !approvals.pointer ? .confirm(reason) : .allow
+  }
+
+  /// Decides whether a guarded pointer gesture a person explicitly started may run.
+  ///
+  /// The model cannot produce gestures: `AgentPrompt` has no coordinate or drag steps. Structural
+  /// safety is always enforced here and verified again in `DesktopWorld` right before posting:
+  /// blocked apps, password fields, points outside the target, cross-app drags and unarmed
+  /// pointer control are refused. Drags and unnamed spots still ask unless pointer questions
+  /// are switched off.
+  public static func judgeGesture(
+    _ gesture: ControlGesture, on screen: ScreenState, goal: String, granted: Set<String>,
+    approvals: Approvals = .all, pointerArmed: Bool = false
+  ) -> Verdict {
+    if isBlocked(app: screen.app) { return .refuse("\(screen.app) is off limits to the agent.") }
+
+    func check(_ target: PointerTarget, at point: ControlPoint) -> Verdict? {
+      if target.isBlockedApp || isBlocked(app: target.app) {
+        return .refuse("\(target.app) is off limits to the agent.")
+      }
+      guard granted.contains(target.app) else {
+        return .confirm("Windwake has not been allowed to act in \(target.app) yet.")
+      }
+      guard target.pid > 0, !target.role.isEmpty else {
+        return .refuse("That spot is not a usable control.")
+      }
+      guard point.isFinite else { return .refuse("That pointer position is not on a display.") }
+      if target.isSecure { return .refuse("Password fields are off limits.") }
+      if let frame = target.frame {
+        guard frame.isUsable else { return .refuse("That control has no usable size.") }
+        guard frame.contains(point) else {
+          return .refuse("That pointer position is not on the target control.")
+        }
+      }
+      return nil
+    }
+
+    switch gesture {
+    case .click(let point, let target):
+      guard point.isFinite else { return .refuse("That pointer position is not on a display.") }
+      guard pointerArmed else {
+        return .refuse("Guarded pointer control is off. Turn it on before clicking a spot.")
+      }
+      guard let target else {
+        return pointerQuestion(approvals, "This clicks a spot with no readable control.")
+      }
+      if let refusal = check(target, at: point) { return refusal }
+      if target.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return pointerQuestion(approvals, "This control has no name.")
+      }
+      return .allow
+    case .dwell(let point, let target):
+      guard point.isFinite else { return .refuse("That pointer position is not on a display.") }
+      guard pointerArmed else {
+        return .refuse("Guarded pointer control is off. Turn it on before dwell clicking.")
+      }
+      if let refusal = check(target, at: point) { return refusal }
+      if target.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return pointerQuestion(approvals, "This control has no name.")
+      }
+      return .allow
+    case .drag(let from, let to, let source, let destination):
+      guard from.isFinite, to.isFinite else {
+        return .refuse("That pointer position is not on a display.")
+      }
+      guard pointerArmed else {
+        return .refuse("Guarded pointer control is off. Turn it on before dragging.")
+      }
+      guard source.pid == destination.pid, source.app == destination.app else {
+        return .refuse("Dragging between apps is off limits.")
+      }
+      if let refusal = check(source, at: from) { return refusal }
+      if let refusal = check(destination, at: to) { return refusal }
+      return pointerQuestion(approvals, "Dragging can move or drop content. Allow this drag?")
+    }
+  }
 }

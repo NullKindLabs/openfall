@@ -103,9 +103,9 @@ import OpenfallCore
     throw Problem("No Safari window appeared. Check Safari for a dialog before retrying.")
   }
 
-  static func perform(_ action: Action, target: String, pid: pid_t?, expected: AXUIElement?)
-    async throws
-  {
+  static func perform(
+    _ action: Action, target: String, pid: pid_t?, expected: AXUIElement?, activates: Bool = true
+  ) async throws {
     if case .search(let query) = action {
       let url = try WebSearch.url(for: query)
       #if DEBUG
@@ -137,14 +137,21 @@ import OpenfallCore
           throw Problem("\(name) is unavailable.")
         }
         let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
+        config.activates = activates
         let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-        launched.unhide()
+        if activates { launched.unhide() }
         if name == "Calculator" {
-          _ = launched.activate(options: [.activateAllWindows])
-          for _ in 0..<40 {
-            if launched.isActive && hasWindow(launched.processIdentifier) { return }
-            try await Task.sleep(for: .milliseconds(100))
+          if activates {
+            _ = launched.activate(options: [.activateAllWindows])
+            for _ in 0..<40 {
+              if launched.isActive && hasWindow(launched.processIdentifier) { return }
+              try await Task.sleep(for: .milliseconds(100))
+            }
+          } else {
+            for _ in 0..<40 {
+              if hasWindow(launched.processIdentifier) { return }
+              try await Task.sleep(for: .milliseconds(100))
+            }
           }
           throw Problem(
             "Calculator launched but its window was not in front. Check the Dock or retry.")
@@ -156,7 +163,7 @@ import OpenfallCore
       }
       let url = try InstalledApps.revalidatedURL(for: entry)
       let config = NSWorkspace.OpenConfiguration()
-      config.activates = true
+      config.activates = activates
       let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
       guard launched.bundleIdentifier == entry.bundleID,
         let launchedURL = launched.bundleURL,
@@ -165,7 +172,7 @@ import OpenfallCore
       else {
         throw Problem("\(name) did not open from its catalog location. Check the app.")
       }
-      launched.unhide()
+      if activates { launched.unhide() }
       return
     }
     if action == .shortcut("newTab"), target == "Safari" {

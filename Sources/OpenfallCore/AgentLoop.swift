@@ -297,6 +297,26 @@ public enum AgentPrompt {
     public let text: String
     public var outcome: Outcome
   }
+  /// A reversible step: text typed into a field, or a scroll. Values stay on this Mac.
+  public enum UndoEntry: Equatable, Sendable {
+    case text(kind: ScreenControl.Kind, label: String, previous: String, typed: String)
+    case scroll(direction: String)
+    public var summary: String {
+      switch self {
+      case .text(_, let label, _, _):
+        let name = label.isEmpty ? "the field" : "“\(ScreenState.clean(label, 60))”"
+        return "Undo typing in \(name)"
+      case .scroll(let direction):
+        return "Undo scrolling \(direction)"
+      }
+    }
+  }
+  public enum UndoResult: Equatable, Sendable {
+    case undone(String)
+    case nothingToUndo
+    case busy(String)
+    case refused(String)
+  }
 
   public private(set) var state = State.idle {
     didSet { if state != oldValue { onChange?(state) } }
@@ -312,11 +332,23 @@ public enum AgentPrompt {
   @ObservationIgnored public private(set) var actTime = 0.0
   /// One line for every wait, for the checks.
   @ObservationIgnored public private(set) var timings: [String] = []
+  /// True while the running task is paused. Pause is kept apart from `state` so existing UI
+  /// switches stay exhaustive; `state.isActive` remains true and Stop/Esc still end the task.
+  public private(set) var isPaused = false
+  public private(set) var pauseReason = ""
+  /// Live user instructions waiting for the next safe decision point.
+  public private(set) var pendingSteering: [String] = []
+  /// Recent reversible steps, newest last. Kept in memory only and never sent to the model.
+  public private(set) var undoStack: [UndoEntry] = []
 
   /// Which steps wait for the user. May change while a task runs.
   @ObservationIgnored public var approvals: () -> Approvals = { .all }
   /// Optional screen capture hook. When nil or in Accessibility mode, zero pixel capture runs.
   @ObservationIgnored public var captureHook: (any VisualCaptureHook)?
+  /// Called when pause, steering, undo or control state changes.
+  @ObservationIgnored public var onControlChange: (() -> Void)?
+  @ObservationIgnored private var gateWaiters: [CheckedContinuation<Void, Never>] = []
+  @ObservationIgnored private var undoNotes: [String] = []
 
   static let maxSteps = 30
   static let maxFailures = 4
@@ -331,6 +363,9 @@ public enum AgentPrompt {
   @ObservationIgnored private var visualConsent: (id: UUID, continuation: CheckedContinuation<Bool, Never>)?
 
   public init(world: any AgentWorld) { self.world = world }
+
+  public var canUndo: Bool { !undoStack.isEmpty }
+  public var nextUndoSummary: String? { undoStack.last?.summary }
 
   /// Starts a task. Apps in `granted` were named by the user, so acting there needs no first-use question.
   /// `sites` are the user's own pages that fit the goal; `opening` is where it clearly begins, so
@@ -349,6 +384,11 @@ public enum AgentPrompt {
     thinkTime = 0
     actTime = 0
     timings = []
+    isPaused = false
+    pauseReason = ""
+    pendingSteering = []
+    undoStack = []
+    undoNotes = []
     state = .thinking
     task = Task { [weak self] in
       await self?.run(goal: goal, granted: Set(granted), brain: brain, run: run, taskID: taskID, sites: sites, opening: opening)
@@ -364,8 +404,12 @@ public enum AgentPrompt {
     if let last = log.indices.last, log[last].outcome == .running {
       log[last].outcome = .failed("Stopped")
     }
+    isPaused = false
+    pauseReason = ""
+    pendingSteering = []
     state = .stopped(reason)
     release()
+    onControlChange?()
     if let hook = captureHook {
       Task { await hook.endTask(taskID: endingTaskID, reason: reason) }
     }
@@ -375,7 +419,13 @@ public enum AgentPrompt {
     stop()
     log = []
     goal = ""
+    isPaused = false
+    pauseReason = ""
+    pendingSteering = []
+    undoStack = []
+    undoNotes = []
     state = .idle
+    onControlChange?()
   }
 
   public func respond(_ approved: Bool) {
@@ -402,6 +452,168 @@ public enum AgentPrompt {
     return true
   }
 
+  /// Pauses before the next decision, observation or action. A request already in flight from
+  /// the provider is allowed to return, then held until `resume()` or `stop()`.
+  public var canPause: Bool {
+    guard !isPaused else { return false }
+    switch state {
+    case .thinking, .acting: return true
+    default: return false
+    }
+  }
+  public var canResume: Bool { isPaused && state.isActive }
+
+  @discardableResult
+  public func pause(_ reason: String = "Paused by the user.") -> Bool {
+    guard canPause else { return false }
+    isPaused = true
+    pauseReason = reason
+    onControlChange?()
+    onChange?(state)
+    return true
+  }
+
+  /// Continues a paused task from the same point. Stop/Esc keeps working while paused.
+  @discardableResult
+  public func resume() -> Bool {
+    guard canResume else { return false }
+    isPaused = false
+    pauseReason = ""
+    let waiting = gateWaiters
+    gateWaiters = []
+    for waiter in waiting { waiter.resume() }
+    onControlChange?()
+    onChange?(state)
+    return true
+  }
+
+  /// Adds a live instruction from the user. It is applied at the next safe decision point,
+  /// before the model or any planned step runs. It never approves a pending question.
+  @discardableResult
+  public func steer(_ instruction: String) -> Bool {
+    guard state.isActive else { return false }
+    let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    pendingSteering.append(String(trimmed.prefix(600)))
+    onControlChange?()
+    return true
+  }
+
+  /// Reverts the newest reversible step (typed text or scrolling) after re-reading the screen
+  /// and checking the control is still the one Windwake used. User-initiated only.
+  public func undoLast() async -> UndoResult {
+    guard let entry = undoStack.last else { return .nothingToUndo }
+    if state.isActive, !isPaused { return .busy("Pause the task first, then undo.") }
+    do {
+      let screen = try await world.observe()
+      guard !AgentPolicy.isBlocked(app: screen.app) else {
+        return .refused("\(screen.app) is off limits to the agent.")
+      }
+      switch entry {
+      case .text(let kind, let label, let previous, let typed):
+        let matches = screen.controls.filter {
+          $0.acceptsText && !$0.isSecure && $0.kind == kind && $0.label == label
+        }
+        guard matches.count == 1, let control = matches.first else {
+          return .refused("The field for that undo is no longer on screen.")
+        }
+        guard control.value == typed else {
+          return .refused("The text in that field changed since Windwake typed it.")
+        }
+        do {
+          try await world.perform(
+            .type(id: control.id, text: previous, submit: false), on: screen)
+        } catch {
+          return .refused(error.localizedDescription)
+        }
+        undoStack.removeLast()
+        let message =
+          "Restored \(label.isEmpty ? "the field" : "“\(ScreenState.clean(label, 60))”") to its previous text."
+        finishUndo(message)
+        return .undone(message)
+      case .scroll(let direction):
+        let opposite = direction == "up" ? "down" : "up"
+        do {
+          try await world.perform(.scroll(opposite), on: screen)
+        } catch {
+          return .refused(error.localizedDescription)
+        }
+        undoStack.removeLast()
+        let message = "Scrolled \(opposite) to undo."
+        finishUndo(message)
+        return .undone(message)
+      }
+    } catch {
+      return .refused(error.localizedDescription)
+    }
+  }
+
+  private func finishUndo(_ message: String) {
+    undoNotes.append("USER UNDO: " + message)
+    log.append(Entry(id: log.count, text: "Undo: " + message, outcome: .done))
+    onControlChange?()
+  }
+
+  /// Applies queued steering and undo notes at a safe boundary. Returns true when new steering
+  /// was applied, so any planned batch step is dropped and the model decides again.
+  private func applyControlNotes(
+    goal: inout String, userWords: inout String, history: inout [String]
+  ) -> Bool {
+    var steered = false
+    if !pendingSteering.isEmpty {
+      let instructions = pendingSteering
+      pendingSteering = []
+      for instruction in instructions {
+        let clean = ScreenState.clean(instruction, 600)
+        guard !clean.isEmpty else { continue }
+        goal += "\nLive user instruction: " + clean
+        userWords += "\n" + clean
+        history.append("USER STEERED: " + clean)
+      }
+      steered = true
+    }
+    if !undoNotes.isEmpty {
+      history.append(contentsOf: undoNotes)
+      undoNotes = []
+    }
+    if steered { onControlChange?() }
+    return steered
+  }
+
+  private func recordUndo(_ entry: UndoEntry) {
+    undoStack.append(entry)
+    if undoStack.count > 16 { undoStack.removeFirst(undoStack.count - 16) }
+    onControlChange?()
+  }
+
+  /// Waits while the user holds the task paused. `resume()`, `stop()` and cancellation release it.
+  private func waitIfPaused(_ run: Int) async {
+    while isPaused, isCurrent(run) {
+      await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        gateWaiters.append(continuation)
+      }
+    }
+  }
+
+  /// Reads the screen, retrying a transient Accessibility read failure a couple of times.
+  private func observeScreen(run: Int) async throws -> ScreenState {
+    var remaining = 2
+    while true {
+      do {
+        let screen = try await world.observe()
+        try Task.checkCancellation()
+        return screen
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        guard remaining > 0, isCurrent(run) else { throw error }
+        remaining -= 1
+        try? await Task.sleep(for: .milliseconds(300))
+        guard isCurrent(run) else { throw CancellationError() }
+      }
+    }
+  }
+
   private func release() {
     confirmation?.resume(returning: false)
     confirmation = nil
@@ -412,6 +624,9 @@ public enum AgentPrompt {
       pendingVisualConsentID = nil
       waiting.continuation.resume(returning: false)
     }
+    let gates = gateWaiters
+    gateWaiters = []
+    for waiter in gates { waiter.resume() }
   }
 
   private func isCurrent(_ run: Int) -> Bool { run == runID && !Task.isCancelled }
@@ -494,13 +709,21 @@ public enum AgentPrompt {
           history.append("FAILED: opening \(opening.address)")
         }
       }
-      var screen = try await world.observe()
+      await waitIfPaused(run)
+      guard isCurrent(run) else { return }
+      var screen = try await observeScreen(run: run)
       var screenText = screen.rendered
       guard isCurrent(run) else { return }
       if opening != nil, log[0].outcome == .done, screen.isBrowser { granted.insert(screen.app) }
       actTime += seconds(since: began)
       for _ in 0..<Self.maxSteps {
         guard isCurrent(run) else { return }
+        await waitIfPaused(run)
+        guard isCurrent(run) else { return }
+        // Live instructions apply before any decision, and drop a stale planned batch.
+        if applyControlNotes(goal: &goal, userWords: &userWords, history: &history) {
+          planned = []
+        }
 
         // Nothing from an app the user has not allowed reaches the model, only its name.
         let isShown = granted.contains(screen.app) && !AgentPolicy.isBlocked(app: screen.app)
@@ -656,8 +879,20 @@ public enum AgentPrompt {
           }
         }
 
+        await waitIfPaused(run)
+        guard isCurrent(run) else { return }
+        if applyControlNotes(goal: &goal, userWords: &userWords, history: &history) {
+          planned = []
+          state = .thinking
+          continue
+        }
+
         if case .answer(let text) = step {
+          isPaused = false
+          pauseReason = ""
+          pendingSteering = []
           state = .finished(text)
+          onControlChange?()
           return
         }
         if case .ask(let text) = step {
@@ -732,6 +967,16 @@ public enum AgentPrompt {
           granted.insert(app)
         }
 
+        if isPaused { state = .thinking }
+        await waitIfPaused(run)
+        guard isCurrent(run) else { return }
+        if applyControlNotes(goal: &goal, userWords: &userWords, history: &history) {
+          history.append("Held back, because you steered: \(summary)")
+          planned = []
+          state = .thinking
+          continue
+        }
+
         state = .acting
         began = clock.now
         log.append(Entry(id: log.count, text: summary, outcome: .running))
@@ -743,7 +988,9 @@ public enum AgentPrompt {
         guard isCurrent(run) else { return }
 
         let acted = seconds(since: began)
-        let next = try await world.observe()
+        await waitIfPaused(run)
+        guard isCurrent(run) else { return }
+        let next = try await observeScreen(run: run)
         timings.append(String(format: "act %.1f look %.1f", acted, seconds(since: began) - acted))
         actTime += seconds(since: began)
         guard isCurrent(run) else { return }
@@ -761,6 +1008,19 @@ public enum AgentPrompt {
           guard failures < Self.maxFailures else { throw Problem(problem) }
         } else {
           if changed { failures = 0 }
+          switch step {
+          case .type(let id, let text, false):
+            if let control = screen.control(id), control.acceptsText, !control.isSecure,
+              !text.isEmpty, control.value.count <= 500
+            {
+              recordUndo(
+                .text(kind: control.kind, label: control.label, previous: control.value, typed: text))
+            }
+          case .scroll(let direction):
+            recordUndo(.scroll(direction: direction))
+          default:
+            break
+          }
           if case .type(let id, let text, false) = step {
             typed = (.type(id: id, text: text, submit: true), visible)
           }
@@ -782,7 +1042,11 @@ public enum AgentPrompt {
       throw Problem("Stopped after \(Self.maxSteps) steps without finishing.")
     } catch {
       guard isCurrent(run) else { return }
+      isPaused = false
+      pauseReason = ""
+      pendingSteering = []
       state = .stopped(error.localizedDescription)
+      onControlChange?()
     }
   }
 }

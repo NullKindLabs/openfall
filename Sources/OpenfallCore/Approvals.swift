@@ -6,11 +6,15 @@ public struct Approvals: Equatable, Sendable {
   public var everyday: Bool
   /// Before paying, and before sending, deleting or running something the request did not ask for.
   public var serious: Bool
-  public init(everyday: Bool = false, serious: Bool = true) {
+  /// Skip the extra pointer question for drags and unnamed spots a person explicitly starts.
+  /// Structural guards (blocked apps, password fields, cross-app drags) still refuse either way.
+  public var pointer: Bool
+  public init(everyday: Bool = false, serious: Bool = true, pointer: Bool = false) {
     self.everyday = everyday
     self.serious = serious
+    self.pointer = pointer
   }
-  public static let all = Approvals(everyday: true, serious: true)
+  public static let all = Approvals(everyday: true, serious: true, pointer: false)
 }
 
 /// A kind of step that is hard to undo.
