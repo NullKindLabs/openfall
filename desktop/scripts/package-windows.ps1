@@ -39,10 +39,16 @@ $zip = Join-Path $Dist "Windwake-windows-x64.zip"
 Compress-Archive -Path $AppDir -DestinationPath $zip -CompressionLevel Optimal
 
 # Verify the archive layout (PyInstaller onedir folder + README/LICENSE) before packaging.
-$verifyDir = Join-Path $Build "zip-check"
-if (Test-Path $verifyDir) { Remove-Item -Recurse -Force $verifyDir }
-Expand-Archive -LiteralPath $zip -DestinationPath $verifyDir -Force
+# Extract with the .NET ZipFile API into a fresh directory: Windows PowerShell 5.1's
+# Expand-Archive -Force calls a 3-argument ExtractToDirectory overload that is unavailable
+# on .NET Framework. The 2-argument overload works on both Windows PowerShell and PowerShell 7.
+$verifyDir = Join-Path $Build ("zip-check-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
 try {
+    if (-not ("System.IO.Compression.ZipFile" -as [type])) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+    }
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $verifyDir)
     foreach ($relative in @("Windwake\Windwake.exe", "Windwake\README.md", "Windwake\LICENSE")) {
         if (-not (Test-Path -LiteralPath (Join-Path $verifyDir $relative) -PathType Leaf)) {
             throw "Windwake-windows-x64.zip is missing $relative"
