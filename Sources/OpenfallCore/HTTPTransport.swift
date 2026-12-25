@@ -7,11 +7,14 @@ import Foundation
 public enum ProviderCredential: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
   case apiKey(String)
   case oauthAccessToken(String)
+  /// Local/custom OpenAI-compatible servers may be configured without any credential.
+  case none
 
   public var description: String {
     switch self {
     case .apiKey: "ProviderCredential.apiKey(<redacted>)"
     case .oauthAccessToken: "ProviderCredential.oauthAccessToken(<redacted>)"
+    case .none: "ProviderCredential.none"
     }
   }
 
@@ -21,6 +24,7 @@ public enum ProviderCredential: Sendable, CustomStringConvertible, CustomDebugSt
     let raw: String
     switch self {
     case .apiKey(let value), .oauthAccessToken(let value): raw = value
+    case .none: throw Problem(missingMessage)
     }
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else {
@@ -29,10 +33,26 @@ public enum ProviderCredential: Sendable, CustomStringConvertible, CustomDebugSt
     return trimmed
   }
 
+  /// Optional header token for local/custom servers that may or may not require a key.
+  public var optionalBearerToken: String? {
+    guard case .apiKey(let value) = self else {
+      if case .oauthAccessToken(let value) = self {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
+        return trimmed
+      }
+      return nil
+    }
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
+    return trimmed
+  }
+
   private var missingMessage: String {
     switch self {
     case .apiKey: "Enter your OpenCode key."
     case .oauthAccessToken: "Sign in with ChatGPT to continue."
+    case .none: "This provider does not need an API key."
     }
   }
 }
@@ -88,6 +108,12 @@ public enum TrustedEndpointPolicy {
   public static let openCodeHost = "opencode.ai"
   public static let openAIAPIHost = "api.openai.com"
   public static let openAIAuthHost = "auth.openai.com"
+  public static let anthropicHost = "api.anthropic.com"
+  public static let geminiHost = "generativelanguage.googleapis.com"
+  public static let openRouterHost = "openrouter.ai"
+  public static let groqHost = "api.groq.com"
+  public static let mistralHost = "api.mistral.ai"
+  public static let deepSeekHost = "api.deepseek.com"
 
   public static func isTrustedOpenCodeURL(_ url: URL) -> Bool {
     guard isSafeHTTPS(url, host: openCodeHost) else { return false }
@@ -104,6 +130,38 @@ public enum TrustedEndpointPolicy {
     return true
   }
 
+  /// Loopback hosts allowed for local inference servers. No LAN, public DNS, or userinfo endpoints.
+  public static func isLocalHost(_ host: String?) -> Bool {
+    guard let host = host?.lowercased() else { return false }
+    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+  }
+
+  /// Explicit loopback endpoint policy for Ollama, LM Studio, llama.cpp, MLX, and local OpenAI-compatible servers.
+  /// Plain HTTP is permitted only on loopback because packets never leave the Mac.
+  public static func isLoopbackEndpoint(_ url: URL) -> Bool {
+    guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+      url.user == nil, url.password == nil,
+      url.query == nil, url.fragment == nil,
+      isLocalHost(url.host),
+      url.path.hasPrefix("/")
+    else { return false }
+    if let port = url.port, !(1...65535).contains(port) { return false }
+    return true
+  }
+
+  /// User-configured custom endpoint policy: HTTPS on any host, or plain HTTP on loopback only.
+  public static func isTrustedCustomEndpoint(_ url: URL) -> Bool {
+    guard url.user == nil, url.password == nil, url.fragment == nil,
+      let scheme = url.scheme?.lowercased()
+    else { return false }
+    if scheme == "http" { return isLoopbackEndpoint(url) }
+    guard scheme == "https", let host = url.host, !host.isEmpty,
+      url.path.hasPrefix("/")
+    else { return false }
+    if let port = url.port, !(1...65535).contains(port) { return false }
+    return true
+  }
+
   public static func isTrusted(url: URL, for provider: Provider) -> Bool {
     switch provider {
     case .go:
@@ -114,6 +172,24 @@ public enum TrustedEndpointPolicy {
       return url.path.hasPrefix("/inference/") && !url.path.hasPrefix("/inference/go/")
     case .chatGPT:
       return isTrustedOpenAIAPIURL(url)
+    case .openAI:
+      return isTrustedOpenAIAPIURL(url)
+    case .anthropic:
+      return isSafeHTTPS(url, host: anthropicHost, pathPrefix: "/v1/")
+    case .gemini:
+      return isSafeHTTPS(url, host: geminiHost, pathPrefix: "/v1beta/")
+    case .openRouter:
+      return isSafeHTTPS(url, host: openRouterHost, pathPrefix: "/api/v1/")
+    case .groq:
+      return isSafeHTTPS(url, host: groqHost, pathPrefix: "/openai/v1/")
+    case .mistral:
+      return isSafeHTTPS(url, host: mistralHost, pathPrefix: "/v1/")
+    case .deepSeek:
+      return isSafeHTTPS(url, host: deepSeekHost, pathPrefix: "/v1/")
+    case .customEndpoint:
+      return false
+    case .ollama, .lmStudio, .llamaCpp, .mlx, .localOpenAICompatible:
+      return isLoopbackEndpoint(url)
     }
   }
 
@@ -143,15 +219,23 @@ public enum TrustedEndpointPolicy {
   }
 
   public static func isSameTrustedOrigin(_ target: URL, as origin: URL) -> Bool {
-    guard target.scheme?.lowercased() == "https",
-      origin.scheme?.lowercased() == "https",
-      target.user == nil, target.password == nil,
+    guard target.user == nil, target.password == nil,
+      origin.user == nil, origin.password == nil,
+      let targetScheme = target.scheme?.lowercased(),
+      let originScheme = origin.scheme?.lowercased(),
+      targetScheme == originScheme,
       let targetHost = target.host?.lowercased(),
       let originHost = origin.host?.lowercased(),
       targetHost == originHost,
-      (target.port ?? 443) == (origin.port ?? 443)
+      (target.port ?? defaultPort(for: originScheme)) == (origin.port ?? defaultPort(for: originScheme))
     else { return false }
-    return [openCodeHost, openAIAPIHost, openAIAuthHost].contains(targetHost)
+    if originScheme == "https" { return !originHost.isEmpty }
+    if originScheme == "http" { return isLocalHost(originHost) && isLocalHost(targetHost) }
+    return false
+  }
+
+  private static func defaultPort(for scheme: String) -> Int {
+    scheme == "https" ? 443 : 80
   }
 
   private static func isSafeHTTPS(_ url: URL, host expectedHost: String) -> Bool {
@@ -162,6 +246,11 @@ public enum TrustedEndpointPolicy {
     else { return false }
     if let port = url.port, port != 443 { return false }
     return true
+  }
+
+  private static func isSafeHTTPS(_ url: URL, host expectedHost: String, pathPrefix: String) -> Bool {
+    guard isSafeHTTPS(url, host: expectedHost) else { return false }
+    return url.path.hasPrefix(pathPrefix)
   }
 }
 

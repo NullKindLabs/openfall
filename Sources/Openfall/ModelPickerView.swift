@@ -12,8 +12,7 @@ struct ModelPickerView: View {
   @State private var customError: String?
 
   private var filteredModels: [ModelDescriptor] {
-    guard let models = providers.catalog?.models else { return [] }
-    return models.filter { $0.matches(search: query) }
+    providers.displayedModels.filter { $0.matches(search: query) }
   }
 
   var body: some View {
@@ -200,10 +199,17 @@ struct ModelPickerView: View {
           Text("Unverified")
             .font(Look.ours(10, .medium))
             .foregroundStyle(Look.amber)
-        } else if model.capabilities.supportsReasoning && !model.capabilities.reasoningEfforts.isEmpty {
-          Text("Reasoning")
-            .font(Look.ours(10, .medium))
-            .foregroundStyle(Look.quiet)
+        } else {
+          if model.capabilities.supportsImageInput {
+            Text("Vision")
+              .font(Look.ours(10, .medium))
+              .foregroundStyle(Look.falls)
+          }
+          if model.capabilities.supportsReasoning {
+            Text("Reasoning")
+              .font(Look.ours(10, .medium))
+              .foregroundStyle(Look.quiet)
+          }
         }
       }
       .padding(.horizontal, 8)
@@ -241,6 +247,48 @@ struct ModelPickerView: View {
           Text(customError)
             .font(Look.ours(11))
             .foregroundStyle(Look.amber)
+        }
+        if let selected = providers.selectedModel, !selected.isCustom {
+          Divider().padding(.vertical, 2)
+          Text("Capabilities for \(selected.displayName)")
+            .font(Look.ours(11.5, .semibold))
+            .foregroundStyle(Look.ink)
+          Toggle(
+            "Vision-capable model",
+            isOn: Binding(
+              get: { selected.capabilities.supportsImageInput },
+              set: { enabled in
+                providers.setSelectedModelCapabilityOverride(
+                  supportsVision: enabled,
+                  supportsReasoning: selected.capabilities.supportsReasoning)
+              }
+            )
+          )
+          .font(Look.ours(11.5))
+          Toggle(
+            "Reasoning model",
+            isOn: Binding(
+              get: { selected.capabilities.supportsReasoning },
+              set: { enabled in
+                providers.setSelectedModelCapabilityOverride(
+                  supportsVision: selected.capabilities.supportsImageInput,
+                  supportsReasoning: enabled)
+              }
+            )
+          )
+          .font(Look.ours(11.5))
+          Button("Reset capabilities") {
+            providers.clearSelectedModelCapabilityOverride()
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .disabled(selected.isCustom)
+          Text(
+            "Overrides are explicit user attestations, kept locally. Captured images still require active-task visual consent and a verified model."
+          )
+          .font(Look.ours(11))
+          .foregroundStyle(Look.quiet)
+          .fixedSize(horizontal: false, vertical: true)
         }
       }
       .padding(.top, 6)
