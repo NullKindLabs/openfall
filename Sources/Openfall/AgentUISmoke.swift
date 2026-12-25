@@ -1,7 +1,7 @@
 #if DEBUG
   import AppKit
   import OpenfallCore
-  import ScreenCaptureKit
+  @preconcurrency import ScreenCaptureKit
 
   @MainActor private final class DemoWorld: AgentWorld {
     var performed: [AgentStep] = []

@@ -152,11 +152,8 @@
       await picture("listening")
       let spoken = Date()
       await say("brave")
-      guard await wait(8, { bar.isStarting }) else { fail("phrase did not start") }
-      print("phrase end to text: \(Int(Date().timeIntervalSince(spoken) * 1000)) ms, heard:", bar.text)
-      guard routes.isEmpty else { fail("ran before the pause") }
-      await picture("starting")
-      guard await wait(3, { !routes.isEmpty }), routes == [.open("Brave Browser")] else { fail("open Brave") }
+      guard await wait(8, { !routes.isEmpty }), routes == [.open("Brave Browser")] else { fail("open Brave") }
+      print("phrase end to start: \(Int(Date().timeIntervalSince(spoken) * 1000)) ms and the pause before it")
       // It stays, and listens for the next one without being opened again.
       guard await wait(2, { bar.message.hasPrefix("Done") }), bar.isOpen, bar.isListening, bar.text.isEmpty,
         bar.panel?.isKeyWindow == false
@@ -175,15 +172,22 @@
       guard await wait(8, { routes.count == 2 }), routes[1] == .open("Brave Browser") else {
         fail("the rest was not added: \(routes)")
       }
-      // Words added while it is about to start are added too.
-      _ = await wait(2, { bar.message.hasPrefix("Done") })
-      await say("brave")
-      guard await wait(8, { bar.isStarting }) else { fail("not starting") }
-      await say("more")
-      guard await wait(10, { !agentRequests.isEmpty }), routes.count == 2 else { fail("started too early") }
-      print("joined:", agentRequests[0])
-      guard agentRequests[0].lowercased().contains("brave"), agentRequests[0].lowercased().contains("weather")
-      else { fail("lost words") }
+      // Words that follow at once are part of the request, and so is an "and …" after it has started.
+      for isLate in [false, true] {
+        _ = await wait(2, { bar.message.hasPrefix("Done") })
+        agentRequests = []
+        routes = []
+        await say("brave")
+        if isLate, await !wait(8, { !routes.isEmpty }) { fail("did not start") }
+        await say("more")
+        guard await wait(10, { !agentRequests.isEmpty }), routes.count == (isLate ? 1 : 0) else {
+          fail("started too early or not at all, late \(isLate): \(routes)")
+        }
+        print("joined\(isLate ? " late" : ""):", agentRequests[0])
+        guard agentRequests[0].lowercased().contains("brave"),
+          agentRequests[0].lowercased().contains("weather")
+        else { fail("lost words") }
+      }
       agentRequests = []
       // Silence and a cough do not end listening.
       bar.mic.receive([Float](repeating: 0.0005, count: 48_000))
@@ -194,6 +198,9 @@
       // A spoken task goes to the agent; Esc during the pause drops it, Esc again closes.
       await say("task")
       guard await wait(8, { bar.isStarting }) else { fail("task was not heard") }
+      guard agentRequests.isEmpty else { fail("a task ran before the pause") }
+      await picture("starting")
+      guard bar.isStarting else { fail("no time left to call a task off") }
       bar.panel?.cancelOperation(nil)
       try? await Task.sleep(for: .milliseconds(1600))
       guard bar.isOpen, bar.isListening, bar.text.isEmpty, agentRequests.isEmpty else { fail("Esc did not cancel") }
@@ -241,9 +248,7 @@
       bar.heard("we should open Brave later")
       guard !bar.isOpen else { fail("opened without the name") }
       await say("wake")
-      guard await wait(10, { bar.isStarting }) else { fail("the name was not heard") }
-      print("wake heard:", bar.text)
-      guard await wait(3, { routes.count == 2 }), routes[1] == .open("Notes") else { fail("wake: \(routes)") }
+      guard await wait(10, { routes.count == 2 }), routes[1] == .open("Notes") else { fail("wake: \(routes)") }
       bar.close()
       await say("wakehalf")
       guard await wait(10, { bar.isOpen && !bar.text.isEmpty }) else { fail("half after the name") }

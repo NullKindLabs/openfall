@@ -14,6 +14,7 @@ public struct OpenCodeBrain: AgentBrain {
     try await Planner.complete(
       system: system, user: user, key: key, provider: provider, sessionID: sessionID)
   }
+  public func prepare() async { await Planner.connect(to: provider) }
 }
 
 public enum AgentPrompt {
@@ -35,6 +36,10 @@ public enum AgentPrompt {
     {"do":"answer","text":"..."} the goal is reached: say what was done, or give the information asked for, from what the screens showed
     {"do":"ask","text":"..."} only when you cannot go on without the user
 
+    Several steps at once, only for click, type and press on the CURRENT screen, such as filling in a form:
+    {"steps":[{"do":"type","id":3,"text":"Sam"},{"do":"type","id":4,"text":"Lee"},{"do":"click","id":9}]}
+    At most 5. They stop as soon as the controls on screen change, so put a step that opens or changes something last.
+
     Rules:
     - Ids change after every step. Use only ids shown in SCREEN now.
     - USER'S SITES are pages this user has been to. When the goal means one of them, go there with "url" instead of searching the web. "http" is fine for those only.
@@ -54,14 +59,15 @@ public enum AgentPrompt {
   }
 
   static func user(
-    goal: String, history: [String], notes: [String], screen: ScreenState, sites: [KnownSite] = []
+    goal: String, history: [String], notes: [String], screen: ScreenState, text: String,
+    sites: [KnownSite] = []
   ) -> String {
     // The screen comes before the history: providers cache the unchanged start of a prompt.
     var parts = [
       "GOAL: " + goal,
       "SCREEN of \(screen.app)"
         + (screen.window.isEmpty ? "" : ", window \"\(ScreenState.clean(screen.window, 120))\"")
-        + ":\n" + screen.rendered + "(end of SCREEN)",
+        + ":\n" + text + "(end of SCREEN)",
     ]
     if !sites.isEmpty {
       parts.append(
@@ -79,6 +85,10 @@ public enum AgentPrompt {
     return parts.joined(separator: "\n\n")
   }
 
+  /// Steps the model may give in one reply. More would act too long on one look.
+  static let maxBatch = 5
+  private struct Batch: Decodable { let steps: [Reply] }
+
   struct Reply: Decodable {
     let `do`: String
     let app, text, key, direction, note: String?
@@ -88,15 +98,40 @@ public enum AgentPrompt {
 
   /// Strict: anything outside the listed steps is an error the model gets to correct.
   public static func parse(_ raw: String) throws -> (AgentStep, note: String?) {
+    let (steps, note) = try parseAll(raw)
+    guard steps.count == 1 else { throw Problem("Give one step.") }
+    return (steps[0], note)
+  }
+
+  /// One step, or several for the same screen. Of several, only those that act on its controls
+  /// count: anything else needs a new look first, so the list ends before it.
+  public static func parseAll(_ raw: String) throws -> (steps: [AgentStep], note: String?) {
     var body = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if body.hasPrefix("```"), let start = body.firstIndex(of: "{"), let end = body.lastIndex(of: "}"),
       start < end
     {
       body = String(body[start...end])
     }
-    guard let reply = try? JSONDecoder().decode(Reply.self, from: Data(body.utf8)) else {
+    let data = Data(body.utf8)
+    if let reply = try? JSONDecoder().decode(Reply.self, from: data) {
+      return ([try step(reply)], note(reply))
+    }
+    guard let batch = try? JSONDecoder().decode(Batch.self, from: data), !batch.steps.isEmpty else {
       throw Problem("The reply was not one valid JSON step.")
     }
+    guard batch.steps.count <= maxBatch else { throw Problem("Give at most \(maxBatch) steps at once.") }
+    let notes = batch.steps.compactMap(note)
+    let steps = try batch.steps.map(step)
+    let together = Array(steps.prefix { $0.canFollow })
+    return (together.isEmpty ? [steps[0]] : together, notes.isEmpty ? nil : notes.joined(separator: " "))
+  }
+
+  private static func note(_ reply: Reply) -> String? {
+    let note = reply.note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return note.isEmpty ? nil : String(note.prefix(600))
+  }
+
+  private static func step(_ reply: Reply) throws -> AgentStep {
     func need(_ value: String?, _ name: String, _ limit: Int) throws -> String {
       guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
         throw Problem("\"\(reply.do)\" needs \"\(name)\".")
@@ -108,10 +143,9 @@ public enum AgentPrompt {
       guard let id = reply.id else { throw Problem("\"\(reply.do)\" needs \"id\".") }
       return id
     }
-    let step: AgentStep
     switch reply.do {
-    case "open": step = .open(try need(reply.app ?? reply.text, "app", 120))
-    case "search": step = .search(try WebSearch.validatedQuery(try need(reply.text, "text", 256)))
+    case "open": return .open(try need(reply.app ?? reply.text, "app", 120))
+    case "search": return .search(try WebSearch.validatedQuery(try need(reply.text, "text", 256)))
     case "url":
       let text = try need(reply.text, "text", 2000)
       guard let url = URL(string: text), ["http", "https"].contains(url.scheme),
@@ -119,8 +153,8 @@ public enum AgentPrompt {
       else {
         throw Problem("\"url\" needs a full https address.")
       }
-      step = .url(url)
-    case "click": step = .click(try needID())
+      return .url(url)
+    case "click": return .click(try needID())
     case "type":
       guard let text = reply.text, !text.isEmpty, text.count <= 4000 else {
         throw Problem("\"type\" needs \"text\" of at most 4000 characters.")
@@ -130,23 +164,21 @@ public enum AgentPrompt {
           CharacterSet.controlCharacters.contains($0) && $0 != "\n"
         })
       else { throw Problem("\"text\" has control characters.") }
-      step = .type(id: try needID(), text: text, submit: reply.submit ?? false)
+      return .type(id: try needID(), text: text, submit: reply.submit ?? false)
     case "press":
       guard let key = AgentKey(rawValue: try need(reply.key, "key", 20)) else {
         throw Problem("That key is not available.")
       }
-      step = .press(key)
+      return .press(key)
     case "scroll":
       let direction = try need(reply.direction, "direction", 10)
       guard ["up", "down"].contains(direction) else { throw Problem("Scroll \"up\" or \"down\".") }
-      step = .scroll(direction)
-    case "wait": step = .wait
-    case "answer": step = .answer(try need(reply.text, "text", 6000))
-    case "ask": step = .ask(try need(reply.text, "text", 1000))
+      return .scroll(direction)
+    case "wait": return .wait
+    case "answer": return .answer(try need(reply.text, "text", 6000))
+    case "ask": return .ask(try need(reply.text, "text", 1000))
     default: throw Problem("\"\(reply.do)\" is not a step.")
     }
-    let note = reply.note?.trimmingCharacters(in: .whitespacesAndNewlines)
-    return (step, note?.isEmpty == false ? String(note!.prefix(600)) : nil)
   }
 }
 
@@ -294,11 +326,15 @@ public enum AgentPrompt {
     var seen: Set<String> = []
     // Text just typed, and the screen it was typed on.
     var typed: (step: AgentStep, screen: ScreenState)?
+    // Steps the model gave for the same controls, still to be done.
+    var planned: [AgentStep] = []
     let clock = ContinuousClock()
     func seconds(since start: ContinuousClock.Instant) -> Double {
       (clock.now - start) / .seconds(1)
     }
 
+    // The connection opens while the screen is read, so that the first question does not wait for it.
+    Task { await brain.prepare() }
     do {
       var began = clock.now
       if let opening {
@@ -319,49 +355,58 @@ public enum AgentPrompt {
         }
       }
       var screen = try await world.observe()
+      var screenText = screen.rendered
       guard isCurrent(run) else { return }
       if opening != nil, log[0].outcome == .done, screen.isBrowser { granted.insert(screen.app) }
       actTime += seconds(since: began)
       for _ in 0..<Self.maxSteps {
         guard isCurrent(run) else { return }
-        state = .thinking
 
         // Nothing from an app the user has not allowed reaches the model, only its name.
+        let isShown = granted.contains(screen.app) && !AgentPolicy.isBlocked(app: screen.app)
         let visible =
-          granted.contains(screen.app) && !AgentPolicy.isBlocked(app: screen.app)
+          isShown
           ? screen
           : ScreenState(
             app: screen.app, window: "", isBrowser: screen.isBrowser,
             lines: [.text("(hidden: this app is not part of the task; open the app you need)")])
+        let text = isShown ? screenText : visible.rendered
 
         let step: AgentStep
-        do {
-          began = clock.now
-          defer {
-            thinkTime += seconds(since: began)
-            timings.append(String(format: "model %.1f", seconds(since: began)))
-          }
-          let (raw, used) = try await brain.reply(
-            system: AgentPrompt.system,
-            user: AgentPrompt.user(goal: goal, history: history, notes: notes, screen: visible, sites: sites))
-          guard isCurrent(run) else { return }
-          tokens += used
-          let parsed = try AgentPrompt.parse(raw)
-          if let note = parsed.note { notes.append("NOTE: " + note) }
-          var candidate = parsed.0
-          if case .open(let name) = candidate {
-            guard let app = world.resolveApp(name) else {
-              throw Problem("No installed app is called \"\(ScreenState.clean(name, 60))\".")
+        if !planned.isEmpty {
+          step = planned.removeFirst()
+        } else {
+          state = .thinking
+          do {
+            began = clock.now
+            defer {
+              thinkTime += seconds(since: began)
+              timings.append(String(format: "model %.1f", seconds(since: began)))
             }
-            candidate = .open(app)
+            let (raw, used) = try await brain.reply(
+              system: AgentPrompt.system,
+              user: AgentPrompt.user(
+                goal: goal, history: history, notes: notes, screen: visible, text: text, sites: sites))
+            guard isCurrent(run) else { return }
+            tokens += used
+            let parsed = try AgentPrompt.parseAll(raw)
+            if let note = parsed.note { notes.append("NOTE: " + note) }
+            var candidate = parsed.steps[0]
+            if case .open(let name) = candidate {
+              guard let app = world.resolveApp(name) else {
+                throw Problem("No installed app is called \"\(ScreenState.clean(name, 60))\".")
+              }
+              candidate = .open(app)
+            }
+            step = candidate
+            planned = Array(parsed.steps.dropFirst())
+          } catch let problem as Problem {
+            guard isCurrent(run) else { return }
+            failures += 1
+            guard failures < Self.maxFailures else { throw problem }
+            history.append("Invalid step: " + problem.localizedDescription)
+            continue
           }
-          step = candidate
-        } catch let problem as Problem {
-          guard isCurrent(run) else { return }
-          failures += 1
-          guard failures < Self.maxFailures else { throw problem }
-          history.append("Invalid step: " + problem.localizedDescription)
-          continue
         }
 
         if case .answer(let text) = step {
@@ -379,7 +424,7 @@ public enum AgentPrompt {
         // Words and controls are checked against what the model was shown.
         let summary = step.summary(on: visible)
         // The same step on the same screen, over and over, is a loop.
-        let signature = summary + "|" + visible.rendered
+        let signature = summary + "|" + text
         attempts[signature, default: 0] += 1
         if attempts[signature]! > 2, step != .wait {
           failures += 1
@@ -387,6 +432,7 @@ public enum AgentPrompt {
             throw Problem("The same step kept having no effect: \(summary)")
           }
           history.append("Refused, already tried twice here without effect: \(summary)")
+          planned = []
           continue
         }
 
@@ -405,6 +451,7 @@ public enum AgentPrompt {
           failures += 1
           guard failures < Self.maxFailures else { throw Problem(reason) }
           history.append("Refused: \(summary). \(reason)")
+          planned = []
           continue
         case .confirm(let reason):
           let approved = await confirm(summary, reason)
@@ -414,6 +461,7 @@ public enum AgentPrompt {
             if isSubmit { typed = lastTyped }
             log.append(Entry(id: log.count, text: summary, outcome: .declined))
             history.append("The user declined: \(summary)")
+            planned = []
             failures += 1
             guard failures < Self.maxFailures else { throw Problem("Stopped after several declined steps.") }
             continue
@@ -457,7 +505,8 @@ public enum AgentPrompt {
         case .search, .url: if problem == nil, next.isBrowser { granted.insert(next.app) }
         default: break
         }
-        let changed = next.rendered != screen.rendered || next.app != screen.app
+        let nextText = next.rendered
+        let changed = nextText != screenText || next.app != screen.app
         if let problem {
           failures += 1
           log[position].outcome = .failed(problem)
@@ -469,13 +518,19 @@ public enum AgentPrompt {
             typed = (.type(id: id, text: text, submit: true), visible)
           }
           log[position].outcome = .done
-          let isBack = changed && seen.contains(next.rendered)
+          let isBack = changed && seen.contains(nextText)
           history.append(
             summary + (changed ? "" : " (the screen did not change)")
               + (isBack ? " (back on a screen you already had: answer now with the closest you saw, or do something new)" : ""))
-          seen.insert(next.rendered)
+          seen.insert(nextText)
+        }
+        // What was planned was planned for these very controls. Anything else needs a new look.
+        if !planned.isEmpty, problem != nil || !next.hasSameControls(as: screen) {
+          history.append("Not done, because the screen changed: \(planned.count) more planned")
+          planned = []
         }
         screen = next
+        screenText = nextText
       }
       throw Problem("Stopped after \(Self.maxSteps) steps without finishing.")
     } catch {

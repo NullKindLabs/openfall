@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// A page the user has been to, known from their own browser.
 public struct KnownSite: Equatable, Sendable {
@@ -41,9 +42,27 @@ public struct SiteBook: Sendable {
     /// Host and port: "www" or a missing "s" do not make another site.
     let place: String
   }
+  private struct Word: Sendable {
+    let text: String
+    let bytes: [UInt8]
+    /// How many pages have it.
+    let count: Int
+  }
   private let entries: [Entry]
-  private let counts: [String: Int]
+  private let vocabulary: [Word]
+  private let recent = Recent()
   public var count: Int { entries.count }
+
+  /// The last answer. The bar and the task ask about the same request several times in a row.
+  private final class Recent: Sendable {
+    private let last = Mutex<(request: String, match: Match)?>(nil)
+    func match(_ request: String, or find: () -> Match) -> Match {
+      if let known = last.withLock({ $0?.request == request ? $0?.match : nil }) { return known }
+      let match = find()
+      last.withLock { $0 = (request, match) }
+      return match
+    }
+  }
 
   /// `sites` may hold several addresses of one page; the most visited one is kept.
   public init(_ sites: [KnownSite] = []) {
@@ -64,11 +83,15 @@ public struct SiteBook: Sendable {
         site: KnownSite(
           url: url, title: page.site.title, visits: page.visits, browser: page.site.browser),
         words: words, titleWords: title, hostWords: host,
-        place: (url.host() ?? "").replacing(/^www\./, with: "") + ":\(url.port ?? 0)")
+        place: Self.bare(url.host() ?? "") + ":\(url.port ?? 0)")
     }
-    counts = entries.reduce(into: [:]) { result, entry in
-      for word in entry.words { result[word, default: 0] += 1 }
-    }
+    var counts: [String: Int] = [:]
+    for entry in entries { for word in entry.words { counts[word, default: 0] += 1 } }
+    vocabulary = counts.map { Word(text: $0.key, bytes: Array($0.key.utf8), count: $0.value) }
+  }
+
+  private static func bare(_ host: String) -> String {
+    host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
   }
 
   /// True for an address that probably does something, such as signing out, when it is opened.
@@ -133,6 +156,10 @@ public struct SiteBook: Sendable {
   }
 
   public func match(_ request: String) -> Match {
+    recent.match(request) { find(request) }
+  }
+
+  private func find(_ request: String) -> Match {
     guard let subject = Self.subject(of: request) else { return Match() }
     let wanted = Array(Set(Self.words(subject.text)).subtracting(Self.fillers))
     guard !wanted.isEmpty, wanted.count <= 8, !entries.isEmpty else { return Match() }
@@ -144,11 +171,12 @@ public struct SiteBook: Sendable {
     for word in wanted {
       var fit: [String: Double] = [:]
       var seen = 0
-      for (known, count) in counts {
-        let value = Self.likeness(word, known)
+      let bytes = Array(word.utf8)
+      for known in vocabulary {
+        let value = Self.likeness(word, bytes, known.text, known.bytes)
         if value > 0 {
-          fit[known] = value
-          seen += count
+          fit[known.text] = value
+          seen += known.count
         }
       }
       fits.append(fit)
@@ -206,7 +234,29 @@ public struct SiteBook: Sendable {
   }
 
   /// 1 for the same word, less for one that was probably meant.
-  static func likeness(_ a: String, _ b: String) -> Double {
+  public static func likeness(_ a: String, _ b: String) -> Double {
+    likeness(a, Array(a.utf8), b, Array(b.utf8))
+  }
+  /// Thousands of words are tried for every request, and nearly all are ruled out by their bytes.
+  private static func likeness(_ a: String, _ x: [UInt8], _ b: String, _ y: [UInt8]) -> Double {
+    if x == y { return 1 }
+    guard isPlain(x), isPlain(y) else { return slowLikeness(a, b) }
+    let short = min(x.count, y.count)
+    guard short >= 4 else { return 0 }
+    var head = 0
+    while head < short, x[head] == y[head] { head += 1 }
+    if head == short { return 0.85 }
+    guard abs(x.count - y.count) <= 1 else { return 0 }
+    var tail = 0
+    while tail < short, x[x.count - 1 - tail] == y[y.count - 1 - tail] { tail += 1 }
+    guard head + tail >= max(x.count, y.count) - 1 else { return 0 }
+    let isDigits = { (word: [UInt8]) in word.allSatisfy { (0x30...0x39).contains($0) } }
+    return short >= 5 || (isDigits(x) && isDigits(y)) ? 0.8 : 0
+  }
+  /// ASCII, where a byte is a character.
+  private static func isPlain(_ word: [UInt8]) -> Bool { word.allSatisfy { $0 < 0x80 } }
+
+  private static func slowLikeness(_ a: String, _ b: String) -> Double {
     if a == b { return 1 }
     let short = min(a.count, b.count)
     guard short >= 4 else { return 0 }

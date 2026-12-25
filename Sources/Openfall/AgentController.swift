@@ -62,7 +62,8 @@ import SwiftUI
       guard event.keyCode == 53, !isOwn else { return }
       Task { @MainActor in self?.loop.stop("Stopped with Esc.") }
     }
-    float()
+    // A request from the bar is followed in the bar.
+    if !fromBar { float() }
     return nil
   }
 
@@ -80,7 +81,7 @@ import SwiftUI
     world.end()
     if let monitor { NSEvent.removeMonitor(monitor) }
     monitor = nil
-    // The result stays in the corner until it is dismissed, over the app the user is in.
+    // The bar shows the result, over the app the user is in.
     guard !fromBar else { return }
     closePanel()
     NSApp.activate()

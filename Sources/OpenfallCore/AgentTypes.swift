@@ -58,74 +58,146 @@ public struct ScreenState: Equatable, Sendable {
   public var controls: [ScreenControl] {
     lines.compactMap { if case .control(let control) = $0 { control } else { nil } }
   }
-  public func control(_ id: Int) -> ScreenControl? { controls.first { $0.id == id } }
+  public func control(_ id: Int) -> ScreenControl? {
+    for case .control(let control) in lines where control.id == id { return control }
+    return nil
+  }
+  /// True when both show the same controls under the same ids, whatever text or values changed.
+  func hasSameControls(as other: ScreenState) -> Bool {
+    guard app == other.app, window == other.window else { return false }
+    let (mine, theirs) = (controls, other.controls)
+    return mine.count == theirs.count
+      && zip(mine, theirs).allSatisfy {
+        $0.id == $1.id && $0.kind == $1.kind && $0.label == $1.label && $0.isSecure == $1.isSecure
+      }
+  }
 
   static let maxCharacters = 18_000
 
   /// The screen as the model reads it. Values of secure fields never appear.
+  ///
+  /// A page that fits is given whole. Of a longer one, what is in view comes first, and scrolling
+  /// moves on from there. Written in one pass that stops at the limit: long pages have thousands of
+  /// lines, and only the first few hundred are ever sent.
   public var rendered: String {
-    // A page that fits is given whole. Of a longer one, what is in view comes first, and scrolling
-    // moves on from there.
-    let rows = Self.rows(lines)
-    if rows.reduce(0, { $0 + $1.count + 1 }) > Self.maxCharacters, let inView,
-      inView.lowerBound > 0, inView.upperBound <= lines.count
-    {
-      return Self.capped(["(more above, scroll up to see it)"] + Self.rows(Array(lines[inView.lowerBound...])))
+    var page = Page()
+    write(lines[...], to: &page)
+    if page.isOver, let inView, inView.lowerBound > 0, inView.upperBound <= lines.count {
+      page = Page()
+      _ = page.add("(more above, scroll up to see it)")
+      write(lines[inView.lowerBound...], to: &page)
     }
-    return Self.capped(rows)
+    return page.text.isEmpty ? "(nothing readable)" : page.text
   }
 
-  private static func rows(_ lines: [ScreenLine]) -> [String] {
-    joined(lines).map { line in
-      switch line {
-      case .text(let text): return "- " + clean(text, 300)
-      case .control(let control):
-        var text = "[\(control.id)] \(control.kind.rawValue) \"\(clean(control.label, 100))\""
-        if control.isAddressBar { text += " (address bar)" }
-        if control.isSearch { text += " (search field)" }
-        if control.isSecure {
-          text += " (password, off limits)"
-        } else if !control.value.isEmpty {
-          text += " = \"\(clean(control.value, 120))\""
-        }
-        return text
+  /// Rows up to the limit, counted as they are added.
+  private struct Page {
+    var text = ""
+    var count = 0
+    /// The rows with their line ends are more than fit.
+    var isOver = false
+    private var isFull = false
+    init() { text.reserveCapacity(4096) }
+    /// False once nothing more fits.
+    mutating func add(_ row: String) -> Bool {
+      guard !isFull else { return false }
+      let length = ScreenState.length(row)
+      if count + length + 1 > ScreenState.maxCharacters { isOver = true }
+      guard count + length <= ScreenState.maxCharacters else {
+        text += "(more below, scroll to see it)\n"
+        isFull = true
+        return false
       }
+      text += row
+      text += "\n"
+      count += length + 1
+      return true
     }
   }
 
-  private static func capped(_ rows: [String]) -> String {
-    var output = ""
-    for row in rows {
-      if output.count + row.count > maxCharacters {
-        output += "(more below, scroll to see it)\n"
-        break
-      }
-      output += row + "\n"
+  private func write(_ lines: ArraySlice<ScreenLine>, to page: inout Page) {
+    // Pages split a sentence into many pieces; neighbors become one line again.
+    var text: String?
+    var length = 0
+    func flush() -> Bool {
+      guard let whole = text else { return true }
+      text = nil
+      return page.add("- " + Self.clean(whole, 300))
     }
-    return output.isEmpty ? "(nothing readable)" : output
-  }
-
-  /// Pages split a sentence into many pieces; neighbors become one line again.
-  static func joined(_ lines: [ScreenLine]) -> [ScreenLine] {
-    var result: [ScreenLine] = []
     for line in lines {
-      if case .text(let next) = line, case .text(let previous)? = result.last,
-        previous.count + next.count < 280
-      {
-        result[result.count - 1] = .text(previous + " " + next)
-      } else {
-        result.append(line)
+      switch line {
+      case .text(let next):
+        let more = Self.length(next)
+        if let previous = text, length + more < 280 {
+          text = previous + " " + next
+          length = Self.length(text!)
+        } else {
+          guard flush() else { return }
+          text = next
+          length = more
+        }
+      case .control(let control):
+        guard flush(), page.add(Self.row(control)) else { return }
       }
     }
-    return result
+    _ = flush()
   }
 
+  private static func row(_ control: ScreenControl) -> String {
+    var text = "[\(control.id)] \(control.kind.rawValue) \"\(clean(control.label, 100))\""
+    if control.isAddressBar { text += " (address bar)" }
+    if control.isSearch { text += " (search field)" }
+    if control.isSecure {
+      text += " (password, off limits)"
+    } else if !control.value.isEmpty {
+      text += " = \"\(clean(control.value, 120))\""
+    }
+    return text
+  }
+
+  /// `text.count`, without looking for grapheme clusters where there can be none.
+  static func length(_ text: String) -> Int {
+    var text = text
+    let bytes: Int? = text.withUTF8 { bytes in
+      // Of plain characters only a carriage return joins the next one.
+      bytes.allSatisfy { $0 < 0x80 && $0 != 0x0D } ? bytes.count : nil
+    }
+    return bytes ?? text.count
+  }
+
+  /// One line without control characters or quotes, and at most `limit` characters long.
   static func clean(_ text: String, _ limit: Int) -> String {
-    let flat = text.unicodeScalars
-      .map { CharacterSet.controlCharacters.contains($0) || $0 == "\"" ? " " : String($0) }
-      .joined()
-      .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-    return flat.count > limit ? String(flat.prefix(limit - 1)) + "…" : flat
+    var text = text
+    // Most text is plain ASCII, where a byte is a character.
+    let plain: String? = text.withUTF8 { bytes in
+      var line: [UInt8] = []
+      line.reserveCapacity(min(bytes.count, limit + 2))
+      var hasGap = false
+      for byte in bytes {
+        guard byte < 0x80 else { return nil }
+        if byte <= 0x20 || byte == 0x7F || byte == 0x22 {
+          hasGap = !line.isEmpty
+          continue
+        }
+        if hasGap { line.append(0x20) }
+        hasGap = false
+        line.append(byte)
+        // What follows may still not be ASCII, but it is cut off either way.
+        if line.count > limit { return String(decoding: line.prefix(limit - 1), as: UTF8.self) + "…" }
+      }
+      return String(decoding: line, as: UTF8.self)
+    }
+    if let plain { return plain }
+    var flat = String.UnicodeScalarView()
+    for scalar in text.unicodeScalars {
+      let isSpace =
+        scalar.isASCII
+        ? scalar.value < 0x20 || scalar.value == 0x7F || scalar == "\""
+        : CharacterSet.controlCharacters.contains(scalar)
+      flat.append(isSpace ? " " : scalar)
+    }
+    let line = String(flat).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    return line.count > limit ? String(line.prefix(limit - 1)) + "…" : line
   }
 }
 
@@ -145,6 +217,15 @@ public enum AgentStep: Equatable, Sendable {
   case wait
   case answer(String)
   case ask(String)
+
+  /// Acts on a control or the keyboard, so another such step may follow without a new decision.
+  /// The rest end what one look at the screen is good for.
+  var canFollow: Bool {
+    switch self {
+    case .click, .type, .press: true
+    default: false
+    }
+  }
 
   /// A short line for the card and the model's history, resolved against the screen it was made for.
   public func summary(on screen: ScreenState) -> String {
@@ -181,4 +262,10 @@ public enum AgentStep: Equatable, Sendable {
 /// Chooses the next step from a prompt. Tests use a scripted one.
 public protocol AgentBrain: Sendable {
   func reply(system: String, user: String) async throws -> (String, tokens: Int)
+  /// Called when a task starts, while the screen is read, to open the connection. Sends nothing of
+  /// the task.
+  func prepare() async
+}
+extension AgentBrain {
+  public func prepare() async {}
 }

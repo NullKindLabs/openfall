@@ -14,7 +14,9 @@ public struct SpeechSegmenter: Sendable {
   static let runUp = 25  // 500 ms, so that the first word is whole
   static let longest = 1500  // 30 s
 
-  private let quietFrames: Int
+  /// The quiet that ends a phrase, in seconds. May change while someone speaks.
+  public var pause: Double
+  private var quietFrames: Int { max(5, Int(pause / 0.02)) }
   private var pending: [Float] = []
   private var before: [[Float]] = []
   private var speech: [Float] = []
@@ -26,8 +28,7 @@ public struct SpeechSegmenter: Sendable {
   /// 0 to 1, for a level display.
   public private(set) var level: Float = 0
 
-  /// `pause` is the quiet that ends a phrase, in seconds.
-  public init(pause: Double = 0.8) { quietFrames = max(5, Int(pause / 0.02)) }
+  public init(pause: Double = 0.8) { self.pause = pause }
 
   public mutating func process(_ samples: [Float]) -> [Event] {
     pending += samples
@@ -42,7 +43,9 @@ public struct SpeechSegmenter: Sendable {
   }
 
   private mutating func step(_ frame: [Float]) -> Event? {
-    let power = frame.reduce(Float(0)) { $0 + ($1.isFinite ? $1 * $1 : 0) } / Float(frame.count)
+    var power: Float = 0
+    for sample in frame where sample.isFinite { power += sample * sample }
+    power /= Float(frame.count)
     let loudness = max(-90, 10 * log10(power + 1e-10))
     level = min(1, max(0, (loudness + 60) / 45))
     let isLoud = loudness > max(noise + 10, -50)
@@ -141,6 +144,17 @@ public enum BarRoute: Equatable, Sendable {
     }
   }
 
+  /// How long a spoken request is shown before it starts, so that it can be called off or added to.
+  /// Opening something is easily undone, so it does not wait; a task that acts by itself does.
+  public func delay(isPatient: Bool = false) -> Duration {
+    if isPatient { return .milliseconds(1300) }
+    return switch self {
+    case .open, .result: .zero
+    case .site, .search: .milliseconds(450)
+    case .agent: .milliseconds(650)
+    }
+  }
+
   /// "this page", "here": the user means the app in front.
   public static func meansFrontApp(_ input: String) -> Bool {
     input.lowercased().contains(
@@ -212,6 +226,15 @@ public enum SpokenRequest: Equatable, Sendable {
       "that's all", "that is all", "i'm done", "we're done",
     ]
     return named.contains(words) || (!isAnswer && plain.contains(words))
+  }
+
+  /// "Open Notes" may have started when "and write a poem" follows: then both are one request.
+  public static func joined(_ next: String, to last: String) -> String? {
+    let words = next.trimmingCharacters(in: .whitespacesAndNewlines)
+    let first = words.lowercased().prefix { $0.isLetter }
+    guard ["and", "then", "also"].contains(String(first)), words.count > first.count + 1 else { return nil }
+    let start = last.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".,!?;")))
+    return start + " " + words.prefix(1).lowercased() + words.dropFirst()
   }
 
   /// True when a phrase said after a pause calls the whole request off.

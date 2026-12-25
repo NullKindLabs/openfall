@@ -47,7 +47,7 @@ cp "$root/Package.swift" "$pkg/Package.swift"
 cp -R "$root/Sources" "$pkg/Sources"
 cp -R "$root/Tests" "$pkg/Tests"
 
-python3 - "$pkg/Sources/Openfall/Openfall.swift" <<'PY'
+python3 - "$pkg/Sources/Openfall/Panel.swift" <<'PY'
 from pathlib import Path
 import re
 import sys
