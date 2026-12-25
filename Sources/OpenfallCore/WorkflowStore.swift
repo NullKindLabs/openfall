@@ -20,87 +20,349 @@ public struct SavedWorkflow: Identifiable, Sendable, Equatable {
   }
 }
 
-/// Stores validated workflow definitions in a local atomic JSON file.
+/// Stores validated workflow definitions and quicklinks in a local atomic JSON file.
+///
+/// The legacy `load()`, `save(name:target:plan:)` and `delete(id:)` API is preserved for existing
+/// callers. New automation uses `loadLibrary()`, `save(_:)`, quicklink and share methods. Files are
+/// upgraded from the legacy array format on the next write; legacy arrays remain readable.
 public struct WorkflowStore: Sendable {
   private let file: URL
 
-  private static let supportedApps: Set<String> = [
+  static let supportedApps: Set<String> = [
     "Safari", "Finder", "Notes", "Calculator", "TextEdit",
   ]
-  private static let supportedShortcuts: Set<String> = ["newTab", "find", "reload"]
-  private static let supportedScrolls: Set<String> = ["up", "down"]
-  private static let bidiControls: Set<UInt32> = [
-    0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067,
-    0x2068, 0x2069,
-  ]
+  static let supportedShortcuts: Set<String> = ["newTab", "find", "reload"]
+  static let supportedScrolls: Set<String> = ["up", "down"]
 
   public init(file: URL) {
     self.file = file
   }
 
   public func load() throws -> [SavedWorkflow] {
+    let library = try loadLibrary()
+    return library.workflows.compactMap { Self.savedWorkflow(from: $0) }
+  }
+
+  /// Adds a legacy sequence workflow. New code may prefer `save(_:)` with a `WorkflowDefinition`.
+  public func save(name: String, target: String, plan: SequencePlan) throws {
+    guard plan.index == 0 else {
+      throw Problem("Only fresh workflows can be saved.")
+    }
+    let validatedName = try WorkflowValidation.workflowName(name)
+    guard Self.supportedApps.contains(target) else {
+      throw Problem("Unsupported workflow target.")
+    }
+    let validatedPlan = try Self.legacyValidatedPlan(steps: plan.steps, target: target)
+    let actions = try Self.legacyActions(from: validatedPlan.steps)
+
+    var library = try loadLibrary()
+    let newKey = WorkflowValidation.nameKey(validatedName)
+    guard !library.workflows.contains(where: {
+      WorkflowValidation.nameKey($0.name) == newKey
+    }) else {
+      throw Problem("A workflow with that name already exists.")
+    }
+
+    let existingIDs = Set(library.workflows.map(\.id))
+    var id = UUID()
+    while existingIDs.contains(id) {
+      id = UUID()
+    }
+    let now = Date()
+    let workflow = try Self.legacyDefinition(
+      id: id, name: validatedName, target: target, actions: actions, createdAt: now, updatedAt: now)
+    library.workflows.append(workflow)
+    try write(library)
+  }
+
+  public func loadLibrary() throws -> WorkflowLibrary {
     try requireLocalFile()
     let manager = FileManager.default
     var isDirectory: ObjCBool = false
     guard manager.fileExists(atPath: file.path, isDirectory: &isDirectory) else {
-      return []
+      return WorkflowLibrary()
     }
     guard !isDirectory.boolValue else {
       throw Problem("Saved workflows file is invalid.")
     }
-
     let data: Data
     do {
       data = try Data(contentsOf: file)
     } catch {
       throw Problem("Could not read saved workflows.")
     }
-
-    let records: [WorkflowDTO]
-    do {
-      records = try JSONDecoder().decode([WorkflowDTO].self, from: data)
-    } catch {
-      throw Problem("Saved workflows file is malformed.")
-    }
-    return try Self.validatedWorkflows(from: records)
+    return try WorkflowCoding.decodeLibrary(data)
   }
 
-  public func save(name: String, target: String, plan: SequencePlan) throws {
-    guard plan.index == 0 else {
-      throw Problem("Only fresh workflows can be saved.")
+  /// Inserts or replaces a workflow after validating the whole resulting library.
+  public func save(_ workflow: WorkflowDefinition) throws {
+    let validated = try workflow.validated()
+    var library = try loadLibrary()
+    if let index = library.workflows.firstIndex(where: { $0.id == validated.id }) {
+      library.workflows[index] = validated
+    } else {
+      library.workflows.append(validated)
     }
-    let validatedName = try Self.validatedName(name)
-    let validatedTarget = try Self.validatedTarget(target)
-    let validatedPlan = try Self.validatedPlan(steps: plan.steps, target: validatedTarget)
-
-    let existing = try load()
-    let newKey = Self.nameKey(validatedName)
-    guard !existing.contains(where: { Self.nameKey($0.name) == newKey }) else {
-      throw Problem("A workflow with that name already exists.")
-    }
-
-    let existingIDs = Set(existing.map(\.id))
-    var id = UUID()
-    while existingIDs.contains(id) {
-      id = UUID()
-    }
-
-    var updated = existing
-    updated.append(
-      SavedWorkflow(
-        id: id, name: validatedName, target: validatedTarget, plan: validatedPlan))
-    try write(updated)
+    try write(library)
   }
 
   public func delete(id: UUID) throws {
-    let existing = try load()
-    guard let position = existing.firstIndex(where: { $0.id == id }) else {
+    try deleteWorkflow(id: id)
+  }
+
+  public func deleteWorkflow(id: UUID) throws {
+    var library = try loadLibrary()
+    guard let position = library.workflows.firstIndex(where: { $0.id == id }) else {
       return
     }
-    var updated = existing
-    updated.remove(at: position)
-    try write(updated)
+    library.workflows.remove(at: position)
+    library.quicklinks.removeAll {
+      if case .workflow(let target) = $0.action { return target == id }
+      return false
+    }
+    try write(library)
   }
+
+  public func saveQuicklink(_ quicklink: Quicklink) throws {
+    let validated = try quicklink.validated()
+    var library = try loadLibrary()
+    if let index = library.quicklinks.firstIndex(where: { $0.id == validated.id }) {
+      library.quicklinks[index] = validated
+    } else {
+      library.quicklinks.append(validated)
+    }
+    try write(library)
+  }
+
+  public func deleteQuicklink(id: UUID) throws {
+    var library = try loadLibrary()
+    guard let position = library.quicklinks.firstIndex(where: { $0.id == id }) else {
+      return
+    }
+    library.quicklinks.remove(at: position)
+    try write(library)
+  }
+
+  public func saveLibrary(_ library: WorkflowLibrary) throws {
+    let validated = try library.validated()
+    try write(validated)
+  }
+
+  /// Reviews an imported workflow. It stays disabled until enabled separately.
+  @discardableResult
+  public func reviewImportedWorkflow(id: UUID, at: Date = Date()) throws -> WorkflowDefinition {
+    var library = try loadLibrary()
+    guard let index = library.workflows.firstIndex(where: { $0.id == id }) else {
+      throw Problem("Workflow not found.")
+    }
+    if library.workflows[index].trust == .untrustedImport {
+      library.workflows[index].trust = .reviewedImport
+      library.workflows[index].isEnabled = false
+      library.workflows[index].updatedAt = at
+      try write(library)
+    }
+    return library.workflows[index]
+  }
+
+  @discardableResult
+  public func setWorkflowEnabled(id: UUID, enabled: Bool, at: Date = Date()) throws
+    -> WorkflowDefinition
+  {
+    var library = try loadLibrary()
+    guard let index = library.workflows.firstIndex(where: { $0.id == id }) else {
+      throw Problem("Workflow not found.")
+    }
+    if enabled, library.workflows[index].trust == .untrustedImport {
+      throw Problem("Review this imported workflow before enabling it.")
+    }
+    library.workflows[index].isEnabled = enabled
+    library.workflows[index].updatedAt = at
+    try write(library)
+    return library.workflows[index]
+  }
+
+  @discardableResult
+  public func reviewImportedQuicklink(id: UUID, at: Date = Date()) throws -> Quicklink {
+    var library = try loadLibrary()
+    guard let index = library.quicklinks.firstIndex(where: { $0.id == id }) else {
+      throw Problem("Quicklink not found.")
+    }
+    if library.quicklinks[index].trust == .untrustedImport {
+      library.quicklinks[index].trust = .reviewedImport
+      library.quicklinks[index].isEnabled = false
+      library.quicklinks[index].updatedAt = at
+      try write(library)
+    }
+    return library.quicklinks[index]
+  }
+
+  @discardableResult
+  public func setQuicklinkEnabled(id: UUID, enabled: Bool, at: Date = Date()) throws -> Quicklink {
+    var library = try loadLibrary()
+    guard let index = library.quicklinks.firstIndex(where: { $0.id == id }) else {
+      throw Problem("Quicklink not found.")
+    }
+    if enabled, library.quicklinks[index].trust == .untrustedImport {
+      throw Problem("Review this imported quicklink before enabling it.")
+    }
+    library.quicklinks[index].isEnabled = enabled
+    library.quicklinks[index].updatedAt = at
+    try write(library)
+    return library.quicklinks[index]
+  }
+
+  /// Exports reviewed/local definitions as a share document. Sensitive parameter defaults are
+  /// stripped; triggers are omitted unless `includeTriggers` is true.
+  public func exportShare(
+    workflowIDs: [UUID]? = nil,
+    includeQuicklinks: Bool = false,
+    includeTriggers: Bool = false,
+    now: Date = Date()
+  ) throws -> Data {
+    let library = try loadLibrary()
+    return try WorkflowShareCodec.export(
+      library: library, workflowIDs: workflowIDs, includeQuicklinks: includeQuicklinks,
+      includeTriggers: includeTriggers, now: now)
+  }
+
+  /// Parses and validates an untrusted share against the current library without writing it.
+  public func importShare(_ data: Data, now: Date = Date()) throws -> WorkflowImportPreview {
+    let preview = try WorkflowShareCodec.decodeImport(data: data, now: now)
+    let current = try loadLibrary()
+    var merged = current
+    merged.workflows += preview.workflows
+    merged.quicklinks += preview.quicklinks
+    _ = try merged.validated()
+    return preview
+  }
+
+  /// Adds a previewed import as untrusted and disabled records. They never run until reviewed and
+  /// explicitly enabled.
+  @discardableResult
+  public func applyImport(_ preview: WorkflowImportPreview, at: Date = Date()) throws
+    -> WorkflowImportResult
+  {
+    var library = try loadLibrary()
+    let workflows = preview.workflows.map { workflow in
+      WorkflowDefinition(
+        id: workflow.id, name: workflow.name, target: workflow.target, actions: workflow.actions,
+        parameters: workflow.parameters, voiceAliases: workflow.voiceAliases,
+        triggers: workflow.triggers, notifications: workflow.notifications, isEnabled: false,
+        trust: .untrustedImport, createdAt: workflow.createdAt, updatedAt: at)
+    }
+    let quicklinks = preview.quicklinks.map { quicklink in
+      Quicklink(
+        id: quicklink.id, name: quicklink.name, phrase: quicklink.phrase, action: quicklink.action,
+        isEnabled: false, trust: .untrustedImport, createdAt: quicklink.createdAt, updatedAt: at)
+    }
+    library.workflows += workflows
+    library.quicklinks += quicklinks
+    let validated = try library.validated()
+    try write(validated)
+    return WorkflowImportResult(
+      workflowIDs: workflows.map(\.id), quicklinkIDs: quicklinks.map(\.id))
+  }
+
+  // MARK: Legacy conversion
+
+  static func legacyDefinition(
+    id: UUID,
+    name: String,
+    target: String,
+    actions: [WorkflowAction],
+    createdAt: Date,
+    updatedAt: Date
+  ) throws -> WorkflowDefinition {
+    let validatedName = try WorkflowValidation.workflowName(name)
+    guard supportedApps.contains(target) else {
+      throw Problem("Unsupported workflow target.")
+    }
+    guard (2...5).contains(actions.count) else {
+      throw Problem("Saved workflow must have 2 to 5 steps.")
+    }
+    let steps = try legacySteps(from: actions)
+    _ = try SequencePlan.validate(steps: steps, target: target)
+    let definition = WorkflowDefinition(
+      id: id, name: validatedName, target: target, actions: actions, parameters: [],
+      voiceAliases: [], triggers: [], notifications: .onFailure, isEnabled: true, trust: .local,
+      createdAt: createdAt, updatedAt: updatedAt)
+    return try definition.validated()
+  }
+
+  private static func legacyValidatedPlan(steps: [Action], target: String) throws -> SequencePlan {
+    let normalized = try steps.map { action -> Action in
+      switch action {
+      case .open(let app):
+        guard supportedApps.contains(app) else {
+          throw Problem("Unsupported app in workflow.")
+        }
+        return .open(app)
+      case .shortcut(let name):
+        guard supportedShortcuts.contains(name) else {
+          throw Problem("Unsupported shortcut in workflow.")
+        }
+        return .shortcut(name)
+      case .scroll(let direction):
+        guard supportedScrolls.contains(direction) else {
+          throw Problem("Unsupported scroll direction in workflow.")
+        }
+        return .scroll(direction)
+      case .search(let query):
+        return .search(try WebSearch.validatedQuery(query))
+      case .click, .done, .ask:
+        throw Problem("Unsupported workflow step.")
+      }
+    }
+    return try SequencePlan.validate(steps: normalized, target: target)
+  }
+
+  private static func legacyActions(from steps: [Action]) throws -> [WorkflowAction] {
+    try steps.map { action in
+      switch action {
+      case .open(let app): return .openApp(app)
+      case .shortcut(let name): return .shortcut(name)
+      case .scroll(let direction): return .scroll(direction)
+      case .search(let query): return .search(query)
+      case .click, .done, .ask: throw Problem("Unsupported workflow step.")
+      }
+    }
+  }
+
+  private static func legacySteps(from actions: [WorkflowAction]) throws -> [Action] {
+    try actions.map { action in
+      switch action {
+      case .openApp(let app):
+        guard supportedApps.contains(app) else {
+          throw Problem("Unsupported app in workflow.")
+        }
+        return .open(app)
+      case .shortcut(let name):
+        guard supportedShortcuts.contains(name) else {
+          throw Problem("Unsupported shortcut in workflow.")
+        }
+        return .shortcut(name)
+      case .scroll(let direction):
+        guard supportedScrolls.contains(direction) else {
+          throw Problem("Unsupported scroll direction in workflow.")
+        }
+        return .scroll(direction)
+      case .search(let query):
+        return .search(try WebSearch.validatedQuery(query))
+      default:
+        throw Problem("Unsupported workflow step.")
+      }
+    }
+  }
+
+  private static func savedWorkflow(from workflow: WorkflowDefinition) -> SavedWorkflow? {
+    guard supportedApps.contains(workflow.target) else { return nil }
+    let steps = try? legacySteps(from: workflow.actions)
+    guard let steps, let plan = try? SequencePlan.validate(steps: steps, target: workflow.target)
+    else { return nil }
+    return SavedWorkflow(id: workflow.id, name: workflow.name, target: workflow.target, plan: plan)
+  }
+
+  // MARK: File IO
 
   private func requireLocalFile() throws {
     guard file.isFileURL else {
@@ -108,32 +370,9 @@ public struct WorkflowStore: Sendable {
     }
   }
 
-  private func write(_ workflows: [SavedWorkflow]) throws {
+  private func write(_ library: WorkflowLibrary) throws {
     try requireLocalFile()
-    let records: [WorkflowDTO]
-    do {
-      records = try workflows.map { workflow in
-        WorkflowDTO(
-          id: workflow.id,
-          name: workflow.name,
-          target: workflow.target,
-          steps: try workflow.plan.steps.map(Self.stepDTO))
-      }
-    } catch let problem as Problem {
-      throw problem
-    } catch {
-      throw Problem("Could not encode workflows.")
-    }
-
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys]
-    let data: Data
-    do {
-      data = try encoder.encode(records)
-    } catch {
-      throw Problem("Could not encode workflows.")
-    }
-
+    let data = try WorkflowCoding.encodeLibrary(library)
     let parent = file.deletingLastPathComponent()
     try Self.createParentIfNeeded(parent)
 
@@ -196,208 +435,5 @@ public struct WorkflowStore: Sendable {
         throw Problem("Could not create workflow folder.")
       }
     }
-  }
-
-  private static func validatedWorkflows(from records: [WorkflowDTO]) throws -> [SavedWorkflow] {
-    var ids = Set<UUID>()
-    var names = Set<String>()
-    var workflows: [SavedWorkflow] = []
-    workflows.reserveCapacity(records.count)
-
-    for record in records {
-      guard ids.insert(record.id).inserted else {
-        throw Problem("Duplicate workflow ID.")
-      }
-      let name = try validatedName(record.name)
-      guard names.insert(nameKey(name)).inserted else {
-        throw Problem("Duplicate workflow name.")
-      }
-      let target = try validatedTarget(record.target)
-      let steps = try record.steps.map { try action(from: $0) }
-      let plan = try validatedPlan(steps: steps, target: target)
-      workflows.append(
-        SavedWorkflow(id: record.id, name: name, target: target, plan: plan))
-    }
-    return workflows
-  }
-
-  private static func validatedName(_ raw: String) throws -> String {
-    for scalar in raw.unicodeScalars {
-      if CharacterSet.controlCharacters.contains(scalar)
-        || CharacterSet.newlines.contains(scalar)
-        || bidiControls.contains(scalar.value)
-      {
-        throw Problem("Workflow name contains unsupported characters.")
-      }
-    }
-    let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !name.isEmpty else {
-      throw Problem("Enter a workflow name.")
-    }
-    guard name.count <= 60 else {
-      throw Problem("Workflow name must be 60 characters or fewer.")
-    }
-    return name
-  }
-
-  private static func nameKey(_ name: String) -> String {
-    name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  }
-
-  private static func validatedTarget(_ target: String) throws -> String {
-    guard supportedApps.contains(target) else {
-      throw Problem("Unsupported workflow target.")
-    }
-    return target
-  }
-
-  private static func validatedPlan(steps: [Action], target: String) throws -> SequencePlan {
-    let normalized = try steps.map { action -> Action in
-      switch action {
-      case .open(let app):
-        guard supportedApps.contains(app) else {
-          throw Problem("Unsupported app in workflow.")
-        }
-        return .open(app)
-      case .shortcut(let name):
-        guard supportedShortcuts.contains(name) else {
-          throw Problem("Unsupported shortcut in workflow.")
-        }
-        return .shortcut(name)
-      case .scroll(let direction):
-        guard supportedScrolls.contains(direction) else {
-          throw Problem("Unsupported scroll direction in workflow.")
-        }
-        return .scroll(direction)
-      case .search(let query):
-        return .search(try WebSearch.validatedQuery(query))
-      case .click, .done, .ask:
-        throw Problem("Unsupported workflow step.")
-      }
-    }
-    return try SequencePlan.validate(steps: normalized, target: target)
-  }
-
-  private static func action(from step: StepDTO) throws -> Action {
-    switch step.action {
-    case "open":
-      return .open(step.value)
-    case "shortcut":
-      return .shortcut(step.value)
-    case "scroll":
-      return .scroll(step.value)
-    case "search":
-      return .search(step.value)
-    default:
-      throw Problem("Unsupported workflow step.")
-    }
-  }
-
-  private static func stepDTO(_ action: Action) throws -> StepDTO {
-    switch action {
-    case .open(let value):
-      return StepDTO(action: "open", value: value)
-    case .shortcut(let value):
-      return StepDTO(action: "shortcut", value: value)
-    case .scroll(let value):
-      return StepDTO(action: "scroll", value: value)
-    case .search(let value):
-      return StepDTO(action: "search", value: value)
-    case .click, .done, .ask:
-      throw Problem("Unsupported workflow step.")
-    }
-  }
-}
-
-private struct StepDTO: Codable {
-  let action: String
-  let value: String
-
-  private enum CodingKeys: String, CodingKey {
-    case action
-    case value
-  }
-
-  init(action: String, value: String) {
-    self.action = action
-    self.value = value
-  }
-
-  init(from decoder: Decoder) throws {
-    let raw = try decoder.container(keyedBy: AnyCodingKey.self)
-    let keys = Set(raw.allKeys.map(\.stringValue))
-    guard keys == ["action", "value"] else {
-      throw DecodingError.dataCorrupted(
-        DecodingError.Context(
-          codingPath: decoder.codingPath, debugDescription: "Invalid workflow step."))
-    }
-    let container = try decoder.container(keyedBy: CodingKeys.self)
-    action = try container.decode(String.self, forKey: .action)
-    value = try container.decode(String.self, forKey: .value)
-  }
-
-  func encode(to encoder: Encoder) throws {
-    var container = encoder.container(keyedBy: CodingKeys.self)
-    try container.encode(action, forKey: .action)
-    try container.encode(value, forKey: .value)
-  }
-}
-
-private struct WorkflowDTO: Codable {
-  let id: UUID
-  let name: String
-  let target: String
-  let steps: [StepDTO]
-
-  private enum CodingKeys: String, CodingKey {
-    case id
-    case name
-    case target
-    case steps
-  }
-
-  init(id: UUID, name: String, target: String, steps: [StepDTO]) {
-    self.id = id
-    self.name = name
-    self.target = target
-    self.steps = steps
-  }
-
-  init(from decoder: Decoder) throws {
-    let raw = try decoder.container(keyedBy: AnyCodingKey.self)
-    let keys = Set(raw.allKeys.map(\.stringValue))
-    guard keys == ["id", "name", "target", "steps"] else {
-      throw DecodingError.dataCorrupted(
-        DecodingError.Context(
-          codingPath: decoder.codingPath, debugDescription: "Invalid workflow record."))
-    }
-    let container = try decoder.container(keyedBy: CodingKeys.self)
-    id = try container.decode(UUID.self, forKey: .id)
-    name = try container.decode(String.self, forKey: .name)
-    target = try container.decode(String.self, forKey: .target)
-    steps = try container.decode([StepDTO].self, forKey: .steps)
-  }
-
-  func encode(to encoder: Encoder) throws {
-    var container = encoder.container(keyedBy: CodingKeys.self)
-    try container.encode(id, forKey: .id)
-    try container.encode(name, forKey: .name)
-    try container.encode(target, forKey: .target)
-    try container.encode(steps, forKey: .steps)
-  }
-}
-
-private struct AnyCodingKey: CodingKey {
-  let stringValue: String
-  let intValue: Int?
-
-  init?(stringValue: String) {
-    self.stringValue = stringValue
-    self.intValue = nil
-  }
-
-  init?(intValue: Int) {
-    self.stringValue = String(intValue)
-    self.intValue = intValue
   }
 }
