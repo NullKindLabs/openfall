@@ -290,7 +290,7 @@ enum ScreenReader {
 /// The real Mac behind the agent loop.
 @MainActor final class DesktopWorld: AgentWorld {
   /// Marks the agent's own events, so that its Escape is not taken for the user's.
-  static let eventTag: Int64 = 0x4F50_454E
+  nonisolated static let eventTag: Int64 = 0x4F50_454E
   /// The app the task works in: the last one opened, or the one in front when it started.
   private var current: NSRunningApplication?
   private var last: ScreenRead?

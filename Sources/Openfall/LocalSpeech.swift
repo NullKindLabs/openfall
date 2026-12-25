@@ -1748,7 +1748,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
 
 @MainActor @Observable final class LocalSpeechService {
   static let shared = LocalSpeechService()
-  static let defaultModelID = "whisper-small-q5_1"
+  nonisolated static let defaultModelID = "whisper-small-q5_1"
   static let languageKey = "windwake.speech.language"
 
   private(set) var readiness: SpeechReadiness
@@ -1901,9 +1901,10 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     let manager = modelManager
     let task = Task<Void, Never> { @MainActor [weak self] in
       do {
-        try await manager.installModel(id: id) { line in
-          Task { @MainActor [weak self] in
-            guard let self, self.installingModelID == id else { return }
+        try await manager.installModel(id: id) { [weak self] line in
+          guard let self else { return }
+          Task { @MainActor in
+            guard self.installingModelID == id else { return }
             self.installProgressText = line
           }
         }
