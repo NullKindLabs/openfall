@@ -35,7 +35,8 @@ struct WorkspaceTests {
     expect(popped.id == first.id)
     let loopID = UUID()
     let adopted = try require(
-      store.adoptRunningTask(queuedTaskID: first.id, loopTaskID: loopID))
+      store.adoptRunningTask(
+        queuedTaskID: first.id, loopTaskID: loopID, startedAt: popped.startedAt ?? Date()))
     expect(adopted.id == loopID)
     expect(adopted.status == .running)
     expect(store.task(id: first.id) == nil)
@@ -95,11 +96,11 @@ struct WorkspaceTests {
         reason: "This may be hard to undo."))
     expect(first.id == duplicate.id)
     expect(live.task(id: loopID)?.status == .pendingApproval)
-    expect(live.pendingApprovals.count == 1)
+    expect(live.state.pendingApprovals.count == 1)
 
     let resolved = try require(live.resolvePendingApproval(taskID: loopID, approved: false))
     expect(resolved.id == first.id)
-    expect(live.pendingApprovals.isEmpty)
+    expect(live.state.pendingApprovals.isEmpty)
     expect(live.task(id: loopID)?.status == .running)
     expect(live.task(id: loopID)?.timeline.map(\.kind).contains(.approvalRequested) == true)
     expect(live.task(id: loopID)?.timeline.map(\.kind).contains(.declined) == true)
@@ -108,7 +109,7 @@ struct WorkspaceTests {
       taskID: loopID, kind: .question, summary: "Answer needed",
       reason: "Where should the files go?")
     live.clearPendingApproval(taskID: loopID)
-    expect(live.pendingApprovals.isEmpty)
+    expect(live.state.pendingApprovals.isEmpty)
     expect(live.task(id: loopID)?.status == .running)
 
     let stopped = try require(
@@ -364,7 +365,8 @@ struct WorkspaceTests {
     _ = store.finishTask(taskID: done.id, status: .completed, resultSummary: "Done")
     store.recordUsage(UsageRecord(provider: .go, modelID: "m", totalTokens: 10))
     store.recordLatency(LatencyRecord(totalDurationMs: 10))
-    store.recordNetwork(NetworkActivityEntry(host: "example.com", purpose: .modelInference))
+    store.recordNetwork(
+      NetworkActivityEntry(host: "example.com", method: "POST", purpose: .modelInference))
     store.addScreenshot(
       ScreenshotHistoryEntry(
         targetAppName: "Notes", width: 10, height: 10, byteCount: 10,
@@ -392,7 +394,8 @@ struct WorkspaceTests {
     // Re-add all categories and wipe everything.
     store.recordUsage(UsageRecord(provider: .go, modelID: "m", totalTokens: 1))
     store.recordLatency(LatencyRecord(totalDurationMs: 1))
-    store.recordNetwork(NetworkActivityEntry(host: "example.com", purpose: .modelInference))
+    store.recordNetwork(
+      NetworkActivityEntry(host: "example.com", method: "POST", purpose: .modelInference))
     store.wipe(.everything)
     expect(store.state.networkActivity.entries.isEmpty)
     expect(store.state.usage.isEmpty)

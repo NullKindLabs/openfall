@@ -425,10 +425,48 @@ public enum DiagnosticExporter {
     else {
       return "{\"schemaVersion\":1,\"notice\":\"\(notice)\"}"
     }
-    var redacted = PrivacyRedactor.redact(raw)
+    /// Applies redaction only inside JSON string literals so encoded numbers and syntax stay intact
+    /// (for example a long decimal fraction matching the payment-card digit pattern).
+    var redacted = redactJSONStrings(raw)
     if !homeDirectory.isEmpty, homeDirectory != "/" {
       redacted = redacted.replacingOccurrences(of: homeDirectory, with: "~")
     }
     return redacted
+  }
+
+  private static func redactJSONStrings(_ raw: String) -> String {
+    var result = ""
+    result.reserveCapacity(raw.count)
+    var literal = ""
+    var inString = false
+    var escaped = false
+    for character in raw {
+      if inString {
+        if escaped {
+          literal.append(character)
+          escaped = false
+        } else if character == "\\" {
+          literal.append(character)
+          escaped = true
+        } else if character == "\"" {
+          result.append(PrivacyRedactor.redact(literal))
+          result.append(character)
+          literal.removeAll(keepingCapacity: true)
+          inString = false
+        } else {
+          literal.append(character)
+        }
+      } else if character == "\"" {
+        result.append(character)
+        literal.removeAll(keepingCapacity: true)
+        inString = true
+      } else {
+        result.append(character)
+      }
+    }
+    if inString {
+      result.append(PrivacyRedactor.redact(literal))
+    }
+    return result
   }
 }

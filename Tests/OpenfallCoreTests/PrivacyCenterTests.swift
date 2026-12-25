@@ -91,7 +91,7 @@ struct PrivacyCenterTests {
     ]
     expect(PrivacyPolicyEngine.permission(forHost: "same.example.com", in: profile) == .block)
     expect(SitePermissionRule.normalize("HTTPS://User@Example.COM:443/path?q=1") == "example.com")
-    expect(AppPermissionRule.normalize("  Brave Browser ".capitalized) == "brave browser")
+    expect(AppPermissionRule(pattern: "  Brave Browser ".capitalized, permission: .allow).pattern == "brave browser")
   }
 
   func readOnlyAndStepGating() throws {
@@ -104,17 +104,17 @@ struct PrivacyCenterTests {
 
     var policy = PrivacyPolicy(readOnlyMode: true)
     expect(policy.isReadOnly)
-    expect(PrivacyPolicyEngine.evaluate(.click(1), on: notes, policy: policy) != .allow)
-    expect(PrivacyPolicyEngine.evaluate(.type(id: 1, text: "x", submit: false), on: notes, policy: policy) != .allow)
-    expect(PrivacyPolicyEngine.evaluate(.press(.enter), on: notes, policy: policy) != .allow)
-    expect(PrivacyPolicyEngine.evaluate(.open("Notes"), on: notes, policy: policy) != .allow)
-    expect(PrivacyPolicyEngine.evaluate(.search("cats"), on: notes, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .click(1), on: notes, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .type(id: 1, text: "x", submit: false), on: notes, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .press(.enter), on: notes, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .open("Notes"), on: notes, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .search("cats"), on: notes, policy: policy) != .allow)
     let url = try require(URL(string: "https://example.com"))
-    expect(PrivacyPolicyEngine.evaluate(.url(url), on: notes, policy: policy) != .allow)
-    expect(PrivacyPolicyEngine.evaluate(.scroll("down"), on: notes, policy: policy) == .allow)
-    expect(PrivacyPolicyEngine.evaluate(.wait, on: notes, policy: policy) == .allow)
-    expect(PrivacyPolicyEngine.evaluate(.answer("Done"), on: notes, policy: policy) == .allow)
-    expect(PrivacyPolicyEngine.evaluate(.ask("Which one?"), on: notes, policy: policy) == .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .url(url), on: notes, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .scroll("down"), on: notes, policy: policy) == .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .wait, on: notes, policy: policy) == .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .answer("Done"), on: notes, policy: policy) == .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .ask("Which one?"), on: notes, policy: policy) == .allow)
 
     // Profile-level read-only app and blocked site.
     var profile = PermissionProfile(name: "Restricted")
@@ -126,21 +126,21 @@ struct PrivacyCenterTests {
     profile.defaultSitePermission = .block
     policy = PrivacyPolicy(profiles: [profile], activeProfileID: profile.id)
     expect(policy.isReadOnly == false)
-    expect(PrivacyPolicyEngine.evaluate(.click(1), on: notes, policy: policy) != .allow)
-    expect(PrivacyPolicyEngine.evaluate(.scroll("down"), on: notes, policy: policy) == .allow)
-    expect(PrivacyPolicyEngine.evaluate(.open("Notes"), on: browser, policy: policy) == .allow)
+    let allowedScreen = ScreenState(app: "Finder", window: "Documents", lines: [])
+    expect(PrivacyPolicyEngine.evaluate(step: .click(1), on: notes, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .scroll("down"), on: notes, policy: policy) == .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .open("Notes"), on: allowedScreen, policy: policy) == .allow)
 
     let blockedURL = try require(URL(string: "https://blocked.example.com/page"))
     let readOnlyURL = try require(URL(string: "https://readonly.example.com/page"))
-    let allowedScreen = ScreenState(app: "Brave Browser", window: "Docs", isBrowser: true, lines: [])
-    expect(PrivacyPolicyEngine.evaluate(.url(blockedURL), on: allowedScreen, policy: policy) != .allow)
-    expect(PrivacyPolicyEngine.evaluate(.url(readOnlyURL), on: allowedScreen, policy: policy) != .allow)
-    expect(PrivacyPolicyEngine.evaluate(.search("cats"), on: allowedScreen, policy: policy) != .allow)
-    expect(PrivacyPolicyEngine.evaluate(.open("Terminal"), on: allowedScreen, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .url(blockedURL), on: allowedScreen, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .url(readOnlyURL), on: allowedScreen, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .search("cats"), on: allowedScreen, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .open("Terminal"), on: allowedScreen, policy: policy) != .allow)
 
     // Private browsing windows are refused by profile + capture policy.
     policy = PrivacyPolicy(profiles: [profile], activeProfileID: profile.id)
-    expect(PrivacyPolicyEngine.evaluate(.scroll("down"), on: browser, policy: policy) != .allow)
+    expect(PrivacyPolicyEngine.evaluate(step: .scroll("down"), on: browser, policy: policy) != .allow)
   }
 
   func privateBrowsingDetection() throws {
@@ -186,7 +186,7 @@ struct PrivacyCenterTests {
       ("Authorization: Bearer abcdefgh12345678", "abcdefgh12345678", .credential),
       ("password=hunter2-secret", "hunter2-secret", .credential),
       ("api_key=sk-abc123456789", "sk-abc123456789", .secret),
-      ("token=eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM", "eyJhbGciOi", .secret),
+      ("token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "eyJhbGciOi", .secret),
       ("-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----", "MIIabc", .privateKey),
       ("contact sam@example.com", "sam@example.com", .email),
       ("ssn 123-45-6789", "123-45-6789", .governmentID),
