@@ -168,6 +168,8 @@ scripts/build-app.sh         # .build/Openfall.app
 scripts/build-dmg.sh         # .build/Openfall-VERSION-arm64.dmg and SHA256SUMS.txt
 ```
 
+Set `VERSION` for a specific release build (`VERSION=0.0.2 scripts/build-app.sh` then `VERSION=0.0.2 scripts/build-dmg.sh`), and set `DIST_DIR=dist` on `build-dmg.sh` to collect the DMG and `SHA256SUMS.txt` there. Pushing a `v*` tag runs `.github/workflows/release.yml` on an Apple silicon macOS runner: it runs the offline checks, builds the arm64 DMG and `SHA256SUMS.txt`, and publishes those assets to a GitHub Release (tags containing `-` are marked prerelease). Manual `workflow_dispatch` runs build and upload the same artifacts with version `0.0.1-dev`, never publish a release, and never require a tag.
+
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers the on-screen checks and the design notes.
 
 ## Limits

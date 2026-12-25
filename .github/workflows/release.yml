@@ -1,0 +1,192 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve version and prerelease
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            version="${REF_NAME#v}"
+          else
+            # Manual builds are artifact-only and never claim a public version.
+            version="0.0.1-dev"
+          fi
+          case "$version" in
+            [0-9]*) ;;
+            *)
+              echo "error: release tag must look like v<version> (got '$REF_NAME')" >&2
+              exit 1
+              ;;
+          esac
+          case "$version" in
+            *[!0-9A-Za-z.+~-]*)
+              echo "error: unsupported characters in version '$version'" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            publish=true
+          else
+            publish=false
+          fi
+          case "$version" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+  macos:
+    name: Offline checks, DMG and SHA256SUMS (Apple silicon)
+    needs: meta
+    # macos-26 is GitHub's arm64 macOS 26 image with the Xcode 26 / Swift 6.2
+    # and macOS 26 SDK needed by Openfall; fail if a runner lacks Apple silicon.
+    runs-on: macos-26
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify Apple silicon runner and show toolchain versions
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "runner architecture: $arch"
+          if [ "$arch" != "arm64" ]; then
+            echo "error: Openfall release builds must run on Apple silicon (got $arch)" >&2
+            exit 1
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Run offline Swift checks
+        run: |
+          set -euo pipefail
+          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY || true
+          swift run OpenfallChecks
+
+      - name: Run offline voice session checks
+        run: ./scripts/check-voice-session.sh
+
+      - name: Build release app, DMG and SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          DIST_DIR: ${{ github.workspace }}/dist
+        run: |
+          set -euo pipefail
+          ./scripts/build-app.sh
+          ./scripts/build-dmg.sh
+
+      - name: Verify DMG and SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          expected="Openfall-${VERSION}-arm64.dmg"
+          test -f "$expected"
+          test -f SHA256SUMS.txt
+          [ "$(wc -l < SHA256SUMS.txt | tr -d ' ')" = "1" ]
+          actual="$(shasum -a 256 "$expected" | awk '{print $1}')"
+          expected_line="$(cat SHA256SUMS.txt)"
+          [ "$expected_line" = "$actual  $expected" ]
+          shasum -a 256 -c SHA256SUMS.txt
+          hdiutil verify "$expected"
+          ls -lh
+
+      - name: Upload unsigned arm64 DMG and SHA256SUMS.txt
+        uses: actions/upload-artifact@v4
+        with:
+          name: openfall-macos
+          path: |
+            dist/Openfall-*-arm64.dmg
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: [meta, macos]
+    if: needs.meta.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: openfall-macos
+          path: dist
+
+      - name: Verify SHA256SUMS.txt and expected release assets
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          expected="Openfall-${VERSION}-arm64.dmg"
+          test -f "$expected"
+          test -f SHA256SUMS.txt
+          [ "$(wc -l < SHA256SUMS.txt | tr -d ' ')" = "1" ]
+          actual="$(sha256sum "$expected" | awk '{print $1}')"
+          expected_line="$(cat SHA256SUMS.txt)"
+          [ "$expected_line" = "$actual  $expected" ]
+          sha256sum -c SHA256SUMS.txt
+          ls -l
+
+      - name: Create GitHub Release (never overwrite an existing release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "error: release $TAG already exists; refusing to overwrite release assets" >&2
+            exit 1
+          fi
+          args=()
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            "dist/Openfall-${VERSION}-arm64.dmg" \
+            dist/SHA256SUMS.txt \
+            --title "Openfall $TAG" \
+            --generate-notes \
+            --verify-tag \
+            "${args[@]}"

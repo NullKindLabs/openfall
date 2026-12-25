@@ -3,6 +3,11 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 
+if [[ "$(uname -s)" != "Darwin" ]]; then
+	echo "error: DMG packaging must run on macOS (got $(uname -s))" >&2
+	exit 1
+fi
+
 build_dir="$root/.build"
 app="$build_dir/Openfall.app"
 exe="$app/Contents/MacOS/Openfall"
@@ -32,13 +37,42 @@ if ! codesign --verify --deep --strict --verbose=2 "$app"; then
 	exit 1
 fi
 
-version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
-if [[ -z "$version" || "$version" == */* ]]; then
-	echo "error: invalid CFBundleShortVersionString in $plist" >&2
+/usr/bin/plutil -lint "$plist" >/dev/null
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" != "app.openfall.desktop" ]]; then
+	echo "error: unexpected CFBundleIdentifier in $plist" >&2
 	exit 1
 fi
 
-out="$build_dir/Openfall-$version-arm64.dmg"
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+if [[ -z "$version" || "$version" == */* || "$version" == *[!0-9A-Za-z.+~-]* ]]; then
+	echo "error: invalid CFBundleShortVersionString in $plist: '$version'" >&2
+	exit 1
+fi
+if [[ -n "${VERSION:-}" ]]; then
+	expected="${VERSION#v}"
+	if [[ "$version" != "$expected" ]]; then
+		echo "error: app version '$version' does not match VERSION '$expected'; rebuild with VERSION='$expected' scripts/build-app.sh" >&2
+		exit 1
+	fi
+fi
+
+archs="$(/usr/bin/lipo -archs "$exe")"
+if [[ "$archs" != "arm64" ]]; then
+	echo "error: expected an arm64-only Openfall executable, got '$archs'" >&2
+	exit 1
+fi
+
+if [[ -n "${DIST_DIR:-}" ]]; then
+	out_dir="$DIST_DIR"
+else
+	out_dir="$build_dir"
+fi
+mkdir -p "$out_dir"
+out_dir="$(cd "$out_dir" && pwd -P)"
+out="$out_dir/Openfall-$version-arm64.dmg"
+sums="$out_dir/SHA256SUMS.txt"
+rm -f "$sums"
+
 tmp_dir=""
 mountpoint=""
 attached=0
@@ -78,6 +112,18 @@ if ! codesign --verify --deep --strict --verbose=2 "$mountpoint/Openfall.app"; t
 	echo "error: code signature verification failed for Openfall.app inside the DMG" >&2
 	exit 1
 fi
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$mountpoint/Openfall.app/Contents/Info.plist")" != "$version" ]]; then
+	echo "error: mounted app version does not match $version" >&2
+	exit 1
+fi
+if ! cmp -s "$exe" "$mountpoint/Openfall.app/Contents/MacOS/Openfall"; then
+	echo "error: mounted app executable differs from $exe" >&2
+	exit 1
+fi
+if ! cmp -s "$plist" "$mountpoint/Openfall.app/Contents/Info.plist"; then
+	echo "error: mounted app Info.plist differs from $plist" >&2
+	exit 1
+fi
 if [[ ! -L "$mountpoint/Applications" ]]; then
 	echo "error: Applications link is missing from the DMG" >&2
 	exit 1
@@ -87,6 +133,11 @@ if [[ "$target" != "/Applications" ]]; then
 	echo "error: Applications link points to '$target', expected '/Applications'" >&2
 	exit 1
 fi
+if ( touch "$mountpoint/.openfall-write-test" ) >/dev/null 2>&1; then
+	rm -f "$mountpoint/.openfall-write-test" 2>/dev/null || true
+	echo "error: read-only DMG mount accepted a write" >&2
+	exit 1
+fi
 
 hdiutil detach "$mountpoint" -quiet
 attached=0
@@ -94,7 +145,7 @@ attached=0
 mv "$tmp_dmg" "$out"
 
 shopt -s nullglob
-for old in "$build_dir"/Openfall-*.dmg; do
+for old in "$out_dir"/Openfall-*.dmg; do
 	if [[ "$old" == "$out" ]]; then
 		continue
 	fi
@@ -106,6 +157,7 @@ rm -rf "$tmp_dir"
 tmp_dir=""
 
 size="$(stat -f %z "$out")"
-(cd "$build_dir" && shasum -a 256 "${out##*/}" > SHA256SUMS.txt)
+(cd "$out_dir" && shasum -a 256 "${out##*/}" > SHA256SUMS.txt)
+(cd "$out_dir" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
 printf 'created %s\nsize %s bytes\n' "$out" "$size"
-cat "$build_dir/SHA256SUMS.txt"
+cat "$sums"

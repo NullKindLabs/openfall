@@ -3,6 +3,23 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 
+# VERSION names the release build (defaults to the current public version).
+version="${VERSION:-0.0.1}"
+version="${version#v}"
+case "$version" in
+	[0-9]*) ;;
+	*)
+		echo "error: VERSION must start with a digit (got '${VERSION:-}')" >&2
+		exit 2
+		;;
+esac
+case "$version" in
+	*[!0-9A-Za-z.+~-]*)
+		echo "error: VERSION contains unsupported characters: '$version'" >&2
+		exit 2
+		;;
+esac
+
 # OPENFALL_CONFIG=debug installs a build with the self-tests, for on-screen checks only.
 config="${OPENFALL_CONFIG:-release}"
 swift build -c "$config" --product Openfall
@@ -73,6 +90,9 @@ cat > "$staged_app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$staged_app/Contents/Info.plist"
+plutil -lint "$staged_app/Contents/Info.plist" >/dev/null
 
 # A fixed identity keeps the Accessibility permission across rebuilds; see scripts/setup-signing.sh.
 identity="$(security find-identity -p codesigning | awk '/"Openfall Local Signing"/ {print $2; exit}')"
