@@ -99,6 +99,39 @@ struct SpeechSettingsSection: View {
     }
 
     Section {
+      let option = service.languageOption
+      Picker(
+        selection: Binding(
+          get: { service.language },
+          set: { service.setLanguage($0) }
+        )
+      ) {
+        ForEach(SpeechLanguageOption.allCases, id: \.rawValue) { choice in
+          Text(choice.displayName).tag(choice.rawValue)
+        }
+      } label: {
+        Text("Spoken language")
+        Text(option.detail)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .disabled(service.isTranscribing)
+      if option.isCodeSwitched {
+        Label(
+          "Hinglish uses the multilingual auto-detect path. Command verbs such as “kholo” and “batao” are mapped locally; dictation keeps the words and script as heard.",
+          systemImage: "character.bubble"
+        )
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+      }
+    } header: {
+      Text("Language")
+    } footer: {
+      Text("Language detection and Hinglish normalization happen on this Mac. Audio never goes to an AI provider.")
+        .foregroundStyle(.secondary)
+    }
+
+    Section {
       if service.catalogModels.isEmpty {
         Text(
           service.isRefreshing
@@ -185,6 +218,8 @@ struct SpeechSettingsSection: View {
     .task {
       await service.refresh()
     }
+
+    VoiceConfigurationSections(service: service)
   }
 }
 

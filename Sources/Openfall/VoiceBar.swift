@@ -8,6 +8,8 @@ struct VoiceBar: View {
   let onRecord: () -> Void
   let onFinish: () -> Void
   let onCancel: () -> Void
+  /// Optional override; by default the bar calls `voice.interruptSpeech()` directly.
+  var onInterruptSpeech: (() -> Void)? = nil
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -16,7 +18,19 @@ struct VoiceBar: View {
 
   var body: some View {
     HStack(spacing: 6) {
-      if isRecording {
+      if voice.isSpeakingResponse {
+        VoiceCircleButton(
+          role: .interrupt,
+          reduceMotion: reduceMotion,
+          enabled: true,
+          help: "Interrupt spoken response",
+          accessibilityLabel: "Stop speaking",
+          accessibilityHint: "Stops the local spoken response immediately.",
+          action: onInterruptSpeech ?? { voice.interruptSpeech() }
+        )
+        .transition(controlTransition)
+        .testButton("Interrupt speech")
+      } else if isRecording {
         VoiceCircleButton(
           role: .finish,
           reduceMotion: reduceMotion,
@@ -59,7 +73,7 @@ struct VoiceBar: View {
           enabled: !busy,
           help: busy ? "Finish the current action first" : "Record voice command",
           accessibilityLabel: "Record voice command",
-          accessibilityHint: "Records up to 30 seconds for local transcription.",
+          accessibilityHint: "Records up to 30 seconds for local transcription. In push-to-talk mode hold the key; in hands-free mode pause to finish.",
           action: onRecord
         )
         .transition(controlTransition)
@@ -75,6 +89,10 @@ struct VoiceBar: View {
       reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.8),
       value: voice.isRecording
     )
+    .animation(
+      reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.8),
+      value: voice.isSpeakingResponse
+    )
   }
 
   private var controlTransition: AnyTransition {
@@ -88,6 +106,7 @@ private struct VoiceCircleButton: View {
     case finish
     case cancelCompact
     case cancelActive
+    case interrupt
   }
 
   let role: Role
@@ -112,6 +131,7 @@ private struct VoiceCircleButton: View {
     case .record: "mic.fill"
     case .finish: "checkmark"
     case .cancelCompact, .cancelActive: "xmark"
+    case .interrupt: "speaker.slash.fill"
     }
   }
 
@@ -121,6 +141,7 @@ private struct VoiceCircleButton: View {
     case .finish: 13
     case .cancelCompact: 9.5
     case .cancelActive: 12.5
+    case .interrupt: 12.5
     }
   }
 
@@ -129,6 +150,7 @@ private struct VoiceCircleButton: View {
     case .record: .semibold
     case .finish, .cancelCompact: .bold
     case .cancelActive: .semibold
+    case .interrupt: .semibold
     }
   }
 
@@ -138,6 +160,7 @@ private struct VoiceCircleButton: View {
     case .finish: Look.onFalls
     case .cancelCompact: hovered ? Look.ink : Look.quiet
     case .cancelActive: hovered ? Look.ink : Look.falls
+    case .interrupt: hovered ? Look.ink : Look.falls
     }
   }
 
@@ -200,6 +223,12 @@ private struct VoiceCircleButton: View {
         .fill(Look.fill.opacity(hovered ? 1.8 : 1.0))
         .overlay {
           Circle().strokeBorder(hovered ? Look.falls.opacity(0.55) : Look.line, lineWidth: 1)
+        }
+    case .interrupt:
+      Circle()
+        .fill(Look.falls.opacity(hovered ? 0.22 : 0.12))
+        .overlay {
+          Circle().strokeBorder(Look.falls.opacity(hovered ? 0.72 : 0.36), lineWidth: 1)
         }
     }
   }
