@@ -8,6 +8,7 @@ public struct ProviderBrain: VisualAgentBrain {
   public let sessionID: UUID
   private let credentialProvider: @Sendable () async throws -> ProviderCredential
   private let transport: any HTTPTransport
+  private let onUsage: (@Sendable (ProviderTokenUsage) -> Void)?
 
   public init(
     selection: ModelSelection,
@@ -18,12 +19,29 @@ public struct ProviderBrain: VisualAgentBrain {
     self.selection = selection
     self.sessionID = sessionID
     self.transport = transport
+    self.onUsage = nil
     self.credentialProvider = credentialProvider
   }
 
-  public func reply(system: String, user: String) async throws -> (String, tokens: Int) {
+  public init(
+    selection: ModelSelection,
+    sessionID: UUID = UUID(),
+    transport: any HTTPTransport = Planner.defaultTransport,
+    onUsage: (@Sendable (ProviderTokenUsage) -> Void)?,
+    credentialProvider: @escaping @Sendable () async throws -> ProviderCredential
+  ) {
+    self.selection = selection
+    self.sessionID = sessionID
+    self.transport = transport
+    self.onUsage = onUsage
+    self.credentialProvider = credentialProvider
+  }
+
+  var reportsOwnUsage: Bool { onUsage != nil }
+
+  public func replyWithUsage(system: String, user: String) async throws -> ProviderInferenceResult {
     let credential = try await credentialProvider()
-    return try await ProviderInference.complete(
+    let result = try await ProviderInference.completeWithUsage(
       system: system,
       user: user,
       credential: credential,
@@ -31,13 +49,20 @@ public struct ProviderBrain: VisualAgentBrain {
       sessionID: sessionID,
       transport: transport
     )
+    onUsage?(result.usage)
+    return result
   }
 
-  public func reply(
+  public func reply(system: String, user: String) async throws -> (String, tokens: Int) {
+    let result = try await replyWithUsage(system: system, user: user)
+    return (result.text, result.tokens)
+  }
+
+  public func replyWithUsage(
     system: String,
     user: String,
     visualFrame: AuthorizedVisualFrame
-  ) async throws -> (String, tokens: Int) {
+  ) async throws -> ProviderInferenceResult {
     try Task.checkCancellation()
     guard visualFrame.account == selection.account,
       visualFrame.provider == selection.provider,
@@ -49,7 +74,7 @@ public struct ProviderBrain: VisualAgentBrain {
     }
     let credential = try await credentialProvider()
     try Task.checkCancellation()
-    return try await ProviderInference.complete(
+    let (text, tokens) = try await ProviderInference.complete(
       system: system,
       user: user,
       visualFrame: visualFrame,
@@ -58,6 +83,20 @@ public struct ProviderBrain: VisualAgentBrain {
       sessionID: sessionID,
       transport: transport
     )
+    let result = ProviderInferenceResult(
+      text: text, usage: ProviderTokenUsage(totalTokens: tokens), provider: selection.provider)
+    onUsage?(result.usage)
+    return result
+  }
+
+  public func reply(
+    system: String,
+    user: String,
+    visualFrame: AuthorizedVisualFrame
+  ) async throws -> (String, tokens: Int) {
+    let result = try await replyWithUsage(
+      system: system, user: user, visualFrame: visualFrame)
+    return (result.text, result.tokens)
   }
 
   public func prepare() async {
@@ -357,6 +396,20 @@ public enum AgentPrompt {
   @ObservationIgnored public var approvals: () -> Approvals = { .all }
   /// Optional screen capture hook. When nil or in Accessibility mode, zero pixel capture runs.
   @ObservationIgnored public var captureHook: (any VisualCaptureHook)?
+  /// Optional privacy/profile/read-only gate evaluated before `AgentPolicy.decide` and before
+  /// reading a screen into a provider prompt.
+  @ObservationIgnored public var privacyEvaluator:
+    ((AgentStep, ScreenState, Set<String>) -> PrivacyStepVerdict)?
+  /// Optional opted-in local memory context. Bounded/redacted by the memory provider.
+  @ObservationIgnored public var memoryContext: ((_ goal: String, _ taskID: UUID) -> String?)?
+  /// Called just before a remote model request with the exact prompt text and visual flag.
+  @ObservationIgnored public var onOutgoingRequest:
+    ((_ system: String, _ user: String, _ hasVisualFrame: Bool) -> Void)?
+  /// Optional preflight gate evaluated before every provider request with estimated tokens.
+  /// Return a reason to refuse sending (egress, permission, or budget policy).
+  @ObservationIgnored public var requestEvaluator: ((_ estimatedTokens: Int) -> String?)?
+  /// Reports exact normalized usage once for each completed provider reply.
+  @ObservationIgnored public var onProviderUsage: ((_ usage: ProviderTokenUsage) -> Void)?
   /// Called when pause, steering, undo or control state changes.
   @ObservationIgnored public var onControlChange: (() -> Void)?
   @ObservationIgnored private var gateWaiters: [CheckedContinuation<Void, Never>] = []
@@ -364,6 +417,11 @@ public enum AgentPrompt {
 
   static let maxSteps = 30
   static let maxFailures = 4
+
+  private struct ProviderRequestRefused: LocalizedError, Sendable {
+    let reason: String
+    var errorDescription: String? { reason }
+  }
 
   /// Called on every change, also when no window is there to notice.
   @ObservationIgnored public var onChange: ((State) -> Void)?
@@ -772,19 +830,31 @@ public enum AgentPrompt {
       var began = clock.now
       if let opening {
         state = .acting
-        log.append(Entry(id: 0, text: "Open \(ScreenState.clean(opening.title, 60))", outcome: .running))
         let nowhere = ScreenState(app: "Desktop", window: "", lines: [])
-        do {
-          try await world.perform(.url(opening.url), on: nowhere)
-          guard isCurrent(run) else { return }
-          log[0].outcome = .done
-          let called = SiteBook.subject(of: goal)?.text ?? opening.title
-          history.append(
-            "Opened \"\(ScreenState.clean(called, 80))\". It is the page in SCREEN now, whatever name it shows there (speech may be misheard). This part is done: go on with the rest of GOAL on this page.")
-        } catch is CancellationError { return } catch {
-          guard isCurrent(run) else { return }
-          log[0].outcome = .failed(error.localizedDescription)
-          history.append("FAILED: opening \(opening.address)")
+        let openingTitle = ScreenState.clean(opening.title, 60)
+        var openingAllowed = true
+        if let privacyEvaluator,
+          case .refuse(let reason) = privacyEvaluator(.url(opening.url), nowhere, granted)
+        {
+          openingAllowed = false
+          log.append(Entry(id: 0, text: "Open \(openingTitle)", outcome: .declined))
+          history.append("Refused by privacy policy: opening \(openingTitle). \(reason)")
+        } else {
+          log.append(Entry(id: 0, text: "Open \(openingTitle)", outcome: .running))
+        }
+        if openingAllowed {
+          do {
+            try await world.perform(.url(opening.url), on: nowhere)
+            guard isCurrent(run) else { return }
+            log[0].outcome = .done
+            let called = SiteBook.subject(of: goal)?.text ?? opening.title
+            history.append(
+              "Opened \"\(ScreenState.clean(called, 80))\". It is the page in SCREEN now, whatever name it shows there (speech may be misheard). This part is done: go on with the rest of GOAL on this page.")
+          } catch is CancellationError { return } catch {
+            guard isCurrent(run) else { return }
+            log[0].outcome = .failed(error.localizedDescription)
+            history.append("FAILED: opening \(opening.address)")
+          }
         }
       }
       await waitIfPaused(run)
@@ -806,14 +876,28 @@ public enum AgentPrompt {
           planned = []
         }
 
-        // Nothing from an app the user has not allowed reaches the model, only its name.
-        let isShown = granted.contains(screen.app) && !AgentPolicy.isBlocked(app: screen.app)
+        // Nothing from an app the user has not allowed, or that privacy policy excludes from
+        // reading, reaches the model; only its name.
+        var privacyBlocksReading = false
+        if granted.contains(screen.app), !AgentPolicy.isBlocked(app: screen.app),
+          let privacyEvaluator,
+          case .refuse = privacyEvaluator(.wait, screen, granted)
+        {
+          privacyBlocksReading = true
+        }
+        let isShown =
+          granted.contains(screen.app) && !AgentPolicy.isBlocked(app: screen.app)
+          && !privacyBlocksReading
+        let hiddenText =
+          privacyBlocksReading
+          ? "(hidden: privacy policy excludes this app or window from reading)"
+          : "(hidden: this app is not part of the task; open the app you need)"
         let visible =
           isShown
           ? screen
           : ScreenState(
             app: screen.app, window: "", isBrowser: screen.isBrowser,
-            lines: [.text("(hidden: this app is not part of the task; open the app you need)")])
+            lines: [.text(hiddenText)])
         let text = isShown ? screenText : visible.rendered
 
         let step: AgentStep
@@ -901,9 +985,23 @@ public enum AgentPrompt {
             if let visualNote, !visualNote.isEmpty {
               turnHistory.append("Observation note: \(visualNote)")
             }
+            var promptNotes = notes
+            if let memory = memoryContext?(goal, taskID) {
+              promptNotes.insert(memory, at: 0)
+            }
             let promptUser = AgentPrompt.user(
-              goal: goal, history: turnHistory, notes: notes, screen: visible, text: text, sites: sites)
-            let (raw, used): (String, Int)
+              goal: goal, history: turnHistory, notes: promptNotes, screen: visible, text: text,
+              sites: sites)
+            if let requestEvaluator {
+              let estimate = max(1, (AgentPrompt.system.count + promptUser.count) / 4)
+              if let refusal = requestEvaluator(estimate) {
+                throw ProviderRequestRefused(reason: refusal)
+              }
+            }
+            let raw: String
+            let used: Int
+            var reportedUsage: ProviderTokenUsage?
+            let providerBrain = brain as? ProviderBrain
             if let candidateFrame = authorizedFrame,
               let visualBrain = brain as? any VisualAgentBrain
             {
@@ -917,29 +1015,73 @@ public enum AgentPrompt {
                 ) ?? true)
               guard isCurrent(run) else { return }
               if stillAllowed {
-                (raw, used) = try await visualBrain.reply(
-                  system: AgentPrompt.system,
-                  user: promptUser,
-                  visualFrame: candidateFrame
-                )
+                onOutgoingRequest?(AgentPrompt.system, promptUser, true)
+                if let providerBrain {
+                  let result = try await providerBrain.replyWithUsage(
+                    system: AgentPrompt.system,
+                    user: promptUser,
+                    visualFrame: candidateFrame
+                  )
+                  raw = result.text
+                  used = result.tokens
+                  reportedUsage = result.usage
+                } else {
+                  let result = try await visualBrain.reply(
+                    system: AgentPrompt.system,
+                    user: promptUser,
+                    visualFrame: candidateFrame
+                  )
+                  raw = result.0
+                  used = result.1
+                }
               } else {
                 var fallbackHistory = history
                 fallbackHistory.append("Observation note: Visual upload cancelled or revoked before sending; continuing with Accessibility only.")
                 let fallbackUser = AgentPrompt.user(
-                  goal: goal, history: fallbackHistory, notes: notes, screen: visible, text: text, sites: sites)
-                (raw, used) = try await brain.reply(
-                  system: AgentPrompt.system,
-                  user: fallbackUser
-                )
+                  goal: goal, history: fallbackHistory, notes: promptNotes, screen: visible,
+                  text: text, sites: sites)
+                onOutgoingRequest?(AgentPrompt.system, fallbackUser, false)
+                if let providerBrain {
+                  let result = try await providerBrain.replyWithUsage(
+                    system: AgentPrompt.system,
+                    user: fallbackUser
+                  )
+                  raw = result.text
+                  used = result.tokens
+                  reportedUsage = result.usage
+                } else {
+                  let result = try await brain.reply(
+                    system: AgentPrompt.system,
+                    user: fallbackUser
+                  )
+                  raw = result.0
+                  used = result.1
+                }
               }
             } else {
-              (raw, used) = try await brain.reply(
-                system: AgentPrompt.system,
-                user: promptUser
-              )
+              onOutgoingRequest?(AgentPrompt.system, promptUser, false)
+              if let providerBrain {
+                let result = try await providerBrain.replyWithUsage(
+                  system: AgentPrompt.system,
+                  user: promptUser
+                )
+                raw = result.text
+                used = result.tokens
+                reportedUsage = result.usage
+              } else {
+                let result = try await brain.reply(
+                  system: AgentPrompt.system,
+                  user: promptUser
+                )
+                raw = result.0
+                used = result.1
+              }
             }
             guard isCurrent(run) else { return }
             tokens += used
+            if providerBrain?.reportsOwnUsage != true {
+              onProviderUsage?(reportedUsage ?? ProviderTokenUsage(totalTokens: used))
+            }
             let parsed = try AgentPrompt.parseAll(raw)
             if let note = parsed.note { notes.append("NOTE: " + note) }
             var candidate = parsed.steps[0]
@@ -1005,6 +1147,18 @@ public enum AgentPrompt {
         let lastTyped = typed
         if step != .wait { typed = nil }
         let approvals = approvals()
+        if let privacyEvaluator {
+          switch privacyEvaluator(judged.0, judged.1, granted) {
+          case .allow:
+            break
+          case .refuse(let reason):
+            failures += 1
+            guard failures < Self.maxFailures else { throw Problem(reason) }
+            history.append("Refused by privacy policy: \(summary). \(reason)")
+            planned = []
+            continue
+          }
+        }
         switch AgentPolicy.decide(
           judged.0, on: judged.1, goal: userWords, granted: granted, known: sites,
           approvals: approvals)

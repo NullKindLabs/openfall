@@ -39,6 +39,8 @@ struct Panel: View {
   @State private var cloudRequestID: UUID?
   @State var voice: VoiceSession
   @State private var voiceToken: UUID?
+  @State private var lastVoiceRequest = false
+  @State private var speakNextAnswer = false
 
   @State var history = [String]()
   @State private var buttons = [(String, AXUIElement)]()
@@ -63,7 +65,10 @@ struct Panel: View {
 
   init(model: AppModel? = nil) {
     self.model = model
-    _voice = State(initialValue: VoiceSession(speech: model?.speech))
+    let session = VoiceSession(speech: model?.speech)
+    VoicePreferencesStore.shared.apply(to: session, speech: model?.speech)
+    session.selectionProvider = { VoiceAccessibility.selectedText() }
+    _voice = State(initialValue: session)
     _bar = State(initialValue: QuickBar(speech: model?.speech))
   }
 
@@ -101,6 +106,7 @@ struct Panel: View {
     guard !busy, !agentActive else { return }
     cancelVoice()
     let request = goal
+    let spokenRequest = lastVoiceRequest
     reset()
     guard let selection = activeProviders.selectionSnapshot() else {
       showSettings = true
@@ -108,6 +114,7 @@ struct Panel: View {
       return
     }
     showSettings = false
+    speakNextAnswer = spokenRequest
     status =
       agent.start(
         goal: request, target: target, selection: selection,
@@ -140,6 +147,20 @@ struct Panel: View {
       .accessibilityLabel("Saved workflows")
       .help("Saved workflows")
       .popover(isPresented: $showWorkflows) { workflowsPopover }
+      Button {
+        if voice.isSpeakingResponse {
+          voice.interruptSpeech()
+        } else {
+          _ = voice.readSelection()
+        }
+      } label: {
+        headerIcon("speaker.wave.2", active: voice.isSpeakingResponse)
+      }
+      .buttonStyle(.plain)
+      .disabled(busy)
+      .opacity(busy ? 0.42 : 1)
+      .accessibilityLabel(voice.isSpeakingResponse ? "Stop speaking" : "Read selection aloud")
+      .help("Read the selected text aloud locally, or stop speaking")
       // With the home window, settings are there.
       if model == nil { Button {
         showWorkflows = false
@@ -205,7 +226,9 @@ struct Panel: View {
           busy: busy,
           onRecord: { startVoice() },
           onFinish: { finishVoice() },
-          onCancel: { cancelVoice() })
+          onCancel: { cancelVoice() },
+          onInterruptSpeech: { voice.interruptSpeech() })
+        dictateButton
         if showsPreview { previewButton }
       }
     }
@@ -275,6 +298,32 @@ struct Panel: View {
     .accessibilityLabel("Target")
     .accessibilityValue(target)
     .help("Target app · \(target)")
+  }
+
+  private var dictateButton: some View {
+    Button {
+      startDictationInFocusedField()
+    } label: {
+      Image(systemName: "text.cursor")
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(Color.white.opacity(0.66))
+        .frame(width: 26, height: 26)
+        .background(
+          Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .overlay {
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .strokeBorder(Palette.border, lineWidth: 0.75)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .disabled(busy || voice.isActive)
+    .opacity(busy || voice.isActive ? 0.42 : 1)
+    .accessibilityLabel("Dictate into focused field")
+    .accessibilityHint("Inserts final, non-sensitive dictated text into the focused text field.")
+    .help("Dictate into the focused non-sensitive text field")
+    .testButton("Dictate")
   }
 
   private var resetButton: some View {
@@ -356,6 +405,23 @@ struct Panel: View {
     .preferredColorScheme(.dark)
   }
 
+  private var panelProviderSummary: String {
+    switch activeProviders.provider {
+    case .go:
+      "Go is designed for coding workflows. Check your plan’s balance fallback setting."
+    case .console:
+      "Console requests use paid credits."
+    case .chatGPT:
+      "Optional ChatGPT plan usage via Sign in with ChatGPT."
+    case .openAI, .anthropic, .gemini, .openRouter, .groq, .mistral, .deepSeek:
+      "\(activeProviders.provider.planLabel) via \(activeProviders.provider.shortName)."
+    case .customEndpoint:
+      "Self-hosted endpoint: HTTPS required, HTTP only on loopback."
+    case .ollama, .lmStudio, .llamaCpp, .mlx, .localOpenAICompatible:
+      "Local loopback provider on this Mac; requests stay on the machine."
+    }
+  }
+
   private var settingsPopover: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 6) {
@@ -390,16 +456,10 @@ struct Panel: View {
         }
         .pickerStyle(.menu)
         .fixedSize()
-        Text(
-          activeProviders.provider == .go
-            ? "Go is designed for coding workflows. Check your plan’s balance fallback setting."
-            : activeProviders.provider == .console
-              ? "Console requests use paid credits."
-              : "Optional ChatGPT plan usage via Sign in with ChatGPT."
-        )
-        .font(.system(size: 11))
-        .foregroundStyle(Palette.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
+        Text(panelProviderSummary)
+          .font(.system(size: 11))
+          .foregroundStyle(Palette.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
         if activeProviders.provider.isOpenCode {
           SecureField(
             "OpenCode key · session only",
@@ -412,8 +472,10 @@ struct Panel: View {
               })
           )
           .textFieldStyle(.roundedBorder)
-        } else {
+        } else if activeProviders.provider == .chatGPT {
           ChatGPTConnectionView(providers: activeProviders)
+        } else {
+          ProviderAccountInlineView(providers: activeProviders)
         }
         HStack(spacing: 8) {
           Text("Model")
@@ -451,7 +513,12 @@ struct Panel: View {
         }
         Toggle(
           "Listen for “Hey Windwake”",
-          isOn: Binding(get: { bar.listensForName }, set: { bar.listensForName = $0 }))
+          isOn: Binding(
+            get: { bar.listensForName },
+            set: { newValue in
+              bar.listensForName = newValue
+              if newValue { model?.prepareVoiceIfNeeded() }
+            }))
           .font(.system(size: 11.5, weight: .medium))
           .help("Keeps the microphone on while Windwake runs")
         Toggle(
@@ -627,6 +694,12 @@ struct Panel: View {
           .padding(.horizontal, 4)
           .frame(maxWidth: .infinity, alignment: .leading)
       AgentCard(loop: agent.loop, observationStatus: { agent.observationStatus })
+      if agent.loop.state.isActive || agent.loop.isPaused || agent.loop.canUndo
+        || agent.numbersVisible || agent.gridVisible || agent.pointerTakenOver
+      {
+        ControlCenterView(agent: agent)
+          .padding(.horizontal, 4)
+      }
       if offerAIPlan {
         HStack(spacing: 10) {
           Image(systemName: "sparkles")
@@ -1118,6 +1191,14 @@ struct Panel: View {
           bar = model.bar
           visited = model.visited
         }
+        agent.confirmPointerAction = { reason in
+          await NextIntegration.confirmPointerAction(reason)
+        }
+        if model == nil {
+          agent.confirmFileDrop = { prompt in
+            await NextIntegration.confirmFileDrop(prompt)
+          }
+        }
         reloadWorkflows()
         if CommandLine.arguments.contains("--sample-calculator") {
           goal = "I need to calculate how much 15% of 8500 is. Open the appropriate application."
@@ -1292,6 +1373,17 @@ struct Panel: View {
         tokens += agent.loop.tokens - agentTokens
         agentTokens = agent.loop.tokens
         status = "Ready"
+      }
+      .onChange(of: agent.loop.state) { _, state in
+        if case .finished(let answer) = state {
+          voice.recordAnswer(answer)
+          if speakNextAnswer {
+            speakNextAnswer = false
+            _ = voice.speak(answer)
+          }
+        } else if case .stopped = state {
+          speakNextAnswer = false
+        }
       }
       .onChange(of: busy) {
         if busy, voiceToken != nil { cancelVoice() }
@@ -1565,8 +1657,31 @@ struct Panel: View {
     }
   #endif
   func startVoice() {
+    voice.interactionMode = .command
+    voice.onDictation = nil
+    voice.dictationContextProvider = nil
+    voice.inputMode = VoicePreferencesStore.shared.inputMode
+    voice.language = (model?.speech ?? .shared).language
     guard let handler = beginVoiceSession() else { return }
     voice.start(onFinal: handler)
+  }
+  func startDictationInFocusedField() {
+    guard !busy, !voice.isActive else { return }
+    invalidateStalePreview()
+    voiceToken = nil
+    voice.onUncertain = nil
+    voice.onSelectOption = nil
+    voice.interactionMode = .dictation
+    voice.automaticPunctuation = true
+    voice.inputMode = VoicePreferencesStore.shared.inputMode
+    voice.dictationContextProvider = { VoiceAccessibility.dictationContext() }
+    voice.onDictation = { [weak self] text, _ in
+      let inserted = VoiceAccessibility.insertDictation(text)
+      if inserted { self?.voiceToken = nil }
+      return inserted
+    }
+    voice.language = (model?.speech ?? .shared).language
+    voice.start { _, _ in }
   }
   func finishVoice() {
     guard voice.isRecording else { return }
@@ -1607,6 +1722,7 @@ struct Panel: View {
       }
       voiceToken = nil
       receiveInput(text, id: id, isFinal: true)
+      lastVoiceRequest = true
     }
   }
   func reset() {
@@ -1623,6 +1739,8 @@ struct Panel: View {
     reviewSelection = nil
     buttons = []
     pid = nil
+    lastVoiceRequest = false
+    speakNextAnswer = false
     status = "Ready"
   }
   private var workflowFileURL: URL {
@@ -2023,7 +2141,7 @@ struct Panel: View {
   }
   private func sendToPlanner() {
     guard !busy, let reviewedContext = context else { return }
-    guard let requestSelection = activeProviders.selectionSnapshot() else {
+    guard let requestSelection = activeProviders.selectionSnapshot(for: .reasoning) else {
       showSettings = true
       status = activeProviders.startBlockerMessage() ?? "Choose a provider and model first."
       return
@@ -2052,6 +2170,10 @@ struct Panel: View {
           sessionID: requestSession)
         guard !Task.isCancelled, cloudRequestID == requestID else { return }
         tokens += result.1 ?? 0
+        if let used = result.1, used > 0 {
+          activeProviders.recordUsage(
+            ProviderTokenUsage(totalTokens: used), model: requestSelection.model)
+        }
         applySuggestion(result.0, selection: requestSelection)
       } catch {
         guard !Task.isCancelled, cloudRequestID == requestID else { return }

@@ -309,6 +309,7 @@ public enum VisualUploadDenial: LocalizedError, Equatable, Sendable {
   case privateBrowsingExcluded(String)
   case sensitiveContentDetected(String)
   case redactionRequired(String)
+  case egressBlocked(String)
 
   public var errorDescription: String? {
     switch self {
@@ -341,6 +342,8 @@ public enum VisualUploadDenial: LocalizedError, Equatable, Sendable {
     case .sensitiveContentDetected(let reason):
       reason
     case .redactionRequired(let reason):
+      reason
+    case .egressBlocked(let reason):
       reason
     }
   }
@@ -429,10 +432,19 @@ public enum VisualUploadGate {
     privacyPolicy: PrivacyPolicy? = nil,
     targetWindowTitle: String? = nil,
     observedText: String? = nil,
-    redaction: ScreenshotRedactionAttestation? = nil
+    redaction: ScreenshotRedactionAttestation? = nil,
+    egressMode: ProviderEgressMode? = nil
   ) -> Result<AuthorizedVisualFrame, VisualUploadDenial> {
     guard policy.mode.usesScreenCapture else {
       return .failure(.accessibilityMode)
+    }
+    if let egressMode, egressMode == .localOnly,
+      !ProviderEndpointResolver.isLocalSelection(selection)
+    {
+      return .failure(
+        .egressBlocked(
+          "Local-only mode blocks visual upload to \(selection.provider.shortName). Use a loopback local vision model."
+        ))
     }
 
     let normalizedMIME = frame.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

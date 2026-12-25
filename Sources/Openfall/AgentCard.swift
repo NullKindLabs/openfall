@@ -29,6 +29,9 @@ struct AgentCard: View {
           AirflowProgressLine(height: 2.5)
         }
         if showsSteps, !loop.log.isEmpty { steps }
+        if loop.state.isActive {
+          ControlAgentActions(loop: loop)
+        }
         detail
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -100,7 +103,10 @@ struct AgentCard: View {
           .help("Stop (Esc)")
           .testButton("Agent Stop")
         } else {
-          if case .finished(let answer) = loop.state { copyButton(answer) }
+          if case .finished(let answer) = loop.state {
+            copyButton(answer)
+            readAloudButton(answer)
+          }
           if case .stopped = loop.state, let onRetry {
             Button("Retry", action: onRetry)
               .buttonStyle(WordButton(isMain: true))
@@ -119,6 +125,10 @@ struct AgentCard: View {
   }
 
   private var statusSubtitle: String {
+    if loop.isPaused {
+      return loop.pauseReason.isEmpty
+        ? "Paused · Nothing new runs until you resume" : loop.pauseReason
+    }
     let liveStatus = observationStatus().trimmingCharacters(in: .whitespacesAndNewlines)
     return switch phase {
     case .idle: ""
@@ -392,6 +402,24 @@ struct AgentCard: View {
     }
     .buttonStyle(WordButton())
     .accessibilityLabel(copied ? "Answer copied" : "Copy answer")
+  }
+
+  private func readAloudButton(_ text: String) -> some View {
+    Button {
+      if SpokenResponse.shared.isSpeaking {
+        SpokenResponse.shared.stop()
+      } else {
+        let language = SpeechLanguageOption.resolve(LocalSpeechService.shared.language)
+          .speechVoiceLanguage
+        _ = SpokenResponse.shared.speak(text, language: language)
+      }
+    } label: {
+      Image(systemName: "speaker.wave.2")
+    }
+    .buttonStyle(SymbolButton())
+    .accessibilityLabel("Read answer aloud or stop speaking")
+    .accessibilityHint("Uses the local system speech synthesizer.")
+    .help("Read answer aloud / stop speaking")
   }
 
   private func long(_ text: String, _ font: Font, limit: CGFloat) -> some View {

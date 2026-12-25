@@ -9,6 +9,8 @@ import SwiftUI
 @MainActor @Observable final class QuickBar {
   private(set) var text = ""
   private(set) var message = ""
+  /// Latest provisional transcript while someone is speaking. Display only: never run or submitted.
+  private(set) var partialText = ""
   private(set) var isListening = false
   /// Off after the user silenced the microphone; on again for each opening.
   @ObservationIgnored private var wantsVoice = true
@@ -19,6 +21,9 @@ import SwiftUI
   private(set) var hotKeyWorks = false
   private(set) var lastRequest = ""
   let mic: MicListener
+  @ObservationIgnored private let speechService: LocalSpeechService
+  /// Whether the most recent request came from speech, so its answer may be spoken locally.
+  @ObservationIgnored private var lastRequestWasSpoken = false
 
   var usesHotKey: Bool { didSet { save("quickBarHotKey", usesHotKey); updateHotKey() } }
   var listensForName: Bool { didSet { save("listenForName", listensForName); updateMic() } }
@@ -34,6 +39,8 @@ import SwiftUI
   @ObservationIgnored var startAgent: ((_ goal: String, _ front: String?) -> String?)?
   @ObservationIgnored var stopAgent: (() -> Void)?
   @ObservationIgnored var isAgentActive: (() -> Bool)?
+  @ObservationIgnored var isAgentPaused: (() -> Bool)?
+  @ObservationIgnored var handleVoiceControl: ((String) -> Void)?
   /// The user's own sites, for requests such as "open my CI dashboard".
   @ObservationIgnored var sites: () -> SiteBook = { SiteBook() }
   /// A request that needed no task, and what came of it.
@@ -71,12 +78,15 @@ import SwiftUI
 
   init(isCheck: Bool = false, speech: LocalSpeechService? = nil) {
     self.isCheck = isCheck
-    self.mic = MicListener(speech: speech)
+    let service = speech ?? .shared
+    self.speechService = service
+    self.mic = MicListener(speech: service)
     let defaults = UserDefaults.standard
     usesHotKey = isCheck ? false : defaults.object(forKey: "quickBarHotKey") as? Bool ?? true
     listensForName = isCheck ? false : defaults.bool(forKey: "listenForName")
     isPatient = isCheck ? false : defaults.bool(forKey: "waitsLonger")
     mic.onText = { [weak self] in self?.heard($0) }
+    mic.onPartial = { [weak self] text in self?.partialText = text }
     mic.onNothing = { [weak self] in self?.heardNothing() }
     mic.onProblem = { [weak self] in
       guard let self else { return }
@@ -87,6 +97,32 @@ import SwiftUI
         self.wantsVoice = false
       }
     }
+  }
+
+  /// Shows a short status in the bar, for control and automation results.
+  func showMessage(_ text: String) {
+    message = text
+  }
+
+  /// Returns whether the current/last request came from speech and clears the flag.
+  func takeSpokenRequestFlag() -> Bool {
+    let wasSpoken = lastRequestWasSpoken
+    lastRequestWasSpoken = false
+    return wasSpoken
+  }
+
+  /// Stops the microphone, timers, and floating panel when Windwake quits.
+  func shutdown() {
+    pauseStart()
+    wantsVoice = false
+    isListening = false
+    isOpen = false
+    isDocked = false
+    partialText = ""
+    message = ""
+    mic.forget()
+    mic.stop()
+    hidePanel()
   }
 
   private func save(_ key: String, _ value: Bool) {
@@ -142,8 +178,10 @@ import SwiftUI
     guard !isOpen else { return }
     isOpen = true
     isDocked = docked
-    text = ""
+    partialText = ""
     message = ""
+    lastRequestWasSpoken = false
+    text = ""
     wasSpoken = false
     wantsVoice = listens
     onOpen?()
@@ -153,7 +191,9 @@ import SwiftUI
     } else {
       show()
     }
-    if isAgentActive?() == true { message = Self.working }
+    if isAgentActive?() == true {
+      message = isAgentPaused?() == true ? "Paused · Resume when you’re ready" : Self.working
+    }
     if listens { listen() }
   }
 
@@ -164,6 +204,7 @@ import SwiftUI
     isOpen = false
     isDocked = false
     message = ""
+    partialText = ""
     text = ""
     lastRequest = ""
     opened = nil
@@ -343,16 +384,20 @@ import SwiftUI
     let needed = listensForName || isListening
     // During a task every phrase stands alone, so that "stop" is heard after other talk.
     let isBusy = isAgentActive?() == true
+    mic.language = speechService.language
+    mic.refreshPerformanceSettings()
     mic.joinsPhrases = isAnswering || (isListening && !isBusy)
     mic.pause = isPatient || isAnswering ? 0.8 : isBusy ? 0.5 : isListening ? 0.35 : 0.8
     if needed, !mic.isOn, !isCheck { mic.start() }
     if !needed, mic.isOn { mic.stop() }
+    if !needed { partialText = "" }
   }
 
   /// Listens until the bar closes, the microphone is switched off, or the user types.
   func listen() {
     isListening = true
     wantsVoice = true
+    partialText = ""
     if !wasSummoned { mic.forget() }
     updateMic()
   }
@@ -366,12 +411,14 @@ import SwiftUI
 
   private func endListening() {
     isListening = false
+    partialText = ""
     mic.forget()
     updateMic()
   }
 
   /// Ready for the next request.
   private func listenAgain() {
+    partialText = ""
     mic.forget()
     if isOpen, wantsVoice { isListening = true }
     updateMic()
@@ -381,9 +428,11 @@ import SwiftUI
   func agentChanged(_ state: AgentLoop.State) {
     let hadQuestion = hasQuestion
     hasQuestion = false
+    partialText = ""
     switch state {
     case .idle: break
-    case .thinking, .acting: message = Self.working
+    case .thinking, .acting:
+      message = isAgentPaused?() == true ? "Paused · Resume when you’re ready" : Self.working
     case .confirming: message = "Needs your approval"
     case .asking(let question):
       hasQuestion = (task?.pendingVisualConsentID == nil)
@@ -404,7 +453,17 @@ import SwiftUI
 
   /// Everything said since the request began, as text.
   func heard(_ spoken: String) {
-    let command = WakePhrase.command(in: spoken)
+    let command = WakePhrase.command(
+      in: spoken, customAliases: WakeAliasStore.shared.enabledAliases)
+    let isListeningInput = isOpen || (listensForName && command != nil)
+    if let handleVoiceControl, isListeningInput || isAgentActive?() == true {
+      let controlText = command ?? spoken
+      if VoiceControlCommand.parse(controlText) != nil {
+        partialText = ""
+        handleVoiceControl(controlText)
+        return
+      }
+    }
     if isOpen, SpokenRequest.closesBar(spoken, isAnswer: hasQuestion)
       || SpokenRequest.closesBar(command ?? "", isAnswer: hasQuestion)
     {
@@ -429,6 +488,8 @@ import SwiftUI
       open()
       wasSummoned = false
     }
+    words = Hinglish.normalizeCommand(words)
+    partialText = ""
     let hadRequest = !text.isEmpty
     pauseStart()
     if hadRequest, SpokenRequest.isTakenBack(words) { return drop("Cancelled. What next?") }
@@ -483,8 +544,9 @@ import SwiftUI
     }
   }
 
-  /// Honest status line under the request input.
+  /// Honest status line under the request input. Provisional text is display only.
   var hint: String {
+    if mic.isSpeaking, !partialText.isEmpty { return partialText }
     if !message.isEmpty, !mic.isSpeaking { return message }
     if isStarting, !mic.isSpeaking { return "Starting shortly. Keep speaking to add more, or press Esc." }
     if mic.isTranscribing, !mic.isSpeaking { return "Transcribing locally on this Mac…" }
@@ -501,6 +563,7 @@ import SwiftUI
     guard value != text else { return }
     text = value
     message = ""
+    partialText = ""
     wasSpoken = false
     opened = nil
     pauseStart()
@@ -510,6 +573,7 @@ import SwiftUI
   func submit() {
     let request = text.trimmingCharacters(in: .whitespacesAndNewlines)
     pauseStart()
+    lastRequestWasSpoken = false
     guard !request.isEmpty, isOpen else { return }
     guard request.count <= 1000 else {
       message = "Please use fewer than 1,000 characters."
@@ -555,6 +619,7 @@ import SwiftUI
         message = problem
         mic.forget()
       } else {
+        lastRequestWasSpoken = wasSpoken
         text = ""
         message = Self.working
         releaseKeyboard()
