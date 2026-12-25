@@ -20,6 +20,8 @@ struct ScreenRead: Sendable {
   var address: URL?
   /// The page shows that something is still on its way.
   var isBusy = false
+  /// Characters of plain text on the page. Menus and links are often there long before the content.
+  var pageText = 0
   /// The controls alone: clocks and live numbers change the text around them forever.
   var shape: [String] { state.controls.map { $0.kind.rawValue + $0.label } }
 }
@@ -109,6 +111,7 @@ enum ScreenReader {
     var isLoaded = true
     var address: URL?
     var isBusy = false
+    var pageText = 0
     guard let window = window(of: pid) else {
       return ScreenRead(
         state: ScreenState(
@@ -189,6 +192,7 @@ enum ScreenReader {
         guard isVisible || page else { return "" }
         let text = string(values[4]).isEmpty ? label : string(values[4])
         add(text)
+        if page { pageText += text.utf8.count }
         if page, isVisible { see() }
         return text
       }
@@ -209,11 +213,13 @@ enum ScreenReader {
         // Links and buttons are named by what is inside them when they have no name.
         if !isText, label.isEmpty {
           let mark = lines.count
+          let before = pageText
           inner = children.prefix(40).map { walk($0, depth: depth + 1, inPage: page) }
             .filter { !$0.isEmpty }.joined(separator: " ")
           // Text inside is the name now, not a line of its own.
           let nested = lines[mark...].filter { if case .control = $0 { true } else { false } }
           lines.replaceSubrange(mark..., with: nested)
+          pageText = before
           label = inner
         }
         let value = isSecure ? "" : (isText || kind == .checkbox || kind == .radio ? string(values[4]) : "")
@@ -243,7 +249,7 @@ enum ScreenReader {
         app: app, window: title, isBrowser: browser, lines: lines,
         inView: inView.map { $0.first..<min($0.last + 1, lines.count) }),
       elements: elements, pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded,
-      address: address, isBusy: isBusy)
+      address: address, isBusy: isBusy, pageText: pageText)
   }
 }
 
@@ -428,9 +434,10 @@ enum ScreenReader {
     return previous.state
   }
 
-  /// True when this is the page that was asked for, with something on it and nothing on its way.
+  /// True when this is the page that was asked for, with something to read on it and nothing on its
+  /// way. A page that fetches its content shows only its menus at first; it gets the full time.
   static func hasArrived(_ read: ScreenRead, at asked: URL, from old: URL?) -> Bool {
-    guard read.isLoaded, !read.isBusy, let address = read.address, read.state.lines.count >= 12 else {
+    guard read.isLoaded, !read.isBusy, let address = read.address, read.pageText >= 200 else {
       return false
     }
     func bare(_ url: URL) -> String {
