@@ -120,7 +120,7 @@ class PortalClient:
         holder: dict[str, Any] = {}
         done = threading.Event()
 
-        def invoke():
+        def invoke(*_args):
             try:
                 holder["value"] = fn()
             except BaseException as exc:  # propagate to caller

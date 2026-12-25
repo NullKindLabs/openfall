@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from windwake_desktop.core.types import AgentKey, AgentStep, ControlKind, Problem
+from windwake_desktop.core.types import AgentKey, AgentStep, ControlKind, Problem, ScreenState
 from windwake_desktop.platform.apps_linux import LinuxAppCatalog, history_candidates
 from windwake_desktop.platform.linux import LinuxDesktopAdapter, session_type
 from windwake_desktop.platform.linux_x11 import X11Input
@@ -99,6 +99,15 @@ def _control(state, label):
     return matches[0]
 
 
+def _wait_state(adapter: LinuxDesktopAdapter, predicate, timeout: float = 3.0) -> ScreenState:
+    deadline = time.monotonic() + timeout
+    state = adapter.observe()
+    while not predicate(state) and time.monotonic() < deadline:
+        time.sleep(0.05)
+        state = adapter.observe()
+    return state
+
+
 def test_capability_report_has_truthful_entries():
     adapter = LinuxDesktopAdapter()
     caps = {cap.id: cap for cap in adapter.capabilities()}
@@ -137,14 +146,16 @@ def test_real_atspi_observe_click_type_checkbox_and_secure_fields(target):
 
         # Real AT-SPI action changes the window's status label.
         adapter.perform(AgentStep.click(button.id), state)
-        time.sleep(0.15)
-        state2 = adapter.observe()
+        state2 = _wait_state(adapter, lambda s: "Status: pressed 1" in s.rendered)
         assert "Status: pressed 1" in state2.rendered
 
         # Direct editing through EditableText, then verify the observed value.
         search2 = _control(state2, "Search")
         adapter.perform(AgentStep.type_into(search2.id, "hello world"), state2)
-        state3 = adapter.observe()
+        state3 = _wait_state(
+            adapter,
+            lambda s: any(c.label == "Search" and c.value == "hello world" for c in s.controls),
+        )
         assert '= "hello world"' in state3.rendered
         assert _control(state3, "Search").value == "hello world"
 
@@ -162,8 +173,7 @@ def test_real_atspi_observe_click_type_checkbox_and_secure_fields(target):
         # A control renamed after the observation is refused, not clicked blindly.
         rename = _control(state5, "Rename Me")
         adapter.perform(AgentStep.click(rename.id), state5)
-        time.sleep(0.15)
-        state6 = adapter.observe()
+        state6 = _wait_state(adapter, lambda s: any(c.label == "Send" for c in s.controls))
         assert _control(state6, "Send").kind == ControlKind.BUTTON
         assert all(c.label != "Press Me" for c in state6.controls)
         old_press_id = next(c.id for c in state5.controls if c.label == "Press Me")
@@ -176,8 +186,7 @@ def test_real_atspi_observe_click_type_checkbox_and_secure_fields(target):
         # A removed control is gone for the next verified attempt.
         remove = _control(state6, "Remove Send")
         adapter.perform(AgentStep.click(remove.id), state6)
-        time.sleep(0.15)
-        state7 = adapter.observe()
+        state7 = _wait_state(adapter, lambda s: all(c.label != "Remove Send" for c in s.controls))
         assert all(c.label != "Remove Send" for c in state7.controls)
         with pytest.raises(Problem) as info:
             adapter.perform(AgentStep.click(remove.id), state6)
@@ -222,7 +231,7 @@ def test_atspi_perform_via_engine_loop(target):
         assert snap.state == "finished", snap
         assert snap.answer == "Pressed the button."
         assert snap.log[0].outcome == "done"
-        state = adapter.observe()
+        state = _wait_state(adapter, lambda s: "Status: pressed 1" in s.rendered)
         assert "Status: pressed 1" in state.rendered
     finally:
         loop.stop()

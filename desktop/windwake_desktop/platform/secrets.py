@@ -41,7 +41,7 @@ class LinuxSecretStore:
             import gi
 
             gi.require_version("Secret", "1")
-            from gi.repository import Secret  # type: ignore
+            from gi.repository import Gio, Secret  # type: ignore
 
             self._secret = Secret
             self._schema = Secret.Schema.new(
@@ -49,11 +49,22 @@ class LinuxSecretStore:
                 Secret.SchemaFlags.NONE,
                 {"provider": Secret.SchemaAttributeType.STRING},
             )
-            service = Secret.Service.get_sync(Secret.ServiceFlags.NONE, None)
+            # Availability must reflect a reachable Secret Service with a
+            # collection, not merely installed libsecret bindings; otherwise
+            # sessions without a keyring daemon offer a store whose first save
+            # fails. Bound the synchronous service lookup with a cancellable.
+            cancellable = Gio.Cancellable()
+            cancel_timer = threading.Timer(1.5, cancellable.cancel)
+            cancel_timer.daemon = True
+            cancel_timer.start()
+            try:
+                service = Secret.Service.get_sync(Secret.ServiceFlags.LOAD_COLLECTIONS, cancellable)
+            finally:
+                cancel_timer.cancel()
             if service is None:
                 return
             collections = service.get_collections()
-            if collections is None:
+            if not collections:
                 return
             self.available = True
         except Exception:

@@ -146,6 +146,10 @@ def is_blocked(app: str) -> bool:
     lower = normalize_app_name(app)
     if lower in BLOCKED_APPS or _strip_exe(lower) in BLOCKED_APPS:
         return True
+    # Match terminal emulator variants regardless of where "terminal" lands in
+    # the visible name (for example "Xfce Terminal"), not only at the prefix.
+    if any(token in lower for token in ("terminal", "windwake", "openfall")):
+        return True
     # Adapter-friendly names such as "Terminal (GNOME)" or "Windwake desktop".
     for blocked in ("terminal", "windwake", "openfall", "powershell", "command prompt"):
         if lower == blocked or lower.startswith(blocked + " ") or lower.startswith(blocked + "("):

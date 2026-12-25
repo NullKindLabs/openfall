@@ -343,11 +343,15 @@ def test_network_error_and_unreachable_local_server():
     port = sock.getsockname()[1]
     sock.close()
     manager = ProviderManager(ProviderSettings(provider_id=LOCAL, endpoints={LOCAL: f"http://127.0.0.1:{port}/v1"}, models={LOCAL: "m"}), env={})
+    # Windows retries the refused loopback SYN for about two seconds before
+    # reporting WSAECONNREFUSED; allow enough time to observe the network error
+    # on every platform instead of misclassifying the deadline as a timeout.
+    reach_timeout = 8.0
     with pytest.raises(ProviderError) as info:
-        manager.refresh_catalog(timeout=1.5)
+        manager.refresh_catalog(timeout=reach_timeout)
     assert info.value.kind == "network"
     with pytest.raises(ProviderError) as info2:
-        complete_chat(manager.resolve_for_task(), "s", "u", timeout=1.5)
+        complete_chat(manager.resolve_for_task(), "s", "u", timeout=reach_timeout)
     assert info2.value.kind == "network"
 
 

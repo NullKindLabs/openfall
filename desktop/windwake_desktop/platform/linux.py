@@ -427,7 +427,9 @@ class LinuxDesktopAdapter(DesktopAdapter):
     @staticmethod
     def _read_text(acc: Any) -> str:
         try:
-            text = Atspi.Text.get_text(acc, 0, -1)
+            # Pass an explicit end offset: GTK 4.14 clamps -1 to 0 instead of
+            # the end of the text, which would make every field look empty.
+            text = Atspi.Text.get_text(acc, 0, 500)
             if isinstance(text, str):
                 return text[:500]
         except Exception:
@@ -1095,7 +1097,7 @@ class LinuxDesktopAdapter(DesktopAdapter):
         if step.kind == "click":
             item, ref, control = self._resolve_target(step.control_id, screen)
             self._press_control(item, ref)
-            time.sleep(0.12)
+            time.sleep(0.2)
             self._status("")
             return
         if step.kind == "type":
