@@ -592,29 +592,35 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
           replayStore.removeEmptySessionDirectory(id: sessionID)
           throw error
         }
-        lock.lock()
-        self.recordingOutput = recording
-        self.replaySessionID = sessionID
-        self.replayVideoURL = output.videoURL
-        self.replayRelativePath = output.relativePath
-        self.recordingStartedAt = Date()
-        lock.unlock()
+        lock.withLock {
+          self.recordingOutput = recording
+          self.replaySessionID = sessionID
+          self.replayVideoURL = output.videoURL
+          self.replayRelativePath = output.relativePath
+          self.recordingStartedAt = Date()
+        }
       }
 
-      lock.lock()
-      if isStopped {
-        let recID = replaySessionID
-        replaySessionID = nil
-        replayVideoURL = nil
-        replayRelativePath = nil
-        recordingStartedAt = nil
-        recordingOutput = nil
-        lock.unlock()
-        if let recID { replayStore.removeEmptySessionDirectory(id: recID) }
+      let startState: (stopped: Bool, replayID: UUID?) = lock.withLock {
+        () -> (stopped: Bool, replayID: UUID?) in
+        if isStopped {
+          let recID = replaySessionID
+          replaySessionID = nil
+          replayVideoURL = nil
+          replayRelativePath = nil
+          recordingStartedAt = nil
+          recordingOutput = nil
+          return (stopped: true, replayID: recID)
+        }
+        self.stream = stream
+        return (stopped: false, replayID: nil)
+      }
+      if startState.stopped {
+        if let recID = startState.replayID {
+          replayStore.removeEmptySessionDirectory(id: recID)
+        }
         throw CancellationError()
       }
-      self.stream = stream
-      lock.unlock()
 
       do {
         try await stream.startCapture()
@@ -623,10 +629,11 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         throw error
       }
 
-      lock.lock()
-      let stoppedDuringStart = isStopped
-      let activeRec = recordingOutput
-      lock.unlock()
+      let startCheck = lock.withLock {
+        (stopped: isStopped, recording: recordingOutput)
+      }
+      let stoppedDuringStart = startCheck.stopped
+      let activeRec = startCheck.recording
       if stoppedDuringStart {
         if let activeRec { try? stream.removeRecordingOutput(activeRec) }
         try? stream.removeStreamOutput(self, type: .screen)
@@ -657,35 +664,37 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
 
     @discardableResult
     func stop(reason: String, abortedForSensitivity: Bool = false) async -> Bool {
-      let activeStream: SCStream?
-      let activeRecording: SCRecordingOutput?
-      lock.lock()
-      guard !isStopped else {
-        lock.unlock()
-        return false
+      let stopState = lock.withLock {
+        () -> (
+          stream: SCStream?, recording: SCRecordingOutput?, monitor: Task<Void, Never>?
+        )? in
+        guard !isStopped else { return nil }
+        isStopped = true
+        frameEpoch &+= 1
+        lastStopReason = reason
+        wasAbortedForSensitivity = abortedForSensitivity
+        let activeStream = stream
+        let activeRecording = recordingOutput
+        stream = nil
+        recordingOutput = nil
+        frameBuffer.clear()
+        let monitor = capMonitorTask
+        capMonitorTask = nil
+        return (
+          stream: activeStream, recording: activeRecording, monitor: monitor
+        )
       }
-      isStopped = true
-      frameEpoch &+= 1
-      lastStopReason = reason
-      wasAbortedForSensitivity = abortedForSensitivity
-      activeStream = stream
-      activeRecording = recordingOutput
-      stream = nil
-      recordingOutput = nil
-      frameBuffer.clear()
-      let monitor = capMonitorTask
-      capMonitorTask = nil
-      lock.unlock()
+      guard let stopState else { return false }
 
-      monitor?.cancel()
+      stopState.monitor?.cancel()
 
-      if let activeStream {
-        if let activeRecording {
+      if let activeStream = stopState.stream {
+        if let activeRecording = stopState.recording {
           try? activeStream.removeRecordingOutput(activeRecording)
         }
         try? activeStream.removeStreamOutput(self, type: .screen)
         try? await activeStream.stopCapture()
-        if activeRecording != nil {
+        if stopState.recording != nil {
           await waitForRecordingFinish(timeout: .seconds(3))
         }
       }
@@ -694,21 +703,18 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
     }
 
     private func waitForRecordingFinish(timeout: Duration) async {
-      let alreadyDone: Bool = {
-        lock.lock()
-        defer { lock.unlock() }
-        return recordingDidFinish
-      }()
+      let alreadyDone = lock.withLock { recordingDidFinish }
       if alreadyDone { return }
       await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-        lock.lock()
-        if recordingDidFinish {
-          lock.unlock()
+        let shouldWait: Bool = lock.withLock {
+          if recordingDidFinish { return false }
+          recordingFinishWaiter = continuation
+          return true
+        }
+        if !shouldWait {
           continuation.resume()
           return
         }
-        recordingFinishWaiter = continuation
-        lock.unlock()
         Task { [weak self] in
           try? await Task.sleep(for: timeout)
           self?.resumeRecordingWaiter()
@@ -733,11 +739,12 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         while !Task.isCancelled {
           try? await Task.sleep(for: .seconds(1))
           guard let self, !Task.isCancelled else { break }
-          let snapshot: (stopped: Bool, startedAt: Date?, videoURL: URL?) = {
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            return (self.isStopped, self.recordingStartedAt, self.replayVideoURL)
-          }()
+          let snapshot: (stopped: Bool, startedAt: Date?, videoURL: URL?) = self.lock.withLock {
+            (
+              stopped: self.isStopped, startedAt: self.recordingStartedAt,
+              videoURL: self.replayVideoURL
+            )
+          }
           if snapshot.stopped { break }
           if self.sensitivityCheck() {
             if await self.stop(

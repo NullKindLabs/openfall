@@ -894,13 +894,13 @@ enum SpeechProcessRunner {
 
     func waitForExit() async -> Int32 {
       await withCheckedContinuation { continuation in
-        lock.lock()
-        if let exitStatus {
-          lock.unlock()
-          continuation.resume(returning: exitStatus)
-        } else {
+        let status: Int32? = lock.withLock { () -> Int32? in
+          if let exitStatus { return exitStatus }
           exitWaiters.append(continuation)
-          lock.unlock()
+          return nil
+        }
+        if let status {
+          continuation.resume(returning: status)
         }
       }
     }
@@ -908,20 +908,17 @@ enum SpeechProcessRunner {
     func waitForOutputDrain(timeoutSeconds: TimeInterval) async -> (
       stdout: Data, stderr: Data, outputLimitExceeded: Bool
     ) {
-      let alreadyDone: Bool = {
-        lock.lock()
-        defer { lock.unlock() }
-        return stdoutDone && stderrDone
-      }()
+      let alreadyDone = lock.withLock { stdoutDone && stderrDone }
       if !alreadyDone {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-          lock.lock()
-          if stdoutDone && stderrDone {
-            lock.unlock()
+          let shouldResume: Bool = lock.withLock {
+            if stdoutDone && stderrDone { return true }
+            drainWaiters.append(continuation)
+            return false
+          }
+          if shouldResume {
             continuation.resume()
           } else {
-            drainWaiters.append(continuation)
-            lock.unlock()
             DispatchQueue.global(qos: .utility).asyncAfter(
               deadline: .now() + timeoutSeconds
             ) { [weak self] in
@@ -930,10 +927,9 @@ enum SpeechProcessRunner {
           }
         }
       }
-      lock.lock()
-      let result = (stdout: stdoutData, stderr: stderrData, outputLimitExceeded: outputLimitExceeded)
-      lock.unlock()
-      return result
+      return lock.withLock { () -> (stdout: Data, stderr: Data, outputLimitExceeded: Bool) in
+        (stdout: stdoutData, stderr: stderrData, outputLimitExceeded: outputLimitExceeded)
+      }
     }
 
     func terminate(immediateKill: Bool = false) {

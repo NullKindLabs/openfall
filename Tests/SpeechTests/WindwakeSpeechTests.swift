@@ -21,42 +21,39 @@ final class MockModelManager: SpeechModelManaging, @unchecked Sendable {
   }
 
   func listModels() async throws -> SpeechCatalogSnapshot {
-    lock.lock()
-    defer { lock.unlock() }
-    return _snapshot
+    lock.withLock { _snapshot }
   }
 
   func installModel(id: String, onProgress: @escaping @Sendable (String) -> Void) async throws {
-    lock.lock()
-    _installRequests.append(id)
-    lock.unlock()
+    lock.withLock { _installRequests.append(id) }
     onProgress("Downloading \(id)…")
   }
 
   func importModel(from fileURL: URL, displayName: String?) async throws {}
   func verifyModel(id: String) async throws -> String { "Verified \(id)" }
   func removeModel(id: String) async throws {
-    lock.lock()
-    let snapshot = _snapshot
-    let remaining = snapshot.installedModels.filter { $0.id != id }
-    let catalog = snapshot.catalogModels.map { model in
-      model.id == id
-        ? SpeechModelDescriptor(
-          id: model.id, displayName: model.displayName, modelVersion: model.modelVersion,
-          source: model.source, languages: model.languages,
-          downloadSizeBytes: model.downloadSizeBytes,
-          requiredStorageBytes: model.requiredStorageBytes,
-          licenseName: model.licenseName, licenseURL: model.licenseURL, sourceURL: model.sourceURL,
-          statusNote: model.statusNote, isDefault: model.isDefault, isInstalled: false,
-          installedAtUnix: nil, verifiedAtUnix: nil, totalSizeBytes: nil,
-          fileSHA256: model.fileSHA256, isCompatible: model.isCompatible, isVerified: false
-        )
-        : model
+    lock.withLock {
+      let snapshot = _snapshot
+      let remaining = snapshot.installedModels.filter { $0.id != id }
+      let catalog = snapshot.catalogModels.map { model in
+        model.id == id
+          ? SpeechModelDescriptor(
+            id: model.id, displayName: model.displayName, modelVersion: model.modelVersion,
+            source: model.source, languages: model.languages,
+            downloadSizeBytes: model.downloadSizeBytes,
+            requiredStorageBytes: model.requiredStorageBytes,
+            licenseName: model.licenseName, licenseURL: model.licenseURL,
+            sourceURL: model.sourceURL,
+            statusNote: model.statusNote, isDefault: model.isDefault, isInstalled: false,
+            installedAtUnix: nil, verifiedAtUnix: nil, totalSizeBytes: nil,
+            fileSHA256: model.fileSHA256, isCompatible: model.isCompatible, isVerified: false
+          )
+          : model
+      }
+      _snapshot = SpeechCatalogSnapshot(
+        catalogModels: catalog, installedModels: remaining, dataRoot: snapshot.dataRoot
+      )
     }
-    _snapshot = SpeechCatalogSnapshot(
-      catalogModels: catalog, installedModels: remaining, dataRoot: snapshot.dataRoot
-    )
-    lock.unlock()
   }
 }
 
