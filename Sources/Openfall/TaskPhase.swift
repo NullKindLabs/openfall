@@ -469,8 +469,10 @@ enum HistoryStatus: Equatable {
     performanceSummary: String? = nil
   ) -> HistoryStatus {
     switch outcome {
-    case .running: .running
-    case .failed: .failed
+    case .running:
+      return .running
+    case .failed:
+      return .failed
     case .done:
       // Local failures were recorded with `.done` by legacy callers; never label a
       // `failed`/`cancelled` performance summary as Completed.
@@ -483,7 +485,11 @@ enum HistoryStatus: Equatable {
       }
       return .completed
     case .stopped:
-      if case .failed = TaskPhase.classifyStopped(result) { .failed } else { .cancelled }
+      if case .failed = TaskPhase.classifyStopped(result) {
+        return .failed
+      } else {
+        return .cancelled
+      }
     }
   }
 

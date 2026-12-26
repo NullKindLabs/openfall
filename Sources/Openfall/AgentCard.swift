@@ -163,47 +163,57 @@ struct AgentCard: View {
 
   private var statusSubtitle: String {
     let live = liveStatus
-    return switch phase {
-    case .idle: ""
-    case .startingMic: "Starting microphone on this Mac"
-    case .typing: "Drafting"
-    case .listening: "Microphone live"
-    case .transcribing: "Local processing on this Mac"
+    switch phase {
+    case .idle:
+      return ""
+    case .startingMic:
+      return "Starting microphone on this Mac"
+    case .typing:
+      return "Drafting"
+    case .listening:
+      return "Microphone live"
+    case .transcribing:
+      return "Local processing on this Mac"
     case .preparing(_, let prepOrigin):
       if !live.isEmpty {
-        live
+        return live
       } else {
         let origin = prepOrigin == .unknown ? runOrigin : prepOrigin
-        TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
+        return TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
           .statusText
       }
     case .authorizing(let prepOrigin), .awaitingProvider(let prepOrigin):
       if !live.isEmpty {
-        live
+        return live
       } else {
         let origin = prepOrigin == .unknown ? runOrigin : prepOrigin
-        TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
+        return TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
           .statusText
       }
     case .paused(let reason, let waitingForUser):
       if waitingForUser {
-        "Paused until you respond"
+        return "Paused until you respond"
       } else {
-        reason.isEmpty ? "Paused" : "Paused · \(reason)"
+        return reason.isEmpty ? "Paused" : "Paused · \(reason)"
       }
     case .acting(let target, let detail, _):
       if !live.isEmpty {
-        live
+        return live
       } else if let target, !detail.lowercased().contains(target.lowercased()) {
-        "\(target) · \(detail)"
+        return "\(target) · \(detail)"
       } else {
-        detail
+        return detail
       }
-    case .needsApproval: "Paused until you approve or decline"
-    case .needsInput: "Paused until you answer"
-    case .completed: "Result returned"
-    case .cancelled: "No further actions"
-    case .failed: failureDiagnostics?.category.subtitle ?? "Task stopped with an error"
+    case .needsApproval:
+      return "Paused until you approve or decline"
+    case .needsInput:
+      return "Paused until you answer"
+    case .completed:
+      return "Result returned"
+    case .cancelled:
+      return "No further actions"
+    case .failed:
+      return failureDiagnostics?.category.subtitle ?? "Task stopped with an error"
     }
   }
 
