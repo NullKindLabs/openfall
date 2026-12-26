@@ -13,6 +13,8 @@ import SwiftUI
   @ObservationIgnored private weak var origin: NSWindow?
   /// Told about every change, after this controller.
   @ObservationIgnored var onChange: ((AgentLoop.State) -> Void)?
+  /// Told about session-level changes (steering, pause/resume, plan discard, dedupe, state).
+  @ObservationIgnored var onSessionChange: ((AgentSessionSnapshot) -> Void)?
   /// Told about truthful observation status updates from `DesktopWorld.onStatus`.
   @ObservationIgnored var onObservationStatus: ((String) -> Void)?
   /// Live observation status emitted by `DesktopWorld.onStatus` (empty when idle).
@@ -22,11 +24,16 @@ import SwiftUI
   /// Currently active run's immutable model selection and account, for disconnect cancellation.
   @ObservationIgnored private(set) var activeSelection: ModelSelection?
   var activeAccount: ProviderAccountRef? { activeSelection?.account }
+  /// Coherent read-only snapshot of the underlying agent session for QuickBar/AppModel wiring.
+  var sessionSnapshot: AgentSessionSnapshot { loop.sessionSnapshot }
+  var isActive: Bool { loop.state.isActive }
+  var isPaused: Bool { loop.isPaused }
 
   init() {
     loop = AgentLoop(world: world)
     loop.captureHook = capture
     loop.onChange = { [weak self] in self?.changed($0) }
+    loop.onSessionChange = { [weak self] in self?.onSessionChange?($0) }
     capture.onConsentDismissed = { [weak self] requestID in
       _ = self?.loop.resolveVisualConsent(id: requestID, approved: false)
     }
@@ -48,7 +55,10 @@ import SwiftUI
     }
   }
   #if DEBUG
-    init(loop: AgentLoop) { self.loop = loop }
+    init(loop: AgentLoop) {
+      self.loop = loop
+      loop.onSessionChange = { [weak self] in self?.onSessionChange?($0) }
+    }
   #endif
 
   @ObservationIgnored private(set) var panel: NSPanel?
@@ -100,6 +110,98 @@ import SwiftUI
     // A request from the bar is followed in the bar.
     if !fromBar { float() }
     return nil
+  }
+
+  /// Appends a complete follow-up clause to the active session without dropping pending approvals or questions.
+  @discardableResult
+  func appendClause(
+    _ text: String,
+    id: UUID = UUID(),
+    source: AgentInputSource = .typed,
+    requireCompleteClause: Bool? = nil
+  ) -> AgentCommandResult {
+    steer(
+      text,
+      kind: .appendClause,
+      id: id,
+      source: source,
+      requireCompleteClause: requireCompleteClause
+    )
+  }
+
+  /// Applies a mid-task correction: interrupts in-flight planning, drops stale queued steps,
+  /// invalidates any stale unexecuted action confirmation (never visual consent), and re-plans.
+  @discardableResult
+  func correct(
+    _ text: String,
+    id: UUID = UUID(),
+    source: AgentInputSource = .typed,
+    requireCompleteClause: Bool? = nil
+  ) -> AgentCommandResult {
+    steer(
+      text,
+      kind: .correction,
+      id: id,
+      source: source,
+      requireCompleteClause: requireCompleteClause
+    )
+  }
+
+  /// Submits a validated mid-task steering directive to the active session.
+  /// Non-blocked apps explicitly named in `text` are passed through to `AgentLoop`.
+  @discardableResult
+  func steer(
+    _ text: String,
+    kind: AgentSteerKind,
+    id: UUID = UUID(),
+    source: AgentInputSource = .typed,
+    requireCompleteClause: Bool? = nil
+  ) -> AgentCommandResult {
+    let named = AgentPolicy.appsNamed(in: text, installed: Array(Desktop.apps.keys))
+    return loop.steer(
+      text,
+      kind: kind,
+      id: id,
+      source: source,
+      requireCompleteClause: requireCompleteClause,
+      grantedApps: named
+    )
+  }
+
+  /// Pauses the active session at the next safe boundary without discarding pending approvals/questions.
+  @discardableResult
+  func pause(_ reason: String = "Paused by user.") -> Bool {
+    loop.pause(reason)
+  }
+
+  /// Resumes a paused session without auto-approving or discarding pending approvals/questions.
+  @discardableResult
+  func resume() -> Bool {
+    loop.resume()
+  }
+
+  /// Stops the active session immediately and halts screen capture.
+  func stop(_ reason: String = "Stopped.") {
+    capture.emergencyStop(reason: reason)
+    loop.stop(reason)
+  }
+
+  /// Resolves the active action confirmation at most once when `id` matches.
+  @discardableResult
+  func respond(id: UUID, approved: Bool) -> Bool {
+    loop.respond(id: id, approved: approved)
+  }
+
+  /// Answers the active non-visual question at most once when `id` matches.
+  @discardableResult
+  func answer(id: UUID, text: String) -> Bool {
+    loop.answer(id: id, text: text)
+  }
+
+  /// Resolves the active visual consent prompt at most once when `id` matches (or omits `id`).
+  @discardableResult
+  func resolveVisualConsent(id: UUID? = nil, approved: Bool) -> Bool {
+    loop.resolveVisualConsent(id: id, approved: approved)
   }
 
   /// Stops the active task and revokes visual consent for the disconnected account.
