@@ -71,8 +71,7 @@ struct ModelPickerView: View {
             .font(Look.ours(11.5, .medium))
         }
       }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
+      .buttonStyle(WordButton())
       .disabled(providers.isLoadingCatalog || (providers.provider == .chatGPT && providers.activeChatGPTProfile == nil))
       .accessibilityLabel("Refresh model catalog")
     }
@@ -93,8 +92,7 @@ struct ModelPickerView: View {
         providers.keepMissingModelAsCustom()
         onSelected?()
       }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
+      .buttonStyle(WordButton())
     }
     .padding(9)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -137,9 +135,13 @@ struct ModelPickerView: View {
         .accessibilityLabel("Clear search")
       }
     }
-    .padding(.horizontal, 8)
-    .padding(.vertical, 6)
-    .background(Look.fill, in: RoundedRectangle(cornerRadius: 8))
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
+    .background(Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .strokeBorder(Look.line, lineWidth: 0.8)
+    }
   }
 
   @ViewBuilder private var modelList: some View {
@@ -189,7 +191,7 @@ struct ModelPickerView: View {
             .lineLimit(1)
           if model.displayName != model.id {
             Text(model.id)
-              .font(.system(size: 10.5, design: .monospaced))
+              .font(Look.mono(10.5, .regular))
               .foregroundStyle(Look.quiet)
               .lineLimit(1)
           }
@@ -231,12 +233,11 @@ struct ModelPickerView: View {
         HStack(spacing: 8) {
           TextField("Exact provider model ID", text: $providers.customModelInput)
             .textFieldStyle(.roundedBorder)
-            .font(.system(size: 12, design: .monospaced))
+            .font(Look.mono(12, .regular))
             .onSubmit { applyCustom() }
             .accessibilityLabel("Custom model ID")
           Button("Use ID") { applyCustom() }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(WordButton())
             .disabled(providers.customModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         Text("Sent verbatim. Optional reasoning parameters are omitted until verified in a catalog.")
@@ -280,8 +281,7 @@ struct ModelPickerView: View {
           Button("Reset capabilities") {
             providers.clearSelectedModelCapabilityOverride()
           }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
+          .buttonStyle(WordButton())
           .disabled(selected.isCustom)
           Text(
             "Overrides are explicit user attestations, kept locally. Captured images still require active-task visual consent and a verified model."

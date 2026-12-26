@@ -277,7 +277,6 @@ def qss() -> str:
     return f"""
     QWidget {{
         color: {p.ink};
-        font-size: 13px;
         selection-background-color: {p.falls};
         selection-color: {p.on_falls};
     }}
@@ -305,9 +304,10 @@ def qss() -> str:
         padding: 7px 10px;
         color: {p.ink};
     }}
+    QComboBox {{ padding-right: 28px; }}
     QLineEdit:hover, QComboBox:hover {{ border-color: {rgba(p.falls, 0.38)}; }}
     QLineEdit:focus, QComboBox:focus {{ border: 1px solid {p.falls}; background-color: {fill_hover}; }}
-    QLineEdit:disabled, QComboBox:disabled {{ color: {p.quiet}; }}
+    QLineEdit:disabled, QComboBox:disabled {{ color: {rgba(p.quiet, 0.72)}; background-color: {rgba(p.quiet, 0.06)}; }}
     QLineEdit[flat="true"] {{
         background: transparent;
         border: none;
@@ -335,6 +335,7 @@ def qss() -> str:
         color: {p.ink};
         outline: 0;
     }}
+    QListWidget:focus {{ border: 1px solid {p.falls}; }}
     QListWidget::item {{ padding: 6px 8px; border-radius: 7px; }}
     QListWidget::item:selected {{ background-color: {rgba(p.falls, 0.20)}; color: {p.ink}; }}
     QListWidget::item:hover {{ background-color: {fill_hover}; }}
@@ -373,7 +374,7 @@ def qss() -> str:
     QPushButton[wstyle="ghost"]:hover {{ background-color: {fill_hover}; border-color: {rgba(p.falls, 0.38)}; }}
     QPushButton[wstyle="ghost"]:pressed {{ background-color: {fill_strong}; }}
     QPushButton[wstyle="ghost"]:focus {{ border: 1px solid {p.falls}; }}
-    QPushButton[wstyle="ghost"]:disabled {{ color: {p.quiet}; }}
+    QPushButton[wstyle="ghost"]:disabled {{ color: {rgba(p.quiet, 0.65)}; border-color: {rgba(p.ink if not p.is_dark else "#A6D4FF", 0.09)}; }}
 
     QPushButton[wstyle="danger"] {{
         background-color: {rgba(p.danger, 0.10)};
@@ -459,6 +460,10 @@ def apply_app_theme(app: Optional[QApplication] = None) -> None:
         return
     try:
         app.setStyle("Fusion")
+    except Exception:
+        pass
+    try:
+        app.setFont(theme().font(13, 400, "sans"))
     except Exception:
         pass
     try:

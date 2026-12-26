@@ -76,7 +76,7 @@ struct FileDropView: View {
       Rectangle().fill(Look.line).frame(height: 1)
       footer
     }
-    .frame(minWidth: 560, minHeight: 600)
+    .frame(minWidth: 540, idealWidth: 620, minHeight: 540, idealHeight: 620)
     .background { AirflowBackdrop() }
     .tint(Look.falls)
     .onDisappear {
@@ -191,7 +191,7 @@ struct FileDropView: View {
           .disabled(isRunning)
           .accessibilityLabel("Choose source file")
       }
-      Divider().opacity(0.4)
+      Rectangle().fill(Look.line).frame(height: 1)
       HStack(alignment: .top, spacing: 10) {
         VStack(alignment: .leading, spacing: 3) {
           Text("Destination folder")
@@ -225,7 +225,7 @@ struct FileDropView: View {
         captureTitle: "Capture source point (3 s)",
         captureAction: { startCapture(source: true) },
         accessibilityPrefix: "Source")
-      Divider().opacity(0.4)
+      Rectangle().fill(Look.line).frame(height: 1)
       pointerRow(
         title: "Destination point",
         x: $destinationX, y: $destinationY,

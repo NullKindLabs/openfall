@@ -214,12 +214,11 @@ def paint_glyph(painter: QPainter, name: str, rect: QRectF, color: QColor, strok
     elif name == "half":
         arc(12, 12, 7.2, 0, 360)
         path = QPainterPath()
-        pts = _normalized(rect, [(12, 4.8), (12, 19.2)])
         painter.setBrush(color)
         painter.setPen(Qt.PenStyle.NoPen)
-        # Right half disc.
+        # Left half disc matching SF Symbol circle.lefthalf.filled.
         path.moveTo(_normalized(rect, [(12, 4.8)])[0])
-        path.arcTo(QRectF(*_clamp_rect(rect, 4.8, 4.8, 7.2, 7.2)), -90, -180)
+        path.arcTo(QRectF(*_clamp_rect(rect, 4.8, 4.8, 14.4, 14.4)), 90, 180)
         path.closeSubpath()
         painter.drawPath(path)
         painter.setBrush(Qt.BrushStyle.NoBrush)

@@ -36,7 +36,17 @@ from ..core.providers import (
 from ..core.storage import app_data_dir
 from .controller import AppController
 from .theme import rgba, theme
-from .widgets import Card, Divider, PillButton, ToggleSwitch, make_label, set_tone
+from .widgets import AirflowBackdrop, AirflowComboBox, Card, Divider, PillButton, ToggleSwitch, make_label, set_tone
+
+
+class _CurrentPageStack(QStackedWidget):
+    def sizeHint(self) -> QSize:  # noqa: N802
+        widget = self.currentWidget()
+        return widget.sizeHint() if widget is not None else super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        widget = self.currentWidget()
+        return widget.minimumSizeHint() if widget is not None else super().minimumSizeHint()
 
 PAGE_KEYS = ("general", "voice", "ai", "permissions")
 PAGE_TITLES = {"general": "General", "voice": "Voice", "ai": "AI", "permissions": "Permissions"}
@@ -59,15 +69,21 @@ class SettingsDialog(QDialog):
 
         self.setWindowTitle("Windwake Settings")
         self.setModal(False)
-        self.resize(740, 790)
-        self.setMinimumSize(640, 600)
+        self.resize(760, 780)
+        self.setMinimumSize(600, 520)
 
-        outer = QVBoxLayout(self)
+        root_wrap = QVBoxLayout(self)
+        root_wrap.setContentsMargins(0, 0, 0, 0)
+        root_wrap.setSpacing(0)
+        self._backdrop = AirflowBackdrop(self)
+        root_wrap.addWidget(self._backdrop)
+
+        outer = QVBoxLayout(self._backdrop)
         outer.setContentsMargins(22, 18, 22, 18)
         outer.setSpacing(12)
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.addWidget(make_label("Settings", 22, 400, "ink", family="serif"))
+        header.addWidget(make_label("Settings", 20, 600, "ink", family="sans"))
         header.addStretch(1)
         close = PillButton("Done", "ghost")
         close.clicked.connect(self.close)
@@ -97,7 +113,7 @@ class SettingsDialog(QDialog):
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._stack = QStackedWidget()
+        self._stack = _CurrentPageStack()
         self._pages: dict[str, QWidget] = {}
         for key in PAGE_KEYS:
             page_widget = self._build_page(key)
@@ -138,6 +154,7 @@ class SettingsDialog(QDialog):
             key = "general"
         self._page = key
         self._stack.setCurrentWidget(self._pages[key])
+        self._stack.updateGeometry()
         self._scroll.verticalScrollBar().setValue(0)
         for page_key, button in self._page_buttons.items():
             button.set_variant("primary" if page_key == key else "ghost")
@@ -214,7 +231,8 @@ class SettingsDialog(QDialog):
         layout, page = self._page_layout()
 
         card, card_layout = self._section_card("Appearance & motion")
-        self._appearance_combo = QComboBox()
+        self._appearance_combo = AirflowComboBox()
+        self._appearance_combo.setMinimumWidth(124)
         self._appearance_combo.setObjectName("settings_appearance_combo")
         for value, label in (("dark", "Dark"), ("light", "Light"), ("system", "System")):
             self._appearance_combo.addItem(label, value)
@@ -386,7 +404,7 @@ class SettingsDialog(QDialog):
         language_row = QHBoxLayout()
         language_row.setSpacing(8)
         language_row.addWidget(make_label("Language", 12.5, 500, "ink"), 1)
-        self._language_combo = QComboBox()
+        self._language_combo = AirflowComboBox()
         self._language_combo.setObjectName("settings_language_combo")
         for value, label in (
             ("auto", "Auto-detect"),
@@ -578,7 +596,7 @@ class SettingsDialog(QDialog):
         layout, page = self._page_layout()
 
         card, card_layout = self._section_card("Provider")
-        self._provider_combo = QComboBox()
+        self._provider_combo = AirflowComboBox()
         self._provider_combo.setObjectName("settings_provider_combo")
         for descriptor in PROVIDERS:
             prefix = "Local · " if descriptor.kind == "local" else "Cloud · "
@@ -1125,7 +1143,8 @@ class SettingsDialog(QDialog):
         check_row = QHBoxLayout()
         check_row.setContentsMargins(0, 0, 0, 0)
         self._caps_updated_label = make_label("", 11.5, 400, "quiet")
-        check_row.addWidget(self._caps_updated_label, 1)
+        check_row.addWidget(self._caps_updated_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        check_row.addStretch(1)
         check_button = PillButton("Check again", "ghost")
         check_button.setObjectName("settings_check_capabilities")
         check_button.clicked.connect(self._check_capabilities)

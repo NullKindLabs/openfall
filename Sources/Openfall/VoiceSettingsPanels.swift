@@ -51,7 +51,8 @@ struct VoiceConfigurationSections: View {
       Text("Push-to-talk & hands-free")
     } footer: {
       Text("Push-to-talk records only while held. Hands-free ends each phrase after a pause and stops after silence. Neither starts on its own.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
   }
 
@@ -81,6 +82,7 @@ struct VoiceConfigurationSections: View {
               wakeAliases.remove(id: alias.id)
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Remove wake phrase \(alias.phrase)")
           }
         }
       }
@@ -101,7 +103,8 @@ struct VoiceConfigurationSections: View {
       Text("Custom wake phrases")
     } footer: {
       Text("Up to 8 local aliases. Matching checks these first, with an optional “hey/hi/okay” greeting, then falls back to Windwake/Openfall. Matched audio is still transcribed locally; nothing is uploaded.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
   }
 
@@ -145,7 +148,8 @@ struct VoiceConfigurationSections: View {
       Text("Microphone")
     } footer: {
       Text("Windwake never opens the microphone from this screen. The selected input is applied when you start a voice capture.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
     .task {
       await MainActor.run {
@@ -192,7 +196,8 @@ struct VoiceConfigurationSections: View {
       Text("Noise & quiet speech")
     } footer: {
       Text("Partial transcription re-runs the local Afterquill worker on a rolling window while you speak. It is paused automatically by Battery saver on battery or Low Power Mode.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
   }
 
@@ -238,6 +243,7 @@ struct VoiceConfigurationSections: View {
               service.removeDictionaryEntry(id: entry.id)
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Remove dictionary entry \(entry.spoken)")
           }
         }
       }
@@ -266,7 +272,8 @@ struct VoiceConfigurationSections: View {
       Text("Personal dictionary & snippets")
     } footer: {
       Text("Matched only on finished transcripts on this Mac, whole-word and longest phrase first. Snippets expand once (never recursively). Provisional, uncertain, and sensitive-field text is never changed or inserted.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
     .fileImporter(
       isPresented: $showingDictionaryImporter,
@@ -368,7 +375,8 @@ struct VoiceConfigurationSections: View {
       Text("Performance, warm helper & battery")
     } footer: {
       Text("Latency samples stay in memory only. Audio, transcripts, and dictionary entries stay on this Mac with Afterquill; nothing here is uploaded.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
     .task {
       await MainActor.run {

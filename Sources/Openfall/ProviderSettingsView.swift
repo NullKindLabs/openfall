@@ -40,7 +40,7 @@ struct ProviderAccountFields: View {
             text: $providers.endpointInput
           )
           .textFieldStyle(.roundedBorder)
-          .font(.system(size: 12, design: .monospaced))
+          .font(Look.mono(12, .regular))
           Button("Save endpoint") { providers.saveAccountDetails() }
         }
         Text(
@@ -440,10 +440,10 @@ struct ProviderLocalModelsView: View {
         .foregroundStyle(Look.ink)
       TextField("https://huggingface.co/…/resolve/main/model.gguf", text: $downloadURL)
         .textFieldStyle(.roundedBorder)
-        .font(.system(size: 11.5, design: .monospaced))
+        .font(Look.mono(11.5, .regular))
       TextField("Optional SHA-256 checksum", text: $downloadSHA)
         .textFieldStyle(.roundedBorder)
-        .font(.system(size: 11.5, design: .monospaced))
+        .font(Look.mono(11.5, .regular))
       Toggle(
         "Allow a custom HTTPS host for this download",
         isOn: $allowsCustomDownloadHost
@@ -544,7 +544,7 @@ private struct LocalModelRecordRow: View {
       HStack(spacing: 8) {
         TextField("Served model ID (server)", text: $servedID)
           .textFieldStyle(.roundedBorder)
-          .font(.system(size: 11.5, design: .monospaced))
+          .font(Look.mono(11.5, .regular))
           .frame(maxWidth: 230)
         Button("Save ID") { providers.updateLocalModelServedID(record, servedModelID: servedID) }
           .controlSize(.small)

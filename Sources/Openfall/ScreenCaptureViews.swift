@@ -52,7 +52,7 @@ struct CaptureSettingsSection: View {
       } else {
         Text("Accessibility-only is active. No Screen Recording prompt is requested and no screenshots or video are captured.")
           .font(Look.ours(11.5))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(Look.quiet)
       }
 
       if let error = capture.lastError, !error.isEmpty {
@@ -153,7 +153,7 @@ struct CaptureSettingsSection: View {
       VStack(alignment: .leading, spacing: 6) {
         Text("Always excluded: Windwake, terminals, password managers, Keychain Access, System Settings, Script Editor, and Automator.")
           .font(Look.ours(11.5))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(Look.quiet)
         if !capture.availableApps.isEmpty {
           ForEach(capture.availableApps) { app in
             Toggle(
@@ -168,7 +168,7 @@ struct CaptureSettingsSection: View {
         } else {
           Text("Refresh targets after granting Screen Recording to exclude additional apps or windows.")
             .font(Look.ours(11))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Look.quiet)
         }
       }
       .padding(.vertical, 4)
@@ -296,7 +296,7 @@ struct CaptureSettingsSection: View {
         }
         Text("Full permission profiles, redaction regions, outgoing data preview, network log, retention, and wipe are in Privacy settings.")
           .font(Look.ours(11))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(Look.quiet)
       }
       .padding(.vertical, 4)
     }
@@ -375,6 +375,7 @@ struct VisualConsentSheet: View {
         Button("Close") {
           denyOnce()
         }
+        .buttonStyle(WordButton())
       }
 
       if let frame = capture.pendingPreviewFrame {
@@ -394,14 +395,15 @@ struct VisualConsentSheet: View {
         VStack(alignment: .leading, spacing: 4) {
           Text("Target: \(frame.targetAppName) · \(frame.width)×\(frame.height) · \(frame.sizeLabel)")
             .font(Look.ours(12.5, .medium))
+            .foregroundStyle(Look.ink)
           if let effectiveSelection {
             Text("Destination: \(effectiveSelection.sourceLabel)")
               .font(Look.ours(12))
-              .foregroundStyle(.secondary)
+              .foregroundStyle(Look.quiet)
           }
           Text("Audio is never captured. Only this still frame is sent; replay videos stay local.")
             .font(Look.ours(11.5))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Look.quiet)
         }
       }
 
@@ -436,8 +438,9 @@ struct VisualConsentSheet: View {
       }
     }
     .padding(20)
-    .frame(width: 520)
-    .background(Look.surface)
+    .frame(minWidth: 460, idealWidth: 520)
+    .background { AirflowBackdrop() }
+    .tint(Look.falls)
     .onAppear {
       if boundRequestID == nil {
         boundRequestID = capture.pendingConsentRequestID
@@ -486,9 +489,10 @@ struct ScreenReplayView: View {
         VStack(alignment: .leading, spacing: 2) {
           Text("Local screen replays")
             .font(Look.ours(16, .semibold))
+            .foregroundStyle(Look.ink)
           Text("Stored privately on this Mac · No audio · Never uploaded")
             .font(Look.ours(11.5))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Look.quiet)
         }
         Spacer()
         if !capture.replays.isEmpty {
@@ -497,9 +501,11 @@ struct ScreenReplayView: View {
             player = nil
             capture.deleteAllReplays()
           }
-          .controlSize(.small)
+          .buttonStyle(WordButton(isDestructive: true))
         }
         Button("Done") { dismiss() }
+          .buttonStyle(WordButton(isMain: true))
+          .keyboardShortcut(.cancelAction)
       }
 
       if capture.replays.isEmpty {
@@ -515,12 +521,19 @@ struct ScreenReplayView: View {
             VStack(alignment: .leading, spacing: 2) {
               Text(record.targetLabel)
                 .font(Look.ours(12.5, .medium))
+                .foregroundStyle(Look.ink)
                 .lineLimit(1)
               Text("\(record.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(Int(record.durationSeconds))s · \(record.sizeLabel)")
                 .font(Look.ours(11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Look.quiet)
             }
             .tag(record.id)
+          }
+          .scrollContentBackground(.hidden)
+          .background(Look.surface.opacity(0.68), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+          .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+              .strokeBorder(Look.line, lineWidth: 0.85)
           }
           .frame(width: 230, height: 320)
 
@@ -533,7 +546,7 @@ struct ScreenReplayView: View {
               RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Look.fill)
                 .frame(height: 240)
-                .overlay { Text("Select a recording").foregroundStyle(.secondary) }
+                .overlay { Text("Select a recording").foregroundStyle(Look.quiet) }
             }
 
             if let record = selectedRecord {
@@ -541,9 +554,10 @@ struct ScreenReplayView: View {
                 VStack(alignment: .leading, spacing: 2) {
                   Text("\(record.mode.title) · \(record.sampledFrameCount) sampled · \(record.codec.uppercased())")
                     .font(Look.ours(11.5, .medium))
+                    .foregroundStyle(Look.ink)
                   Text(record.stoppedReason)
                     .font(Look.ours(11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Look.quiet)
                 }
                 Spacer()
                 Button("Reveal") {
@@ -551,13 +565,13 @@ struct ScreenReplayView: View {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                   }
                 }
-                .controlSize(.small)
+                .buttonStyle(WordButton())
                 Button("Delete", role: .destructive) {
                   player?.pause()
                   player = nil
                   capture.deleteReplay(record)
                 }
-                .controlSize(.small)
+                .buttonStyle(WordButton(isDestructive: true))
               }
             }
           }
@@ -566,7 +580,9 @@ struct ScreenReplayView: View {
       }
     }
     .padding(20)
-    .frame(width: 720, height: 420)
+    .frame(minWidth: 640, idealWidth: 720, minHeight: 400, idealHeight: 440)
+    .background { AirflowBackdrop() }
+    .tint(Look.falls)
     .onAppear {
       capture.reloadReplays()
       selectedID = capture.replays.first?.id

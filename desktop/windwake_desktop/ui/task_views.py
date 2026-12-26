@@ -115,12 +115,12 @@ class AgentCardView(QWidget):
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
-        self._goal = make_label("", 16 if compact else 22, 400, "ink", family="serif", wrap=True)
+        self._goal = make_label("", 16 if compact else 21, 500, "ink", family="sans", wrap=True)
         self._goal.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self._goal.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         header.addWidget(self._goal, 1)
         self._steps_label = make_label("", 11.5, 500, "quiet")
-        header.addWidget(self._steps_label, 0, Qt.AlignmentFlag.AlignTop)
+        header.addWidget(self._steps_label, 0, Qt.AlignmentFlag.AlignVCenter)
         self._pause_button = PillButton("Pause", "ghost")
         self._pause_button.clicked.connect(self.pause.emit)
         self._resume_button = PillButton("Resume", "primary")
@@ -132,18 +132,19 @@ class AgentCardView(QWidget):
         self._new_button.clicked.connect(self.newRequest.emit)
         for button in (self._pause_button, self._resume_button, self._stop_button, self._new_button):
             button.setAutoDefault(False)
-            header.addWidget(button, 0, Qt.AlignmentFlag.AlignTop)
+            header.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(header)
 
-        # Status row: honest state pill + observation status.
+        # Status row: honest state pill + observation status, always left-aligned.
         status_row = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
         status_row.setSpacing(8)
         self._badge = StateBadge(shows_source=True)
-        status_row.addWidget(self._badge, 0)
-        self._observation_label = make_label("", 11.5, 400, "quiet")
+        status_row.addWidget(self._badge, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._observation_label = make_label("", 11.5, 400, "quiet", wrap=True)
         self._observation_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        status_row.addWidget(self._observation_label, 1)
+        status_row.addWidget(self._observation_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        status_row.addStretch(1)
         layout.addLayout(status_row)
 
         self._progress = AirflowProgressLine(3)
@@ -221,7 +222,11 @@ class AgentCardView(QWidget):
         self._question_card.hide()
         layout.addWidget(self._question_card)
 
-        # Step log.
+        # Step log inside a calm Airflow card.
+        self._log_card = Card(radius=12, alpha=0.55)
+        log_card_layout = QVBoxLayout(self._log_card)
+        log_card_layout.setContentsMargins(10, 7, 10, 7)
+        log_card_layout.setSpacing(0)
         self._log_scroll = QScrollArea()
         self._log_scroll.setWidgetResizable(True)
         self._log_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -231,33 +236,40 @@ class AgentCardView(QWidget):
         self._log_container = QWidget()
         self._log_layout = QVBoxLayout(self._log_container)
         self._log_layout.setContentsMargins(0, 0, 0, 0)
-        self._log_layout.setSpacing(4)
-        self._log_layout.addStretch(1)
+        self._log_layout.setSpacing(5)
         self._log_scroll.setWidget(self._log_container)
-        self._log_scroll.hide()
-        layout.addWidget(self._log_scroll)
+        log_card_layout.addWidget(self._log_scroll)
+        self._log_card.hide()
+        layout.addWidget(self._log_card)
 
         # Final answer / stop reason.
-        self._answer_label = make_label("", 16.5 if not compact else 14, 400, "ink", family="serif" if not compact else "sans", wrap=True, selectable=True)
+        self._answer_label = make_label("", 15 if not compact else 14, 400, "ink", family="sans", wrap=True, selectable=True)
         self._answer_label.hide()
         layout.addWidget(self._answer_label)
+        self._reason_card = Card(radius=12, alpha=0.55)
+        reason_layout = QHBoxLayout(self._reason_card)
+        reason_layout.setContentsMargins(12, 9, 12, 9)
+        reason_layout.setSpacing(8)
         self._reason_label = make_label("", 12.5, 400, "quiet", wrap=True, selectable=True)
-        self._reason_label.hide()
-        layout.addWidget(self._reason_label)
+        self._reason_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        reason_layout.addWidget(self._reason_label, 1)
+        self._reason_card.hide()
+        layout.addWidget(self._reason_card)
 
-        # Footer: privacy/context + tokens + copy.
+        # Footer: privacy/context (left) + tokens & copy (right).
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(8)
         self._privacy_label = make_label("", 11, 400, "quiet", wrap=False)
         self._privacy_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         footer.addWidget(self._privacy_label, 1)
+        footer.addStretch(1)
         self._tokens_label = make_label("", 11, 400, "quiet")
-        footer.addWidget(self._tokens_label)
+        footer.addWidget(self._tokens_label, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self._copy_button = PillButton("Copy", "quiet")
         self._copy_button.clicked.connect(self._copy_answer)
         self._copy_button.hide()
-        footer.addWidget(self._copy_button)
+        footer.addWidget(self._copy_button, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(footer)
 
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
@@ -265,8 +277,8 @@ class AgentCardView(QWidget):
         self._restyle()
 
     def _restyle(self) -> None:
-        self._goal.setFont(theme().font(16 if self._compact else 22, 400, "serif"))
-        self._answer_label.setFont(theme().font(14 if self._compact else 16.5, 400, "serif" if not self._compact else "sans"))
+        self._goal.setFont(theme().font(16 if self._compact else 21, 500, "sans"))
+        self._answer_label.setFont(theme().font(14 if self._compact else 15, 400, "sans"))
         self._approval_title.setFont(theme().font(13.5 if self._compact else 15, 600, "sans"))
         self._question_label.setFont(theme().font(13 if self._compact else 14, 500, "sans"))
         self.update()
@@ -333,23 +345,29 @@ class AgentCardView(QWidget):
         if signature != self._log_signature:
             self._log_signature = signature
             self._rebuild_log(log)
-        self._log_scroll.setVisible(bool(log) and snapshot.state != "finished" or (bool(log) and self._compact and active))
+        show_log = bool(log) and (snapshot.state != "finished" or (self._compact and active))
+        self._log_card.setVisible(show_log)
 
         # Result
         if snapshot.state == "finished":
             self._answer_label.setText(snapshot.answer)
             self._answer_label.show()
-            self._answer_label.setProperty("tone", "ink")
+            set_tone(self._answer_label, "ink")
             self._copy_button.setVisible(bool(snapshot.answer))
+            self._reason_card.hide()
             self._reason_label.hide()
         elif snapshot.state == "stopped":
             self._answer_label.hide()
             self._copy_button.hide()
+            is_failed = phase.kind == PhaseKind.FAILED
+            self._reason_card.set_accent("danger" if is_failed else None)
             self._reason_label.setText(snapshot.reason or "Stopped.")
-            set_tone(self._reason_label, "danger" if phase.kind == PhaseKind.FAILED else "quiet")
+            set_tone(self._reason_label, "danger" if is_failed else "ink")
+            self._reason_card.show()
             self._reason_label.show()
         else:
             self._answer_label.hide()
+            self._reason_card.hide()
             self._reason_label.hide()
             self._copy_button.hide()
 
@@ -447,7 +465,6 @@ class AgentCardView(QWidget):
                 detail = make_label(entry.detail, 11.5, 400, "danger" if entry.outcome == "failed" else "quiet", wrap=True, selectable=True)
                 detail.setContentsMargins(23, 0, 0, 0)
                 self._log_layout.addWidget(detail)
-        self._log_layout.addStretch(1)
         QTimer.singleShot(0, self._scroll_log_bottom)
 
     def _scroll_log_bottom(self) -> None:
@@ -456,8 +473,11 @@ class AgentCardView(QWidget):
             bar.setValue(bar.maximum())
 
     def _update_log_scroll_height(self) -> None:
-        if not self._log_scroll.isVisible():
+        if not self._log_card.isVisible():
             return
-        content = self._log_container.sizeHint().height()
-        limit = 64 if self._compact else 148
-        self._log_scroll.setMaximumHeight(max(28, min(limit, content)))
+        self._log_layout.activate()
+        self._log_container.updateGeometry()
+        content = max(self._log_container.sizeHint().height(), self._log_layout.sizeHint().height())
+        limit = 80 if self._compact else 160
+        # Give a small 4px cushion so 2 compact rows show cleanly without a scrollbar.
+        self._log_scroll.setFixedHeight(max(24, min(limit, content + 4)))

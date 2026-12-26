@@ -232,7 +232,11 @@ struct ControlCenterView: View {
           "Reverts only a verified typed entry, scroll, checkbox toggle or supported window change. Other actions are never claimed as undoable.")
         .help(agent.loop.nextUndoSummary ?? "Nothing to undo yet")
       }
-      HStack(spacing: 7) {
+      LazyVGrid(
+        columns: [GridItem(.adaptive(minimum: 120), spacing: 7, alignment: .leading)],
+        alignment: .leading,
+        spacing: 7
+      ) {
         Button(agent.numbersVisible ? "Hide numbers" : "Show numbers") {
           if agent.numbersVisible {
             _ = agent.hideNumbers()
@@ -407,7 +411,8 @@ struct ControlSettingsSection: View {
       Text(
         "Pacing only changes speed. Guarded pointer actions run only after Windwake verifies the app, front window and control. Password fields, blocked apps and cross-app drags are always refused."
       )
-      .foregroundStyle(.secondary)
+      .font(Look.ours(11.5))
+      .foregroundStyle(Look.quiet)
     }
   }
 }
@@ -439,14 +444,16 @@ struct ControlAgentActions: View {
           .disabled(!loop.canPause)
           .accessibilityHint("Pauses before the next step. Stop and Esc keep working.")
         }
-        TextField("Steer the next step…", text: $steerText)
+        TextField("Steer next step…", text: $steerText)
           .textFieldStyle(.plain)
           .font(Look.ours(12))
           .foregroundStyle(Look.ink)
           .padding(.horizontal, 9)
+          .frame(minWidth: 0, maxWidth: .infinity)
           .frame(height: 28)
           .background(Look.fill, in: Capsule())
           .overlay { Capsule().strokeBorder(Look.line, lineWidth: 0.8) }
+          .layoutPriority(1)
           .onSubmit(send)
           .accessibilityLabel("Live instruction")
           .accessibilityHint("Applies before the next step and never approves a pending question.")

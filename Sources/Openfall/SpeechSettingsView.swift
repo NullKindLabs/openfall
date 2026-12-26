@@ -95,7 +95,8 @@ struct SpeechSettingsSection: View {
       Text("Speech recognition")
     } footer: {
       Text("Speech audio is transcribed locally on this Mac using Windwake’s bundled Afterquill helper and whisper-cli worker. Audio is never sent to an AI provider.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
 
     Section {
@@ -128,7 +129,8 @@ struct SpeechSettingsSection: View {
       Text("Language")
     } footer: {
       Text("Language detection and Hinglish normalization happen on this Mac. Audio never goes to an AI provider.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
 
     Section {
@@ -201,7 +203,8 @@ struct SpeechSettingsSection: View {
       Text("Models")
     } footer: {
       Text("Weights are never bundled inside Windwake. Downloads start only when you press Download.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
     .fileImporter(isPresented: $showingImporter, allowedContentTypes: modelTypes) { result in
       switch result {
@@ -230,13 +233,13 @@ struct SpeechModelPicker: View {
   var body: some View {
     HStack(spacing: 8) {
       Text("Speech model")
-        .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(Color.white.opacity(0.72))
+        .font(Look.ours(11.5, .medium))
+        .foregroundStyle(Look.ink.opacity(0.84))
       Spacer(minLength: 8)
       if service.compatibleInstalledModels.isEmpty {
         Text("No model installed")
-          .font(.system(size: 11.5))
-          .foregroundStyle(Color.white.opacity(0.48))
+          .font(Look.ours(11.5))
+          .foregroundStyle(Look.quiet)
           .accessibilityLabel("No local speech model installed")
       } else {
         Picker(

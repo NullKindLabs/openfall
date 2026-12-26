@@ -70,7 +70,7 @@ struct WorkspaceDashboardView: View {
       }
       .scrollBounceBehavior(.basedOnSize)
     }
-    .frame(minWidth: 720, minHeight: 560)
+    .frame(minWidth: 680, idealWidth: 820, minHeight: 540, idealHeight: 680)
     .background { AirflowBackdrop() }
     .tint(Look.falls)
     .onAppear {
@@ -666,11 +666,16 @@ struct WorkspaceDashboardView: View {
           .padding(12)
       }
       .background(Look.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .strokeBorder(Look.line, lineWidth: 0.85)
+      }
       .accessibilityLabel("Redacted diagnostics JSON")
     }
     .padding(20)
-    .frame(width: 680, height: 480)
-    .background(Look.surface)
+    .frame(minWidth: 540, idealWidth: 680, minHeight: 380, idealHeight: 480)
+    .background { AirflowBackdrop() }
+    .tint(Look.falls)
   }
 
   // MARK: Helpers

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
+from PySide6.QtGui import QColor, QCursor, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -23,7 +23,18 @@ from ..core.task_phase import TaskPhase
 from .controller import AppController
 from .task_views import AgentCardView
 from .theme import qcolor, rgba, theme
-from .widgets import Divider, IconButton, MicButton, PillButton, StateBadge, WindwakeIconWidget, make_label, set_tone
+from .widgets import (
+    AirflowProgressLine,
+    AirflowRibbon,
+    Divider,
+    IconButton,
+    MicButton,
+    PillButton,
+    StateBadge,
+    WindwakeIconWidget,
+    make_label,
+    set_tone,
+)
 
 
 class BarCard(QFrame):
@@ -34,16 +45,19 @@ class BarCard(QFrame):
             p = theme().palette
             rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
             path = QPainterPath()
-            path.addRoundedRect(rect, 20, 20)
+            path.addRoundedRect(rect, 24, 24)
             fill = QColor(p.surface_strong if not p.is_dark else "#10243D")
             fill.setAlpha(248)
             painter.fillPath(path, fill)
-            # Very restrained top sheen inside the card.
+            # Very restrained fading top sheen inside the card (no hard seam).
             top_glow = QColor(p.falls)
-            top_glow.setAlphaF(0.08 if p.is_dark else 0.05)
+            top_glow.setAlphaF(0.10 if p.is_dark else 0.06)
+            sheen = QLinearGradient(0, 0, 0, 56)
+            sheen.setColorAt(0.0, top_glow)
+            sheen.setColorAt(1.0, QColor(top_glow.red(), top_glow.green(), top_glow.blue(), 0))
             painter.save()
             painter.setClipPath(path)
-            painter.fillRect(QRectF(0, 0, self.width(), 42), top_glow)
+            painter.fillRect(QRectF(0, 0, self.width(), 56), sheen)
             painter.restore()
             border = QColor("#A6D4FF" if p.is_dark else "#244669")
             border.setAlphaF(0.22)
@@ -58,12 +72,12 @@ class BarPrompt(QLineEdit):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setProperty("flat", True)
-        self.setFont(theme().font(21, 400, "serif"))
+        self.setFont(theme().font(20, 500, "sans"))
         self.setPlaceholderText("")
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.setAccessibleName("Request")
         self.setAccessibleDescription("What should I do?")
-        self.setMinimumHeight(42)
+        self.setMinimumHeight(40)
         self._placeholder = QLabel("What should I do?", self)
         self._placeholder.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._placeholder.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -72,8 +86,8 @@ class BarPrompt(QLineEdit):
         self._restyle()
 
     def _restyle(self) -> None:
-        self.setFont(theme().font(21, 400, "serif"))
-        self._placeholder.setFont(theme().font(21, 400, "serif"))
+        self.setFont(theme().font(20, 500, "sans"))
+        self._placeholder.setFont(theme().font(20, 500, "sans"))
         self._placeholder.setStyleSheet(f"color: {rgba(theme().palette.quiet, 0.80)}; background: transparent;")
         self._placeholder.setGeometry(self.rect())
         self._sync_placeholder(self.text())
@@ -140,7 +154,7 @@ class QuickBarWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 16, 18, 18)
+        outer.setContentsMargins(18, 14, 18, 16)
         outer.setSpacing(0)
         self._card = BarCard(self)
         shadow = QGraphicsDropShadowEffect(self._card)
@@ -151,20 +165,29 @@ class QuickBarWindow(QWidget):
         outer.addWidget(self._card)
 
         card_layout = QVBoxLayout(self._card)
-        card_layout.setContentsMargins(18, 12, 14, 14)
+        card_layout.setContentsMargins(18, 11, 14, 10)
         card_layout.setSpacing(6)
 
         self._header = DragHeader(self, self._card)
         header_layout = QHBoxLayout(self._header)
         header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(6)
-        header_layout.addWidget(WindwakeIconWidget(18))
-        header_layout.addWidget(make_label("Windwake", 11.5, 600, "quiet"))
+        header_layout.setSpacing(7)
+        header_layout.addWidget(WindwakeIconWidget(19))
+        header_layout.addWidget(make_label("Windwake", 12.5, 600, "ink"))
         header_layout.addStretch(1)
+        self._badge = StateBadge(shows_source=True)
+        header_layout.addWidget(self._badge)
         self._close_button = IconButton("x", "Close the bar (Esc)", 26)
         self._close_button.clicked.connect(self._close_by_button)
         header_layout.addWidget(self._close_button)
         card_layout.addWidget(self._header)
+
+        self._ribbon = AirflowRibbon(38, compact=True)
+        self._ribbon.hide()
+        card_layout.addWidget(self._ribbon)
+        self._progress = AirflowProgressLine(3)
+        self._progress.hide()
+        card_layout.addWidget(self._progress)
 
         self._page_index = 0
         self._page_container = QWidget()
@@ -178,7 +201,26 @@ class QuickBarWindow(QWidget):
         self._task_page.hide()
         card_layout.addWidget(self._page_container)
 
-        self.setFixedWidth(660)
+        card_layout.addWidget(Divider())
+        footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(2, 2, 2, 0)
+        footer_row.setSpacing(8)
+        self._ai_button = PillButton("AI · Not set up", "quiet")
+        self._ai_button.clicked.connect(lambda: self.openSettingsRequested.emit("ai"))
+        footer_row.addWidget(self._ai_button)
+        footer_row.addWidget(make_label("·", 11, 400, "quiet"))
+        self._speech_button = PillButton("Speech · Not set up", "quiet")
+        self._speech_button.clicked.connect(lambda: self.openSettingsRequested.emit("voice"))
+        footer_row.addWidget(self._speech_button)
+        footer_row.addStretch(1)
+        self._hotkey_label = make_label("Ctrl+Alt+Space", 10.5, 500, "quiet", family="mono")
+        footer_row.addWidget(self._hotkey_label)
+        self._esc_label = make_label("Esc to stop", 11, 500, "quiet")
+        self._esc_label.hide()
+        footer_row.addWidget(self._esc_label)
+        card_layout.addLayout(footer_row)
+
+        self.setFixedWidth(580)
         self._shortcut_settings = QShortcut(QKeySequence("Ctrl+,"), self)
         self._shortcut_settings.setContext(Qt.ShortcutContext.WindowShortcut)
         self._shortcut_settings.activated.connect(lambda: self.openSettingsRequested.emit(""))
@@ -186,11 +228,15 @@ class QuickBarWindow(QWidget):
         self.c.snapshotChanged.connect(self._on_snapshot)
         self.c.speechChanged.connect(self._on_speech_changed)
         self.c.speechPreview.connect(self._on_speech_preview)
+        self.c.providerChanged.connect(lambda _pid: self._refresh_footer())
+        self.c.catalogChanged.connect(lambda _pid: self._refresh_footer())
+        self.c.prefsChanged.connect(self._refresh_footer)
         self.c.notice.connect(self._on_notice)
         self.c.speechNotice.connect(self._on_notice)
         self.c.observationStatusChanged.connect(self._on_observation_status)
         self.c.historyChanged.connect(lambda: None)
         theme().changed.connect(self._on_theme_changed)
+        self._refresh_footer()
         self._on_snapshot(self.c.snapshot())
         self.adjustSize()
 
@@ -247,7 +293,7 @@ class QuickBarWindow(QWidget):
         if screen is None:
             return
         geo = screen.availableGeometry()
-        width = min(660, max(420, geo.width() - 48))
+        width = min(580, max(420, geo.width() - 48))
         self.setFixedWidth(width)
         self.adjustSize()
         x = geo.x() + (geo.width() - self.width()) // 2
@@ -319,6 +365,52 @@ class QuickBarWindow(QWidget):
             self.c.start_listening()
         self._refresh_prompt_state()
 
+    def _refresh_footer(self) -> None:
+        ai_text = "AI · " + self.c.provider_summary()
+        speech_text = "Speech · " + self.c.speech_label()
+        if len(ai_text) > 28:
+            ai_text = ai_text[:27].rstrip() + "…"
+        if len(speech_text) > 24:
+            speech_text = speech_text[:23].rstrip() + "…"
+        self._ai_button.setText(ai_text)
+        self._ai_button.setToolTip("Open AI provider and model settings · " + self.c.provider_summary())
+        self._speech_button.setText(speech_text)
+        self._speech_button.setToolTip("Open local speech settings")
+        snap = self.c.snapshot()
+        active = snap.is_active or bool(self._prompt.text().strip()) or self.c._listening or self.c._transcribing
+        self._hotkey_label.setVisible(self.c.hotkey_enabled() and not active)
+        self._esc_label.setVisible(active)
+
+    def _refresh_header_chrome(self) -> None:
+        snap = self.c.snapshot()
+        status = self.c.speech_status()
+        listening = bool(status.get("listening"))
+        transcribing = bool(status.get("transcribing"))
+        pending = self.c.has_pending_speech_preview()
+        if snap.state != "idle":
+            self._badge.hide()
+            self._ribbon.set_live(False)
+            self._ribbon.hide()
+            self._progress.set_active(False)
+            self._progress.hide()
+        else:
+            self._badge.show()
+            if transcribing:
+                self._badge.set_state(TaskPhase.transcribing(), False)
+            elif listening:
+                self._badge.set_state(TaskPhase.listening(), False)
+            elif self._prompt.text().strip():
+                self._badge.set_state(TaskPhase.typing(), False)
+            else:
+                self._badge.set_state(TaskPhase.idle(), False)
+            show_ribbon = listening and not transcribing and not pending
+            show_progress = transcribing or pending
+            self._ribbon.setVisible(show_ribbon)
+            self._ribbon.set_live(show_ribbon)
+            self._progress.setVisible(show_progress)
+            self._progress.set_active(show_progress)
+        self._refresh_footer()
+
     def _refresh_prompt_state(self) -> None:
         status = self.c.speech_status()
         listening = bool(status.get("listening"))
@@ -355,6 +447,7 @@ class QuickBarWindow(QWidget):
             else:
                 self._hint.setText("Press Return to run it")
             set_tone(self._hint, "quiet")
+        self._refresh_header_chrome()
         self._refresh_size()
 
     # --- Controller signals --------------------------------------------------
@@ -374,6 +467,7 @@ class QuickBarWindow(QWidget):
             # Bring the bar up when a task needs the user, even if it was hidden.
             if (snap.approval is not None or snap.question is not None) and not self.isVisible():
                 self.show_bar()
+            self._refresh_header_chrome()
         self._refresh_size()
 
     def _on_observation_status(self, text: str) -> None:
@@ -412,6 +506,7 @@ class QuickBarWindow(QWidget):
 
     def _on_theme_changed(self) -> None:
         self._card.update()
+        self._refresh_header_chrome()
         self.update()
 
     # --- Keyboard ------------------------------------------------------------

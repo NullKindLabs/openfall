@@ -3,15 +3,15 @@ import OpenfallCore
 import SwiftUI
 
 private enum Palette {
-  static let background = Color(red: 16.0 / 255.0, green: 17.0 / 255.0, blue: 19.0 / 255.0)
-  static let surface = Color(red: 24.0 / 255.0, green: 25.0 / 255.0, blue: 30.0 / 255.0)
-  static let composerTop = Color(red: 29.0 / 255.0, green: 30.0 / 255.0, blue: 36.0 / 255.0)
-  static let composerBottom = Color(red: 21.0 / 255.0, green: 22.0 / 255.0, blue: 27.0 / 255.0)
-  static let border = Color.white.opacity(0.085)
-  static let accent = Color(red: 0.37, green: 0.42, blue: 0.82)
-  static let lavender = Color(red: 0.72, green: 0.75, blue: 1.0)
-  static let textPrimary = Color.white.opacity(0.95)
-  static let textSecondary = Color.white.opacity(0.56)
+  static let background = Look.ground
+  static let surface = Look.surface
+  static let composerTop = Look.surfaceStrong
+  static let composerBottom = Look.surface
+  static let border = Look.line
+  static let accent = Look.falls
+  static let lavender = Look.falls
+  static let textPrimary = Look.ink
+  static let textSecondary = Look.quiet
 }
 
 struct Panel: View {
@@ -181,10 +181,10 @@ struct Panel: View {
   private func headerIcon(_ name: String, active: Bool) -> some View {
     Image(systemName: name)
       .font(.system(size: 12, weight: .semibold))
-      .foregroundStyle(active ? Palette.lavender : Color.white.opacity(0.66))
+      .foregroundStyle(active ? Palette.lavender : Look.quiet)
       .frame(width: 26, height: 26)
       .background(
-        active ? Palette.accent.opacity(0.22) : Color.white.opacity(0.052),
+        active ? Palette.accent.opacity(0.22) : Look.surface.opacity(0.78),
         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
       )
       .overlay {
@@ -207,7 +207,7 @@ struct Panel: View {
             reset()
           }),
         prompt: Text("What should Windwake do?")
-          .foregroundStyle(Color.white.opacity(0.32)),
+          .foregroundStyle(Look.quiet.opacity(0.75)),
         axis: .vertical
       )
       .textFieldStyle(.plain)
@@ -249,7 +249,7 @@ struct Panel: View {
       RoundedRectangle(cornerRadius: 16, style: .continuous)
         .strokeBorder(goalFocused ? Palette.accent.opacity(0.72) : Palette.border, lineWidth: 1)
     }
-    .shadow(color: Color.black.opacity(0.28), radius: 12, x: 0, y: 5)
+    .shadow(color: Color.black.opacity(0.18), radius: 12, x: 0, y: 5)
   }
 
   private var targetSelector: some View {
@@ -275,14 +275,14 @@ struct Panel: View {
         Spacer(minLength: 0)
         Image(systemName: "chevron.up.chevron.down")
           .font(.system(size: 7.5, weight: .bold))
-          .foregroundStyle(Color.white.opacity(0.45))
+          .foregroundStyle(Look.quiet)
       }
       .font(.system(size: 11.5, weight: .medium))
-      .foregroundStyle(Color.white.opacity(0.86))
+      .foregroundStyle(Look.ink)
       .padding(.horizontal, 8)
       .frame(width: 124, height: 24, alignment: .leading)
       .background(
-        Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous)
       )
       .overlay {
         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -306,10 +306,10 @@ struct Panel: View {
     } label: {
       Image(systemName: "text.cursor")
         .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Color.white.opacity(0.66))
+        .foregroundStyle(Look.quiet)
         .frame(width: 26, height: 26)
         .background(
-          Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+          Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay {
           RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -333,10 +333,10 @@ struct Panel: View {
     } label: {
       Image(systemName: "xmark")
         .font(.system(size: 9.5, weight: .bold))
-        .foregroundStyle(Color.white.opacity(0.62))
+        .foregroundStyle(Look.quiet)
         .frame(width: 24, height: 24)
         .background(
-          Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+          Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay {
           RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -393,7 +393,7 @@ struct Panel: View {
           .foregroundStyle(Palette.textSecondary)
           .padding(.horizontal, 6)
           .padding(.vertical, 2)
-          .background(Color.white.opacity(0.055), in: Capsule())
+          .background(Look.fill, in: Capsule())
       }
       .foregroundStyle(Palette.lavender)
       savedWorkflowsSection
@@ -402,7 +402,6 @@ struct Panel: View {
     .padding(12)
     .frame(width: 360, alignment: .leading)
     .background(Palette.surface)
-    .preferredColorScheme(.dark)
   }
 
   private var panelProviderSummary: String {
@@ -426,15 +425,14 @@ struct Panel: View {
     VStack(alignment: .leading, spacing: 12) {
       settingsPopoverHeader
       settingsProviderSection
-      Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+      Rectangle().fill(Look.line).frame(height: 1)
       settingsSpeechSection
-      Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+      Rectangle().fill(Look.line).frame(height: 1)
       accessibilitySettingsButton
     }
     .padding(13)
     .frame(width: 344, alignment: .leading)
     .background(Palette.surface)
-    .preferredColorScheme(.dark)
   }
 
   private var settingsPopoverHeader: some View {
@@ -449,8 +447,8 @@ struct Panel: View {
         .foregroundStyle(Palette.textSecondary)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(Color.white.opacity(0.05), in: Capsule())
-        .overlay { Capsule().strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75) }
+        .background(Look.fill, in: Capsule())
+        .overlay { Capsule().strokeBorder(Look.line, lineWidth: 0.75) }
     }
     .foregroundStyle(Palette.lavender)
   }
@@ -497,7 +495,7 @@ struct Panel: View {
       HStack(spacing: 8) {
         Text("Model")
           .font(.system(size: 11.5, weight: .medium))
-          .foregroundStyle(Color.white.opacity(0.72))
+          .foregroundStyle(Look.ink.opacity(0.82))
         Spacer(minLength: 8)
         ModelPickerPopoverButton(providers: activeProviders, isTaskRunning: agentActive)
       }
@@ -513,7 +511,7 @@ struct Panel: View {
       }
       Text("One synthetic TextEdit task. Checks auth and JSON format; may use allowance or credits.")
         .font(.system(size: 11))
-        .foregroundStyle(Color.white.opacity(0.42))
+        .foregroundStyle(Look.quiet)
         .fixedSize(horizontal: false, vertical: true)
     }
     .disabled(busy)
@@ -528,7 +526,7 @@ struct Panel: View {
         .font(.system(size: 11.5, weight: .medium))
       if bar.usesHotKey, !bar.hotKeyWorks {
         Text("Another app already uses ⌥Space.")
-          .font(.system(size: 11)).foregroundStyle(.orange)
+          .font(.system(size: 11)).foregroundStyle(Look.amber)
       }
       Toggle(
         "Listen for “Hey Windwake”",
@@ -547,7 +545,7 @@ struct Panel: View {
         .help("Searched on this Mac. For a task, the few closest page names and addresses go to your AI provider")
       Text("Local transcription on this Mac · audio is never sent to an AI provider.")
         .font(.system(size: 11))
-        .foregroundStyle(Color.white.opacity(0.42))
+        .foregroundStyle(Look.quiet)
         .fixedSize(horizontal: false, vertical: true)
     }
   }
@@ -567,9 +565,9 @@ struct Panel: View {
         Spacer(minLength: 0)
         Image(systemName: "arrow.up.forward")
           .font(.system(size: 9, weight: .semibold))
-          .foregroundStyle(Color.white.opacity(0.36))
+          .foregroundStyle(Look.quiet)
       }
-      .foregroundStyle(Color.white.opacity(0.86))
+      .foregroundStyle(Look.ink)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -623,7 +621,7 @@ struct Panel: View {
       proposedActionHeader
       Text(action.description)
         .font(.system(size: 17, weight: .semibold))
-        .foregroundStyle(Color.white.opacity(0.95))
+        .foregroundStyle(Look.ink)
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -637,13 +635,12 @@ struct Panel: View {
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
-      Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+      Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
     )
     .overlay {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
+        .strokeBorder(Look.line, lineWidth: 1)
     }
-    .environment(\.colorScheme, .dark)
   }
 
   private var proposedActionHeader: some View {
@@ -655,7 +652,7 @@ struct Panel: View {
           .font(.system(size: 10.5, weight: .semibold))
           .tracking(0.6)
       }
-      .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
+      .foregroundStyle(Look.falls)
       Spacer(minLength: 6)
       if let aiSource {
         aiSourceBadge(aiSource)
@@ -668,14 +665,14 @@ struct Panel: View {
       Image(systemName: "sparkles").font(.system(size: 9, weight: .bold))
       Text(source).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
     }
-    .foregroundStyle(Color(red: 0.78, green: 0.8, blue: 1.0))
+    .foregroundStyle(Look.falls)
     .padding(.horizontal, 7)
     .padding(.vertical, 3)
     .background(
-      Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.16),
+      Look.falls.opacity(0.16),
       in: Capsule()
     )
-    .overlay { Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75) }
+    .overlay { Capsule().strokeBorder(Look.line, lineWidth: 0.75) }
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("AI source: " + source)
   }
@@ -689,7 +686,7 @@ struct Panel: View {
         approveAndRunLabel
       }
       .buttonStyle(.borderedProminent)
-      .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
+      .tint(Look.falls)
       .controlSize(.regular)
       .buttonBorderShape(.roundedRectangle(radius: 8))
       .disabled(busy)
@@ -826,7 +823,6 @@ struct Panel: View {
     .padding(.top, -32)
     .frame(minWidth: 500, idealWidth: 610, maxWidth: 850, alignment: .topLeading)
     .containerBackground(Palette.background, for: .window)
-    .preferredColorScheme(.dark)
     .tint(Palette.accent)
   }
 
@@ -911,23 +907,23 @@ struct Panel: View {
     HStack(spacing: 10) {
       Image(systemName: "sparkles")
         .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
+        .foregroundStyle(Look.falls)
         .frame(width: 28, height: 28)
         .background(
-          Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.18),
+          Look.falls.opacity(0.18),
           in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay {
           RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+            .strokeBorder(Look.line, lineWidth: 0.75)
         }
       VStack(alignment: .leading, spacing: 1) {
         Text("Needs AI planning")
           .font(.system(size: 12.5, weight: .semibold))
-          .foregroundStyle(Color.white.opacity(0.94))
+          .foregroundStyle(Look.ink)
         Text("Review the exact context first. Send stays a separate action.")
           .font(.system(size: 11))
-          .foregroundStyle(Color.white.opacity(0.56))
+          .foregroundStyle(Look.quiet)
           .lineLimit(2)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -938,7 +934,7 @@ struct Panel: View {
         planWithAILabel
       }
       .buttonStyle(.borderedProminent)
-      .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
+      .tint(Look.falls)
       .controlSize(.regular)
       .buttonBorderShape(.roundedRectangle(radius: 8))
       .disabled(busy)
@@ -947,13 +943,12 @@ struct Panel: View {
     .padding(11)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
-      Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+      Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
     )
     .overlay {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
+        .strokeBorder(Look.line, lineWidth: 1)
     }
-    .environment(\.colorScheme, .dark)
   }
 
   private var planWithAILabel: some View {
@@ -973,19 +968,19 @@ struct Panel: View {
         HStack(spacing: 5) {
           Image(systemName: "equal.circle.fill")
             .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
+            .foregroundStyle(Look.falls)
           Text("RESULT")
             .font(.system(size: 10.5, weight: .semibold))
             .tracking(0.6)
-            .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
+            .foregroundStyle(Look.falls)
         }
         Text(expression)
           .font(.system(size: 12))
-          .foregroundStyle(Color.white.opacity(0.56))
+          .foregroundStyle(Look.quiet)
           .lineLimit(1)
         Text(result)
           .font(.system(size: 26, weight: .semibold, design: .rounded))
-          .foregroundStyle(Color.white.opacity(0.95))
+          .foregroundStyle(Look.ink)
           .textSelection(.enabled)
           .lineLimit(1)
           .minimumScaleFactor(0.6)
@@ -1009,13 +1004,12 @@ struct Panel: View {
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
-      Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+      Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
     )
     .overlay {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
+        .strokeBorder(Look.line, lineWidth: 1)
     }
-    .environment(\.colorScheme, .dark)
   }
 
   private func sequenceCard(_ sequence: SequencePlan) -> some View {
@@ -1029,7 +1023,7 @@ struct Panel: View {
       sequenceRunControls(sequence)
       if sequence.index == 0 {
         Rectangle()
-          .fill(Color.white.opacity(0.07))
+          .fill(Look.line)
           .frame(height: 1)
         if canSaveWorkflow(sequence) {
           workflowSaveControls(sequence)
@@ -1043,13 +1037,12 @@ struct Panel: View {
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
-      Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+      Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
     )
     .overlay {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
+        .strokeBorder(Look.line, lineWidth: 1)
     }
-    .environment(\.colorScheme, .dark)
   }
 
   private func sequenceHeader(_ sequence: SequencePlan) -> some View {
@@ -1061,14 +1054,14 @@ struct Panel: View {
           .font(.system(size: 10.5, weight: .semibold))
           .tracking(0.6)
       }
-      .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
+      .foregroundStyle(Look.falls)
       if let aiSource {
         aiSourceBadge(aiSource)
       }
       Spacer(minLength: 6)
       Text("Step \(min(sequence.index + 1, sequence.steps.count)) of \(sequence.steps.count)")
         .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-        .foregroundStyle(Color.white.opacity(0.56))
+        .foregroundStyle(Look.quiet)
         .lineLimit(1)
     }
   }
@@ -1092,19 +1085,19 @@ struct Panel: View {
       HStack(spacing: 8) {
         Image(systemName: "circle.inset.filled")
           .font(.system(size: 12.5, weight: .semibold))
-          .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
+          .foregroundStyle(Look.falls)
         Text(summary)
           .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(Color.white.opacity(0.94))
+          .foregroundStyle(Look.ink)
           .lineLimit(1)
         Spacer(minLength: 8)
         Text("Review")
           .font(.system(size: 10.5, weight: .semibold))
-          .foregroundStyle(Color(red: 0.78, green: 0.8, blue: 1.0))
+          .foregroundStyle(Look.falls)
           .padding(.horizontal, 6)
           .padding(.vertical, 2)
           .background(
-            Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.18),
+            Look.falls.opacity(0.18),
             in: Capsule()
           )
       }
@@ -1116,11 +1109,11 @@ struct Panel: View {
     }
     .padding(10)
     .background(
-      Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+      Look.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous)
     )
     .overlay {
       RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.085), lineWidth: 0.75)
+        .strokeBorder(Look.line, lineWidth: 0.75)
     }
   }
 
@@ -1133,12 +1126,12 @@ struct Panel: View {
       done ? "checkmark.circle.fill" : current ? "circle.inset.filled" : "circle"
     let symbolColor: Color =
       done
-      ? Color(red: 0.39, green: 0.8, blue: 0.58)
-      : current ? Color(red: 0.72, green: 0.75, blue: 1.0) : Color.white.opacity(0.42)
+      ? Look.moss
+      : current ? Look.falls : Look.quiet
     let weight: Font.Weight = current ? .semibold : .regular
     let summary = checklistSummary(sequence.steps[position])
-    let summaryColor: Color = current ? Color.white.opacity(0.94) : Color.white.opacity(0.56)
-    let rowBackground: Color = current ? Color.black.opacity(0.22) : Color.clear
+    let summaryColor: Color = current ? Look.ink : Look.quiet
+    let rowBackground: Color = current ? Look.fill : Color.clear
     return HStack(spacing: 8) {
       Image(systemName: symbol)
         .font(.system(size: 12.5, weight: .semibold))
@@ -1146,19 +1139,19 @@ struct Panel: View {
       Text(summary)
         .font(.system(size: 13, weight: weight))
         .foregroundStyle(summaryColor)
-        .strikethrough(done, color: Color.white.opacity(0.3))
+        .strikethrough(done, color: Look.quiet.opacity(0.55))
         .lineLimit(1)
       Spacer(minLength: 8)
       if done {
         Text("Done")
           .font(.system(size: 11, weight: .medium))
-          .foregroundStyle(Color.white.opacity(0.48))
+          .foregroundStyle(Look.quiet)
       } else if current {
         sequenceApproveButton
       } else {
         Text("Next")
           .font(.system(size: 11, weight: .medium))
-          .foregroundStyle(Color.white.opacity(0.48))
+          .foregroundStyle(Look.quiet)
       }
     }
     .padding(.horizontal, 10)
@@ -1170,7 +1163,7 @@ struct Panel: View {
     .overlay {
       if current {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
-          .strokeBorder(Color.white.opacity(0.085), lineWidth: 0.75)
+          .strokeBorder(Look.line, lineWidth: 0.75)
       }
     }
   }
@@ -1182,7 +1175,7 @@ struct Panel: View {
       approveAndRunLabel
     }
     .buttonStyle(.borderedProminent)
-    .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
+    .tint(Look.falls)
     .controlSize(.regular)
     .buttonBorderShape(.roundedRectangle(radius: 8))
     .disabled(busy)
@@ -1227,13 +1220,12 @@ struct Panel: View {
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
-      Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+      Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
     )
     .overlay {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
+        .strokeBorder(Look.line, lineWidth: 1)
     }
-    .environment(\.colorScheme, .dark)
   }
 
   private var aiReviewHeader: some View {
@@ -1245,7 +1237,7 @@ struct Panel: View {
           .font(.system(size: 10.5, weight: .semibold))
           .tracking(0.6)
       }
-      .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
+      .foregroundStyle(Look.falls)
       Spacer(minLength: 6)
       reviewModelChip
     }
@@ -1254,12 +1246,12 @@ struct Panel: View {
   private var reviewModelChip: some View {
     Text(reviewModelLabel)
       .font(.system(size: 10.5, weight: .medium))
-      .foregroundStyle(Color.white.opacity(0.56))
+      .foregroundStyle(Look.quiet)
       .lineLimit(1)
       .padding(.horizontal, 7)
       .padding(.vertical, 3)
-      .background(Color.white.opacity(0.05), in: Capsule())
-      .overlay { Capsule().strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75) }
+      .background(Look.fill, in: Capsule())
+      .overlay { Capsule().strokeBorder(Look.line, lineWidth: 0.75) }
   }
 
   private var reviewModelLabel: String {
@@ -1271,18 +1263,18 @@ struct Panel: View {
     ScrollView {
       Text(context.json)
         .font(.system(size: 11.5, design: .monospaced))
-        .foregroundStyle(Color.white.opacity(0.88))
+        .foregroundStyle(Look.ink)
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
     }
     .frame(height: 96)
     .background(
-      Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+      Look.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous)
     )
     .overlay {
       RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75)
+        .strokeBorder(Look.line, lineWidth: 0.75)
     }
   }
 
@@ -1292,7 +1284,7 @@ struct Panel: View {
     return HStack(alignment: .center, spacing: 10) {
       Text("Send uses only this reviewed context and never runs a proposed step.")
         .font(.system(size: 11))
-        .foregroundStyle(Color.white.opacity(0.56))
+        .foregroundStyle(Look.quiet)
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 8)
       Button {
@@ -1301,7 +1293,7 @@ struct Panel: View {
         aiReviewSendLabel(title)
       }
       .buttonStyle(.borderedProminent)
-      .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
+      .tint(Look.falls)
       .controlSize(.regular)
       .buttonBorderShape(.roundedRectangle(radius: 8))
       .disabled(sendDisabled)
@@ -1336,7 +1328,6 @@ struct Panel: View {
       .buttonBorderShape(.roundedRectangle(radius: 8))
       .keyboardShortcut(.cancelAction)
       .testButton("Stop")
-      .environment(\.colorScheme, .dark)
       Spacer(minLength: 0)
     }
   }
@@ -1358,7 +1349,6 @@ struct Panel: View {
       .buttonBorderShape(.roundedRectangle(radius: 8))
       .keyboardShortcut(.cancelAction)
       .testButton("Cancel")
-      .environment(\.colorScheme, .dark)
       Spacer(minLength: 0)
     }
   }
@@ -1367,10 +1357,10 @@ struct Panel: View {
     HStack(spacing: 8) {
       ProgressView()
         .controlSize(.small)
-        .tint(Color(red: 0.72, green: 0.75, blue: 1.0))
+        .tint(Look.falls)
       Text("Working…")
         .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(Color.white.opacity(0.56))
+        .foregroundStyle(Look.quiet)
       Spacer(minLength: 0)
     }
   }
@@ -1379,10 +1369,10 @@ struct Panel: View {
     HStack(spacing: 6) {
       Image(systemName: "clock.arrow.circlepath")
         .font(.system(size: 10, weight: .semibold))
-        .foregroundStyle(Color.white.opacity(0.45))
+        .foregroundStyle(Look.quiet)
       Text(history.suffix(4).joined(separator: " → "))
         .font(.system(size: 11))
-        .foregroundStyle(Color.white.opacity(0.56))
+        .foregroundStyle(Look.quiet)
         .lineLimit(2)
         .textSelection(.enabled)
       Spacer(minLength: 0)
@@ -2061,23 +2051,23 @@ struct Panel: View {
         HStack(spacing: 6) {
           Image(systemName: "bookmark")
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.45))
+            .foregroundStyle(Look.quiet)
           TextField("Workflow name", text: $workflowName)
             .textFieldStyle(.plain)
             .font(.system(size: 12.5))
-            .foregroundStyle(Color.white.opacity(0.94))
-            .tint(Color(red: 0.72, green: 0.75, blue: 1.0))
+            .foregroundStyle(Look.ink)
+            .tint(Look.falls)
             .disabled(busy)
             .accessibilityLabel("Workflow name")
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
         .background(
-          Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+          Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay {
           RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.085), lineWidth: 0.75)
+            .strokeBorder(Look.line, lineWidth: 0.75)
         }
         Button {
           saveWorkflow(plan)
@@ -2099,12 +2089,12 @@ struct Panel: View {
       if containsSearch(plan) {
         Text("This checklist includes search text. Saving stores that query locally on this Mac.")
           .font(.system(size: 11))
-          .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.38))
+          .foregroundStyle(Look.amber)
           .fixedSize(horizontal: false, vertical: true)
       } else {
         Text("Saves this checklist locally on this Mac. Nothing runs until you approve a step.")
           .font(.system(size: 11))
-          .foregroundStyle(Color.white.opacity(0.56))
+          .foregroundStyle(Look.quiet)
           .fixedSize(horizontal: false, vertical: true)
       }
     }
@@ -2129,11 +2119,11 @@ struct Panel: View {
     .padding(.horizontal, 10)
     .padding(.vertical, 8)
     .background(
-      Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+      Look.fill.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
     )
     .overlay {
       RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+        .strokeBorder(Look.line, lineWidth: 0.75)
     }
   }
 
@@ -2141,11 +2131,11 @@ struct Panel: View {
     VStack(alignment: .leading, spacing: 2) {
       Text(item.name)
         .font(.system(size: 12.5, weight: .semibold))
-        .foregroundStyle(Color.white.opacity(0.94))
+        .foregroundStyle(Look.ink)
         .lineLimit(1)
       Text("\(item.plan.steps.count) steps · Target \(item.target)")
         .font(.system(size: 11))
-        .foregroundStyle(Color.white.opacity(0.56))
+        .foregroundStyle(Look.quiet)
         .lineLimit(1)
       if containsSearch(item.plan) {
         HStack(spacing: 4) {
@@ -2155,7 +2145,7 @@ struct Panel: View {
             .font(.system(size: 11))
             .fixedSize(horizontal: false, vertical: true)
         }
-        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.38))
+        .foregroundStyle(Look.amber)
       }
     }
   }
@@ -2202,21 +2192,21 @@ struct Panel: View {
         HStack(spacing: 8) {
           Image(systemName: "bookmark")
             .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.45))
+            .foregroundStyle(Look.quiet)
           Text("No saved workflows.")
             .font(.system(size: 12.5))
-            .foregroundStyle(Color.white.opacity(0.56))
+            .foregroundStyle(Look.quiet)
           Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-          Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+          Look.fill.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .overlay {
           RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+            .strokeBorder(Look.line, lineWidth: 0.75)
         }
       } else {
         ScrollView {
@@ -2231,7 +2221,6 @@ struct Panel: View {
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .environment(\.colorScheme, .dark)
   }
   func reviewContextForAI() {
     if voiceToken != nil { cancelVoice() }
@@ -2632,11 +2621,11 @@ struct Panel: View {
   @ViewBuilder func searchReview(_ query: String) -> some View {
     ScrollView([.horizontal, .vertical]) {
       VStack(alignment: .leading, spacing: 6) {
-        Text("Query").font(.caption.bold()).foregroundStyle(.secondary)
+        Text("Query").font(.caption.bold()).foregroundStyle(Look.quiet)
         Text(query)
           .textSelection(.enabled)
           .fixedSize(horizontal: true, vertical: false)
-        Text("Google search URL").font(.caption.bold()).foregroundStyle(.secondary)
+        Text("Google search URL").font(.caption.bold()).foregroundStyle(Look.quiet)
         if let url = try? WebSearch.url(for: query) {
           Text(url.absoluteString)
             .font(.system(.caption, design: .monospaced))
@@ -2644,14 +2633,14 @@ struct Panel: View {
             .fixedSize(horizontal: true, vertical: false)
         } else {
           Text("No valid Google search URL for this query.")
-            .font(.caption).foregroundStyle(.red)
+            .font(.caption).foregroundStyle(Look.danger)
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
     }.frame(height: 96).padding(8)
-      .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+      .background(Look.fill, in: RoundedRectangle(cornerRadius: 8))
     Text(
       "Warning: Approve and run once sends this query to Google in Safari. No search is sent before approval."
-    ).font(.callout).fontWeight(.semibold).foregroundStyle(.orange).textSelection(.enabled)
+    ).font(.callout).fontWeight(.semibold).foregroundStyle(Look.amber).textSelection(.enabled)
   }
   func checklistSummary(_ action: Action) -> String {
     guard case .search(let query) = action else { return action.description }
@@ -2689,11 +2678,11 @@ struct Panel: View {
     HStack(alignment: .top, spacing: 6) {
       Image(systemName: "hand.raised")
         .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Color.white.opacity(0.45))
+        .foregroundStyle(Look.quiet)
         .padding(.top, 1)
       Text(message)
         .font(.system(size: 11))
-        .foregroundStyle(Color.white.opacity(0.56))
+        .foregroundStyle(Look.quiet)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
     }

@@ -215,7 +215,7 @@ private struct VoiceCircleButton: View {
       Circle()
         .fill(Look.falls)
         .overlay {
-          Circle().strokeBorder(Color.white.opacity(hovered ? 0.55 : 0.28), lineWidth: 0.75)
+          Circle().strokeBorder(Look.line.opacity(hovered ? 1.5 : 1.0), lineWidth: 0.75)
         }
         .shadow(color: Look.falls.opacity(hovered ? 0.45 : 0.28), radius: hovered ? 9 : 6, x: 0, y: 2)
     case .cancelCompact, .cancelActive:

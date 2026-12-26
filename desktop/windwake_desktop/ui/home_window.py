@@ -29,6 +29,7 @@ from .task_views import AgentCardView, LogMark
 from .theme import qcolor, rgba, theme
 from .widgets import (
     AirflowBackdrop,
+    AirflowProgressLine,
     AirflowRibbon,
     Card,
     Divider,
@@ -46,7 +47,7 @@ class PromptEdit(QLineEdit):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setProperty("flat", True)
-        self.setFont(theme().font(27, 400, "serif"))
+        self.setFont(theme().font(27, 500, "sans"))
         self.setPlaceholderText("")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setClearButtonEnabled(False)
@@ -61,8 +62,8 @@ class PromptEdit(QLineEdit):
         self._restyle()
 
     def _restyle(self) -> None:
-        self.setFont(theme().font(27, 400, "serif"))
-        self._placeholder.setFont(theme().font(27, 400, "serif"))
+        self.setFont(theme().font(27, 500, "sans"))
+        self._placeholder.setFont(theme().font(27, 500, "sans"))
         self._placeholder.setStyleSheet(f"color: {rgba(theme().palette.quiet, 0.82)}; background: transparent;")
         self._placeholder.setGeometry(self.rect())
         self._sync_placeholder(self.text())
@@ -114,7 +115,7 @@ class ExampleRow(QWidget):
         layout.setSpacing(8)
         self._button = QPushButton(text)
         self._button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._button.setFont(theme().font(15.5, 400, "serif"))
+        self._button.setFont(theme().font(15.5, 400, "sans"))
         self._button.setFlat(True)
         self._button.setStyleSheet("QPushButton { text-align: left; background: transparent; border: none; padding: 6px 4px; }")
         self._button.clicked.connect(lambda: self.chosen.emit(text))
@@ -126,7 +127,7 @@ class ExampleRow(QWidget):
         self._restyle()
 
     def _restyle(self) -> None:
-        self._button.setFont(theme().font(15.5, 400, "serif"))
+        self._button.setFont(theme().font(15.5, 400, "sans"))
         self._button.setStyleSheet(
             f"QPushButton {{ text-align: left; background: transparent; border: none; padding: 6px 4px; color: {theme().palette.falls}; }}"
             f"QPushButton:hover {{ color: {theme().palette.ink}; }}"
@@ -157,7 +158,7 @@ class HistoryRow(QFrame):
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(3)
-        self._request = make_label(item.request, 15.5, 400, "ink", family="serif", wrap=True)
+        self._request = make_label(item.request, 15, 500, "ink", family="sans", wrap=True)
         text_col.addWidget(self._request)
         time_text = item.timestamp.strftime("%H:%M") if isinstance(item.timestamp, datetime) else ""
         status_row = QHBoxLayout()
@@ -196,7 +197,7 @@ class HistoryRow(QFrame):
         return result[:169].rstrip() + "…"
 
     def _restyle(self) -> None:
-        self._request.setFont(theme().font(15.5, 400, "serif"))
+        self._request.setFont(theme().font(15, 500, "sans"))
         self._status.setFont(theme().font(11, 600))
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
@@ -329,6 +330,14 @@ class HomeWindow(QMainWindow):
         layout.setSpacing(0)
         self._ribbon = AirflowRibbon(96)
         layout.addWidget(self._ribbon)
+        self._idle_progress_wrap = QWidget()
+        self._idle_progress_wrap.setFixedHeight(96)
+        prog_layout = QHBoxLayout(self._idle_progress_wrap)
+        prog_layout.setContentsMargins(56, 0, 56, 0)
+        self._idle_progress = AirflowProgressLine(3)
+        prog_layout.addWidget(self._idle_progress)
+        self._idle_progress_wrap.hide()
+        layout.addWidget(self._idle_progress_wrap)
         self._prompt = PromptEdit()
         self._prompt.textEdited.connect(self._on_prompt_edited)
         self._prompt.returnPressed.connect(self._submit_prompt)
@@ -383,6 +392,8 @@ class HomeWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "_active_page_layout"):
             self._update_active_margins()
+        if hasattr(self, "_data_button"):
+            self._refresh_footer()
 
     # --- Drawer --------------------------------------------------------------
     def _build_drawer(self) -> QWidget:
@@ -614,6 +625,7 @@ class HomeWindow(QMainWindow):
         self.c.reset_remote_notice()
         self._drawer_scroll.setVisible(True)
         self._drawer_button.setToolTip("Hide setup and history")
+        self._drawer_button.setAccessibleName("Hide setup and history")
         self._rebuild_drawer()
         self._drawer_scroll.verticalScrollBar().setValue(0)
 
@@ -747,7 +759,7 @@ class HomeWindow(QMainWindow):
         self._backdrop.update()
 
     def _apply_theme(self) -> None:
-        self._prompt.setFont(theme().font(27, 400, "serif"))
+        self._prompt.setFont(theme().font(27, 500, "sans"))
         self._hint.setFont(theme().font(12.5, 400, "sans"))
         self._style_footer()
         self._update_appearance_button()
@@ -777,17 +789,26 @@ class HomeWindow(QMainWindow):
         self._refresh_idle_state()
 
     def _refresh_footer(self) -> None:
-        self._provider_button.setText("AI · " + self.c.provider_summary())
-        self._speech_button.setText("Speech · " + self.c.speech_label())
+        narrow = self.width() < 600
+        provider_text = "AI · " + self.c.provider_summary()
+        speech_text = "Speech · " + self.c.speech_label()
+        if narrow:
+            if len(provider_text) > 24:
+                provider_text = provider_text[:23].rstrip() + "…"
+            if len(speech_text) > 22:
+                speech_text = speech_text[:21].rstrip() + "…"
+        self._provider_button.setText(provider_text)
+        self._speech_button.setText(speech_text)
         self._speech_button.setToolTip("Open local speech settings")
-        self._provider_button.setToolTip("Open AI provider and model settings")
-        show_hotkey = self.c.hotkey_enabled()
+        self._provider_button.setToolTip("Open AI provider and model settings · " + self.c.provider_summary())
+        show_hotkey = self.c.hotkey_enabled() and not narrow
         self._hotkey_label.setVisible(show_hotkey)
         self._hotkey_label.setToolTip(self.c.hotkey_status_text())
         snap = self.c.snapshot()
         active = snap.is_active or bool(self._prompt.text().strip())
         self._esc_label.setVisible(active)
-        self._dot2.setVisible(True)
+        self._dot2.setVisible(not narrow)
+        self._data_button.setVisible(not narrow)
 
     def _display_phase(self) -> tuple[TaskPhase, bool]:
         snap = self.c.snapshot()
@@ -815,7 +836,11 @@ class HomeWindow(QMainWindow):
         listening = bool(busy_voice.get("listening"))
         transcribing = bool(busy_voice.get("transcribing"))
         has_draft = bool(text.strip())
-        self._ribbon.set_live(listening)
+        show_progress = transcribing or self.c.has_pending_speech_preview()
+        self._ribbon.setVisible(not show_progress)
+        self._ribbon.set_live(listening and not show_progress)
+        self._idle_progress_wrap.setVisible(show_progress)
+        self._idle_progress.set_active(show_progress)
         self._mic_button.set_live(listening)
         self._cancel_button.setVisible(listening or transcribing or has_draft or self.c.has_pending_speech_preview())
         self._cancel_button.setText("Stop" if (listening or transcribing) else "Cancel")

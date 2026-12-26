@@ -62,18 +62,22 @@ struct ChatGPTConnectionView: View {
       HStack(spacing: 8) {
         if providers.isChatGPTSigningIn {
           Button("Cancel sign-in") { providers.cancelChatGPTSignIn() }
-            .buttonStyle(.bordered)
+            .buttonStyle(WordButton())
           ProgressView().controlSize(.small)
         } else {
           Button("Continue with ChatGPT") { providers.connectChatGPT() }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(WordButton(isMain: true))
             .disabled(!acknowledgedConsent)
         }
       }
     }
-    .padding(10)
+    .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Look.fill, in: RoundedRectangle(cornerRadius: 8))
+    .background(Look.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .strokeBorder(Look.line, lineWidth: 0.8)
+    }
   }
 
   private func connectedCard(_ profile: SIWCProfile) -> some View {
@@ -124,36 +128,35 @@ struct ChatGPTConnectionView: View {
       HStack(spacing: 8) {
         if providers.isChatGPTSigningIn {
           Button("Cancel sign-in") { providers.cancelChatGPTSignIn() }
-            .buttonStyle(.bordered)
+            .buttonStyle(WordButton())
           ProgressView().controlSize(.small)
         } else if !profile.isSignedIn {
           Button("Continue with ChatGPT") { providers.reconnectChatGPT(profileID: profile.id) }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(WordButton(isMain: true))
           Button("Add account") { providers.connectChatGPT() }
-            .buttonStyle(.bordered)
+            .buttonStyle(WordButton())
           Button("Remove", role: .destructive) {
             providers.removeChatGPTAccount(profileID: profile.id)
           }
-          .buttonStyle(.bordered)
+          .buttonStyle(WordButton(isDestructive: true))
         } else {
           if !profile.planUsageEnabled {
             Button("Enable ChatGPT plan usage") {
               providers.enableChatGPTPlanUsage(profileID: profile.id)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(WordButton(isMain: true))
           } else {
             Button("Reconnect") { providers.reconnectChatGPT(profileID: profile.id) }
-              .buttonStyle(.bordered)
+              .buttonStyle(WordButton())
           }
           Button("Add account") { providers.connectChatGPT() }
-            .buttonStyle(.bordered)
+            .buttonStyle(WordButton())
           Button("Sign out", role: .destructive) {
             providers.disconnectChatGPT(profileID: profile.id)
           }
-          .buttonStyle(.bordered)
+          .buttonStyle(WordButton(isDestructive: true))
         }
       }
-      .controlSize(.small)
 
       if profile.isSignedIn && !profile.planUsageEnabled {
         Text(

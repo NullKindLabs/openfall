@@ -291,7 +291,7 @@ import SwiftUI
   var showsTask: Bool { task.map { $0.state != .idle } ?? false }
   /// There is a line to type or speak into. While a task runs, there is nothing to add to it.
   var takesRequest: Bool { isOpen && !(showsTask && task?.state.isActive == true) }
-  var width: CGFloat { takesRequest ? 548 : task?.state.isAtWork == true ? 430 : 492 }
+  var width: CGFloat { takesRequest ? 548 : task?.state.isAtWork == true ? 480 : 492 }
 
   private func show(takesKeyboard: Bool = true) {
     if let panel {

@@ -14,9 +14,11 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QRadialGradient,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -64,15 +66,11 @@ class AirflowBackdrop(QWidget):
             painter.fillRect(rect, gradient)
             sheen = QColor(p.falls)
             sheen.setAlphaF(0.14 if p.is_dark else 0.08)
-            radial = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            radius = max(420.0, rect.width() * 0.65)
+            radial = QRadialGradient(QPointF(rect.center().x(), rect.top()), radius)
             radial.setColorAt(0.0, sheen)
-            radial.setColorAt(0.55, QColor(sheen.red(), sheen.green(), sheen.blue(), 0))
-            # Soft top wash approximating the radial sheen in Look.swift.
-            box = QRectF(rect.x() - rect.width() * 0.2, rect.y() - rect.height() * 0.75, rect.width() * 1.4, rect.height() * 1.5)
-            grad2 = QLinearGradient(box.topLeft(), box.bottomLeft())
-            grad2.setColorAt(0.0, sheen)
-            grad2.setColorAt(1.0, QColor(0, 0, 0, 0))
-            painter.fillRect(rect, grad2)
+            radial.setColorAt(1.0, QColor(sheen.red(), sheen.green(), sheen.blue(), 0))
+            painter.fillRect(rect, radial)
         finally:
             painter.end()
 
@@ -261,7 +259,7 @@ class AirflowProgressLine(QWidget):
                 return
             radius = h / 2.0
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(qcolor(p.falls if p.is_dark else "#244669", 0.15))
+            painter.setBrush(qcolor("#A6D4FF" if p.is_dark else "#244669", 0.15))
             painter.drawRoundedRect(QRectF(0, 0, w, h), radius, radius)
             gradient = QLinearGradient(0, 0, w, 0)
             gradient.setColorAt(0.0, QColor(p.ribbon[0]))
@@ -341,16 +339,47 @@ class AirflowWaveBadge(QWidget):
 
 
 class _PhaseIndicator(QWidget):
+    REST = (0.34, 0.72, 1.0, 0.46, 0.78, 0.30)
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._phase = TaskPhase.idle()
         self._paused = False
         self.setFixedSize(16, 16)
+        self._clock = QElapsedTimer()
+        self._timer = QTimer(self)
+        self._timer.setInterval(42)
+        self._timer.timeout.connect(self._tick)
+        theme().changed.connect(self._sync)
+
+    def _sync(self) -> None:
+        live = (not self._paused) and self._phase.kind == PhaseKind.LISTENING
+        if live and not theme().reduce_motion and self.isVisible():
+            if not self._clock.isValid():
+                self._clock.start()
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+            self._clock.invalidate()
+        self.update()
+
+    def _tick(self) -> None:
+        if self.isVisible() and not self._paused and self._phase.kind == PhaseKind.LISTENING and not theme().reduce_motion:
+            self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self._timer.stop()
 
     def set_state(self, phase: TaskPhase, paused: bool) -> None:
         self._phase = phase
         self._paused = paused
-        self.update()
+        self._sync()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -367,7 +396,11 @@ class _PhaseIndicator(QWidget):
             if phase.kind == PhaseKind.LISTENING:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(color)
-                for idx, h in enumerate((4, 9, 12, 7, 10, 5)):
+                animate = (not theme().reduce_motion) and self._clock.isValid()
+                t = (self._clock.elapsed() / 1000.0) if animate else 0.0
+                for idx, ratio in enumerate(self.REST):
+                    wobble = (0.58 + 0.42 * abs(math.sin(t * 5.2 + idx * 0.85))) if animate else 1.0
+                    h = max(3.0, 12.0 * ratio * wobble)
                     x = 1.5 + idx * 2.3
                     painter.drawRoundedRect(QRectF(x, 8 - h / 2, 1.8, h), 0.9, 0.9)
                 return
@@ -516,9 +549,11 @@ class IconButton(QPushButton):
             p = theme().palette
             rect = QRectF(self.rect())
             fill_alpha = 0.16 if (self._pressed or self.isDown()) else (0.12 if self._hover else 0.07)
-            painter.setPen(Qt.PenStyle.NoPen)
+            line_hex = "#A6D4FF" if p.is_dark else "#244669"
+            line_alpha = 0.18 if self._hover else 0.11
+            painter.setPen(QPen(qcolor(line_hex, line_alpha), 0.8))
             painter.setBrush(qcolor(p.falls if p.is_dark else "#142C4A", fill_alpha))
-            painter.drawEllipse(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+            painter.drawEllipse(rect.adjusted(0.6, 0.6, -0.6, -0.6))
             if self.hasFocus():
                 pen = QPen(qcolor(p.falls, 0.75), 1.2)
                 painter.setPen(pen)
@@ -625,6 +660,8 @@ class ToggleSwitch(QAbstractButton):
         try:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             p = theme().palette
+            if not self.isEnabled():
+                painter.setOpacity(0.42)
             rect = QRectF(1, 2, self.width() - 2, self.height() - 4)
             radius = rect.height() / 2
             if self.isChecked():
@@ -645,8 +682,6 @@ class ToggleSwitch(QAbstractButton):
                 painter.setPen(QPen(qcolor(p.falls, 0.8), 1.2))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRoundedRect(QRectF(0.5, 1.5, self.width() - 1, self.height() - 3), radius + 1, radius + 1)
-            if not self.isEnabled():
-                painter.setOpacity(0.4)
         finally:
             painter.end()
 
@@ -705,12 +740,58 @@ class Divider(QWidget):
             painter.end()
 
 
+class AirflowComboBox(QComboBox):
+    """QComboBox that always renders a crisp Airflow chevron across Qt styles."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._hover = False
+        theme().changed.connect(self.update)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        super().leaveEvent(event)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        try:
+            p = theme().palette
+            color = qcolor(p.ink if (self._hover and self.isEnabled()) else p.quiet, 0.9 if self.isEnabled() else 0.45)
+            size = 13.0
+            x = self.width() - 21.0
+            y = (self.height() - size) / 2.0
+            paint_glyph(painter, "chevron-down", QRectF(x, y, size, size), color, stroke=1.7)
+        finally:
+            painter.end()
+
+
 class WrapLabel(QLabel):
-    """Word-wrapped label whose minimum width is not forced tall at width 0."""
+    """Word-wrapped label that reports wrapped height so scroll areas never squash lines."""
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
         metrics = self.fontMetrics()
-        return QSize(0, metrics.height() + 2)
+        min_one_line = metrics.height() + 2
+        width = self.width()
+        if width > 24:
+            wrapped = self.heightForWidth(width)
+            if wrapped > min_one_line:
+                return QSize(0, wrapped)
+        return QSize(0, min_one_line)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self.updateGeometry()
 
 
 def make_label(
@@ -731,5 +812,8 @@ def make_label(
     label.setTextFormat(Qt.TextFormat.PlainText)
     if selectable:
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-    label.setSizePolicy(QSizePolicy.Policy.Preferred if wrap else QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+    if wrap:
+        label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+    else:
+        label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
     return label

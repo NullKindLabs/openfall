@@ -12,20 +12,40 @@ enum SettingsPage: String, CaseIterable {
 }
 
 /// The standard settings window, ⌘,.
+/// All seven tabs share the Windwake Airflow backdrop and Ice accent, and resize cleanly
+/// without clipping tall forms.
 struct SettingsView: View {
   @Bindable var model: AppModel
 
   var body: some View {
     TabView(selection: $model.settingsPage) {
-      Tab(SettingsPage.general.rawValue, systemImage: "gearshape", value: .general) { SettingsForm(model: model, page: .general) }
-      Tab(SettingsPage.voice.rawValue, systemImage: "waveform", value: .voice) { SettingsForm(model: model, page: .voice) }
-      Tab(SettingsPage.ai.rawValue, systemImage: "sparkle", value: .ai) { SettingsForm(model: model, page: .ai) }
-      Tab(SettingsPage.control.rawValue, systemImage: "cursorarrow.rays", value: .control) { SettingsForm(model: model, page: .control) }
-      Tab(SettingsPage.privacy.rawValue, systemImage: "hand.raised", value: .privacy) { SettingsForm(model: model, page: .privacy) }
-      Tab(SettingsPage.memory.rawValue, systemImage: "brain", value: .memory) { SettingsForm(model: model, page: .memory) }
-      Tab(SettingsPage.permissions.rawValue, systemImage: "lock.shield", value: .permissions) { SettingsForm(model: model, page: .permissions) }
+      Tab(SettingsPage.general.rawValue, systemImage: "gearshape", value: .general) {
+        SettingsForm(model: model, page: .general)
+      }
+      Tab(SettingsPage.voice.rawValue, systemImage: "waveform", value: .voice) {
+        SettingsForm(model: model, page: .voice)
+      }
+      Tab(SettingsPage.ai.rawValue, systemImage: "sparkle", value: .ai) {
+        SettingsForm(model: model, page: .ai)
+      }
+      Tab(SettingsPage.control.rawValue, systemImage: "cursorarrow.rays", value: .control) {
+        SettingsForm(model: model, page: .control)
+      }
+      Tab(SettingsPage.privacy.rawValue, systemImage: "hand.raised", value: .privacy) {
+        SettingsForm(model: model, page: .privacy)
+      }
+      Tab(SettingsPage.memory.rawValue, systemImage: "brain", value: .memory) {
+        SettingsForm(model: model, page: .memory)
+      }
+      Tab(SettingsPage.permissions.rawValue, systemImage: "lock.shield", value: .permissions) {
+        SettingsForm(model: model, page: .permissions)
+      }
     }
-    .frame(width: 720, height: 640)
+    .frame(
+      minWidth: 680, idealWidth: 740, maxWidth: 960,
+      minHeight: 560, idealHeight: 680, maxHeight: 920
+    )
+    .background { AirflowBackdrop() }
     .tint(Look.falls)
     .onAppear {
       model.checkPermissions()
@@ -62,9 +82,13 @@ struct SettingsForm: View {
           }
         }
         .formStyle(.grouped)
-        .fixedSize(horizontal: false, vertical: true)
+        .scrollContentBackground(.hidden)
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { AirflowBackdrop() }
       }
     }
+    .tint(Look.falls)
   }
 
   private func toggle(_ title: String, _ detail: String, _ value: Binding<Bool>) -> some View {
@@ -91,6 +115,7 @@ struct SettingsForm: View {
     Section {
       LabeledContent {
         Button("Open") { openWindow(id: "steps") }
+          .buttonStyle(WordButton())
       } label: {
         Text("Step by step")
         Text("Preview and approve single steps, and save them as workflows.")
@@ -110,7 +135,8 @@ struct SettingsForm: View {
         "Windwake starts soon after you stop talking. Turn this on if it cuts you off.", $bar.isPatient)
     } footer: {
       Text("While the bar is listening, talk nearby that sounds like a request can start one. The microphone button silences it.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
     SpeechSettingsSection(service: model.speech)
       .onChange(of: bar.listensForName) { _, isOn in
@@ -131,11 +157,16 @@ struct SettingsForm: View {
         LabeledContent {
           HStack(spacing: 8) {
             SecureField("OpenCode key", text: $providers.key, prompt: Text("Paste key"))
-              .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 170)
+              .labelsHidden()
+              .textFieldStyle(.roundedBorder)
+              .frame(minWidth: 160, maxWidth: 220)
             if model.providers.hasSavedKey, model.providers.isKeySaved || model.providers.key.isEmpty {
               Button("Remove") { model.providers.forgetKey() }
+                .buttonStyle(WordButton(isDestructive: true))
             } else {
-              Button("Save") { model.providers.saveKey() }.disabled(model.providers.key.isEmpty)
+              Button("Save") { model.providers.saveKey() }
+                .buttonStyle(WordButton(isMain: true))
+                .disabled(model.providers.key.isEmpty)
             }
           }
         } label: {
@@ -152,7 +183,7 @@ struct SettingsForm: View {
             Button("Clear session key", role: .destructive) {
               model.providers.clearOpenCodeSessionKey()
             }
-            .controlSize(.small)
+            .buttonStyle(WordButton(isDestructive: true))
           } label: {
             Text("Session access")
             Text("Cancels active OpenCode requests and removes the key from memory and Keychain.")
@@ -165,7 +196,8 @@ struct SettingsForm: View {
       }
     } footer: {
       Text(providerFooter)
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
 
     Section("Model") {
@@ -184,11 +216,13 @@ struct SettingsForm: View {
           Button(model.providers.isTesting ? "Testing…" : "Test") {
             model.providers.testConnection()
           }
+          .buttonStyle(WordButton(isMain: model.providers.connection == nil))
           .disabled(model.providers.selectionSnapshot() == nil || model.providers.isTesting)
         }
       } label: {
         Text(model.providers.activeSourceLabel)
         Text(testStatusDetail)
+          .fixedSize(horizontal: false, vertical: true)
       }
       LabeledContent("Tokens this session", value: model.tokens.formatted())
     }
@@ -265,7 +299,8 @@ struct SettingsForm: View {
         .disabled(model.approvals.everyday)
     } footer: {
       Text("Password fields, password managers, terminals and System Settings stay off limits either way.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
     Section {
       Toggle(
@@ -294,12 +329,14 @@ struct SettingsForm: View {
       Text("Automations")
     } footer: {
       Text("Calendar access is off until you turn it on here; events are read only while Automations → Triggers is on and an enabled workflow uses a calendar trigger. Clipboard triggers stay opt-in per workflow and observe only the change counter. Approvals still apply to every sensitive unattended step.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
     Section {
       LabeledContent {
         if model.canControl { Status(isGood: true, text: "Allowed") } else {
           Button("Allow…") { model.allowControl() }
+            .buttonStyle(WordButton(isMain: true))
         }
       } label: {
         Text("Accessibility")
@@ -308,6 +345,7 @@ struct SettingsForm: View {
       LabeledContent {
         if model.microphone == .authorized { Status(isGood: true, text: "Allowed") } else {
           Button("Allow…") { model.allowMicrophone() }
+            .buttonStyle(WordButton(isMain: true))
         }
       } label: {
         Text("Microphone")
@@ -323,6 +361,7 @@ private struct Status: View {
   let text: String
   var body: some View {
     Label(text, systemImage: isGood ? "checkmark" : "exclamationmark.triangle")
+      .font(Look.ours(12, .medium))
       .foregroundStyle(isGood ? Look.moss : Look.amber)
   }
 }

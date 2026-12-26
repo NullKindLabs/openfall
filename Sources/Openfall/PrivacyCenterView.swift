@@ -9,26 +9,57 @@ struct PrivacyCenterView: View {
   @Bindable var privacy: PrivacyController
   @Bindable var capture: ScreenCaptureController
   @Bindable var workspace: WorkspaceController
+  var showsHeader = false
+  @Environment(\.dismiss) private var dismiss
 
   @State private var newProfileName = ""
   @State private var selectedProfileEditorID: UUID?
 
   var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 16) {
-        indicatorCard
-        modesCard
-        profilesCard
-        capturePrivacyCard
-        redactionCard
-        performanceCard
-        outgoingPreviewCard
-        networkCard
-        retentionCard
-        wipeCard
+    VStack(spacing: 0) {
+      if showsHeader {
+        HStack(spacing: 10) {
+          Image(systemName: privacy.indicator.symbol)
+            .font(Look.ours(15, .semibold))
+            .foregroundStyle(tint(privacy.indicator.level))
+            .accessibilityHidden(true)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Privacy Center")
+              .font(Look.ours(16, .semibold))
+              .foregroundStyle(Look.ink)
+              .accessibilityAddTraits(.isHeader)
+            Text("Profiles, read-only & private modes, redaction, network log, and local data wipe.")
+              .font(Look.ours(11.5))
+              .foregroundStyle(Look.quiet)
+              .lineLimit(1)
+          }
+          Spacer(minLength: 8)
+          Button("Done") { dismiss() }
+            .buttonStyle(WordButton(isMain: true))
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("Close Privacy Center")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        Rectangle().fill(Look.line).frame(height: 1)
       }
-      .padding(18)
-      .frame(maxWidth: 760, alignment: .leading)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 16) {
+          indicatorCard
+          modesCard
+          profilesCard
+          capturePrivacyCard
+          redactionCard
+          performanceCard
+          outgoingPreviewCard
+          networkCard
+          retentionCard
+          wipeCard
+        }
+        .padding(18)
+        .frame(maxWidth: 760, alignment: .leading)
+      }
+      .scrollBounceBehavior(.basedOnSize)
     }
     .background { AirflowBackdrop() }
     .tint(Look.falls)

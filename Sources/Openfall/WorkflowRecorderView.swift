@@ -336,7 +336,7 @@ import SwiftUI
   private func showIndicatorPanel(appName: String) {
     hideIndicatorPanel()
     let panel = RecorderIndicatorPanel(
-      contentRect: NSRect(x: 0, y: 0, width: 360, height: 48),
+      contentRect: NSRect(x: 0, y: 0, width: 380, height: 52),
       styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
     panel.title = "Watch & Learn recording"
     panel.isFloatingPanel = true
@@ -353,7 +353,7 @@ import SwiftUI
         onStop: { [weak self] in self?.stopRecording() }))
     if let frame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
       panel.setFrame(
-        NSRect(x: frame.midX - 180, y: frame.maxY - 70, width: 360, height: 48), display: true)
+        NSRect(x: frame.midX - 190, y: frame.maxY - 74, width: 380, height: 52), display: true)
     }
     panel.orderFrontRegardless()
     indicatorPanel = panel
@@ -373,38 +373,69 @@ private final class RecorderIndicatorPanel: NSPanel {
 private struct RecorderIndicatorView: View {
   let appName: String
   let onStop: () -> Void
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
+    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
     HStack(spacing: 10) {
-      Circle()
-        .fill(Color.red)
-        .frame(width: 10, height: 10)
+      ZStack {
+        Circle()
+          .fill(Look.danger.opacity(0.22))
+          .frame(width: 18, height: 18)
+        Circle()
+          .fill(Look.danger)
+          .frame(width: 8, height: 8)
+      }
+      .accessibilityHidden(true)
+
       VStack(alignment: .leading, spacing: 1) {
         Text("Recording demonstration")
-          .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(Color.white.opacity(0.95))
+          .font(Look.ours(12, .semibold))
+          .foregroundStyle(Look.ink)
+          .lineLimit(1)
         Text(appName)
-          .font(.system(size: 11))
-          .foregroundStyle(Color.white.opacity(0.65))
+          .font(Look.ours(11))
+          .foregroundStyle(Look.quiet)
           .lineLimit(1)
       }
+
       Spacer(minLength: 8)
+
       Button("Stop") { onStop() }
-        .buttonStyle(.borderedProminent)
-        .tint(.red)
-        .controlSize(.small)
+        .buttonStyle(RecorderStopButtonStyle())
         .accessibilityLabel("Stop recording")
+        .accessibilityHint("Ends the visible Watch & Learn demonstration and opens review.")
     }
     .padding(.horizontal, 14)
-    .padding(.vertical, 8)
-    .background(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .fill(Color.black.opacity(0.88))
-    )
+    .padding(.vertical, 9)
+    .background(Look.surfaceStrong.opacity(colorScheme == .dark ? 0.94 : 0.97), in: shape)
     .overlay {
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .strokeBorder(Color.red.opacity(0.55), lineWidth: 1)
+      shape.strokeBorder(Look.danger.opacity(0.55), lineWidth: 1.1)
     }
+    .tint(Look.falls)
+  }
+}
+
+private struct RecorderStopButtonStyle: ButtonStyle {
+  @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var isHovered = false
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .font(Look.ours(11.5, .semibold))
+      .foregroundStyle(Look.onDanger)
+      .lineLimit(1)
+      .fixedSize()
+      .padding(.horizontal, 12)
+      .frame(height: 26)
+      .background(
+        Look.danger.opacity(configuration.isPressed ? 0.85 : (isHovered ? 0.92 : 1.0)),
+        in: Capsule())
+      .opacity(isEnabled ? 1 : 0.4)
+      .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.97 : 1))
+      .onHover { isHovered = $0 }
+      .contentShape(Capsule())
   }
 }
 
@@ -434,163 +465,333 @@ struct WorkflowRecorderView: View {
   }
 
   var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 14) {
-        HStack {
-          Image(systemName: "record.circle")
-            .foregroundStyle(.red)
-          Text("Watch & Learn")
-            .font(.title3.weight(.semibold))
-          Spacer()
-          if controller.recording {
-            Label("Visible recording", systemImage: "eye")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.red)
+    VStack(spacing: 0) {
+      header
+      Rectangle().fill(Look.line).frame(height: 1)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          if let draft = controller.draft {
+            review(draft)
+          } else if controller.recording {
+            recording
+          } else {
+            consent
+          }
+
+          if !controller.errorMessage.isEmpty {
+            banner(controller.errorMessage, symbol: "exclamationmark.triangle.fill", tint: Look.danger)
+              .accessibilityLabel("Recorder error: \(controller.errorMessage)")
           }
         }
-
-        if let draft = controller.draft {
-          review(draft)
-        } else if controller.recording {
-          recording
-        } else {
-          consent
-        }
-
-        if !controller.errorMessage.isEmpty {
-          Text(controller.errorMessage)
-            .font(.system(size: 12))
-            .foregroundStyle(.red)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        Text(controller.statusMessage)
-          .font(.system(size: 12))
-          .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
       }
-      .padding(20)
-      .frame(minWidth: 540, alignment: .leading)
+      .scrollBounceBehavior(.basedOnSize)
+      Rectangle().fill(Look.line).frame(height: 1)
+      footer
     }
-    .frame(minHeight: 360)
+    .frame(minWidth: 520, idealWidth: 580, minHeight: 380, idealHeight: 460)
+    .background { AirflowBackdrop() }
+    .tint(Look.falls)
     .onDisappear { controller.teardown() }
   }
 
+  private var header: some View {
+    HStack(spacing: 10) {
+      Image(systemName: "record.circle")
+        .font(Look.ours(15, .semibold))
+        .foregroundStyle(Look.danger)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text("Watch & Learn")
+          .font(Look.ours(16, .semibold))
+          .foregroundStyle(Look.ink)
+          .accessibilityAddTraits(.isHeader)
+        Text("Semantic Accessibility recording — no keystrokes, audio, or screenshots.")
+          .font(Look.ours(11.5))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(1)
+      }
+      Spacer(minLength: 8)
+      if controller.recording {
+        Label("Visible recording", systemImage: "eye")
+          .font(Look.ours(11, .semibold))
+          .foregroundStyle(Look.danger)
+          .padding(.horizontal, 9)
+          .padding(.vertical, 4)
+          .background(Look.danger.opacity(0.11), in: Capsule())
+          .overlay { Capsule().strokeBorder(Look.danger.opacity(0.32), lineWidth: 0.8) }
+      }
+      Button("Close") { dismiss() }
+        .buttonStyle(WordButton())
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel("Close Watch & Learn")
+    }
+    .padding(.horizontal, 20)
+    .padding(.vertical, 14)
+  }
+
+  private var footer: some View {
+    HStack(spacing: 10) {
+      Text(controller.statusMessage)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
+        .lineLimit(2)
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 8)
+      if controller.recording {
+        Button("Cancel") { controller.cancelRecording() }
+          .buttonStyle(WordButton())
+          .accessibilityHint("Discards this demonstration and stops recording.")
+      }
+    }
+    .padding(.horizontal, 20)
+    .padding(.vertical, 11)
+    .background(Look.fill.opacity(0.42))
+  }
+
   @ViewBuilder private var consent: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 14) {
       Text(
-        "Windwake records semantic Accessibility actions only while the red recording panel is visible. No keystrokes, screenshots, audio or clipboard contents are recorded."
+        "Windwake records semantic Accessibility actions only while the floating recording panel is visible. No keystrokes, screenshots, audio or clipboard contents are recorded."
       )
-      .font(.system(size: 12.5))
-      .foregroundStyle(.secondary)
+      .font(Look.ours(12.5))
+      .foregroundStyle(Look.quiet)
       .fixedSize(horizontal: false, vertical: true)
 
-      HStack {
-        Picker("App to demonstrate", selection: selectedAppBinding) {
-          ForEach(controller.availableApps, id: \.self) { Text($0).tag($0) }
+      card("App to demonstrate") {
+        HStack(spacing: 8) {
+          Picker("App to demonstrate", selection: selectedAppBinding) {
+            if controller.availableApps.isEmpty {
+              Text("No eligible apps running").tag("")
+            } else {
+              ForEach(controller.availableApps, id: \.self) { Text($0).tag($0) }
+            }
+          }
+          .disabled(controller.availableApps.isEmpty)
+          .accessibilityLabel("App to demonstrate")
+          Spacer(minLength: 6)
+          Button("Refresh") { controller.refreshApps() }
+            .buttonStyle(WordButton())
+            .accessibilityLabel("Refresh running apps")
         }
-        Button("Refresh") { controller.refreshApps() }
+        if controller.availableApps.isEmpty {
+          Text("Open an app such as Safari or Notes, then press Refresh. Terminals, password managers, System Settings, and Windwake are excluded.")
+            .font(Look.ours(11.5))
+            .foregroundStyle(Look.amber)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
-      .disabled(controller.availableApps.isEmpty)
+
+      card("What is recorded") {
+        VStack(alignment: .leading, spacing: 7) {
+          infoRow("Clicks on controls become semantic actions such as Click “Save”.", symbol: "cursorarrow.click")
+          infoRow("Text typed into ordinary fields becomes a required parameter with no stored value.", symbol: "text.cursor")
+          infoRow("Password fields, sensitive labels, password managers, terminals and System Settings are skipped.", symbol: "lock")
+          infoRow("The floating recording panel stays visible across Spaces until Stop.", symbol: "eye")
+        }
+      }
 
       Toggle(
         "I consent to recording semantic actions in this app until I press Stop.",
-        isOn: consentBinding)
+        isOn: consentBinding
+      )
+      .font(Look.ours(12.5, .medium))
+      .foregroundStyle(Look.ink)
 
-      VStack(alignment: .leading, spacing: 4) {
-        Label(
-          "Clicks on controls become semantic actions such as Click “Save”.",
-          systemImage: "cursorarrow.click")
-        Label(
-          "Text typed into ordinary fields becomes a required parameter with no stored value.",
-          systemImage: "text.cursor")
-        Label(
-          "Password fields, sensitive labels, password managers, terminals and System Settings are skipped.",
-          systemImage: "lock")
-        Label(
-          "The floating recording panel stays visible across Spaces until Stop.",
-          systemImage: "eye")
+      HStack(spacing: 8) {
+        Spacer()
+        Button("Start recording") { controller.beginRecording() }
+          .buttonStyle(WordButton(isMain: true))
+          .disabled(
+            !controller.consentAcknowledged || controller.selectedApp.isEmpty
+              || controller.availableApps.isEmpty)
+          .accessibilityHint("Shows the floating recording panel and begins observing semantic actions in the selected app.")
       }
-      .font(.system(size: 11.5))
-      .foregroundStyle(.secondary)
-
-      Button("Start recording") { controller.beginRecording() }
-        .buttonStyle(.borderedProminent)
-        .disabled(
-          !controller.consentAcknowledged || controller.selectedApp.isEmpty
-            || controller.availableApps.isEmpty)
     }
   }
 
   @ViewBuilder private var recording: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text("Recording \(controller.authorizedAppName ?? "the selected app")")
-        .font(.system(size: 14, weight: .semibold))
-      Text(
-        "Switch to that app and demonstrate. The floating red panel is always on screen; press its Stop button or Stop below."
-      )
-      .font(.system(size: 12.5))
-      .foregroundStyle(.secondary)
-      Text("Recorded actions: \(controller.recordedCount)")
-        .font(.system(size: 12))
-      Button("Stop recording") { controller.stopRecording() }
-        .buttonStyle(.borderedProminent)
-        .tint(.red)
+    card("Recording \(controller.authorizedAppName ?? "the selected app")") {
+      VStack(alignment: .leading, spacing: 10) {
+        AirflowProgressLine(height: 2.5)
+        Text(
+          "Switch to \(controller.authorizedAppName ?? "that app") and demonstrate. The floating recording panel stays on screen; press its Stop button or Stop below."
+        )
+        .font(Look.ours(12.5))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+
+        HStack(spacing: 10) {
+          Label("Recorded actions: \(controller.recordedCount)", systemImage: "list.number")
+            .font(Look.ours(12, .semibold).monospacedDigit())
+            .foregroundStyle(Look.ink)
+          Spacer(minLength: 8)
+          Button("Cancel") { controller.cancelRecording() }
+            .buttonStyle(WordButton())
+          Button("Stop recording") { controller.stopRecording() }
+            .buttonStyle(WordButton(isDestructive: true))
+            .accessibilityLabel("Stop recording")
+        }
+      }
     }
   }
 
   @ViewBuilder private func review(_ draft: RecordedDemonstration) -> some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text("Review demonstration")
-        .font(.system(size: 14, weight: .semibold))
-      Text(
-        "\(draft.actions.count) actions · \(draft.parameters.count) inputs · \(draft.skippedSensitiveEvents) sensitive fields skipped"
-      )
-      .font(.system(size: 12))
-      .foregroundStyle(.secondary)
+    VStack(alignment: .leading, spacing: 14) {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text("Review demonstration")
+          .font(Look.ours(14.5, .semibold))
+          .foregroundStyle(Look.ink)
+          .accessibilityAddTraits(.isHeader)
+        Spacer()
+        Text("\(draft.actions.count) actions · \(draft.parameters.count) inputs · \(draft.skippedSensitiveEvents) sensitive skipped")
+          .font(Look.ours(11.5).monospacedDigit())
+          .foregroundStyle(Look.quiet)
+      }
 
       if draft.actions.isEmpty {
-        Text("Nothing usable was recorded. Sensitive fields are skipped and typed text is never stored.")
-          .font(.system(size: 12))
-          .foregroundStyle(.secondary)
-      } else {
-        VStack(alignment: .leading, spacing: 4) {
-          ForEach(Array(draft.actions.enumerated()), id: \.offset) { item in
-            Text("\(item.offset + 1). \(item.element.summary)")
-              .font(.system(size: 12.5))
+        card("No actions captured") {
+          Text("Nothing usable was recorded. Sensitive fields are skipped and typed text is never stored.")
+            .font(Look.ours(12))
+            .foregroundStyle(Look.quiet)
+            .fixedSize(horizontal: false, vertical: true)
+          HStack {
+            Spacer()
+            Button("Record another") { controller.resetAfterReview() }
+              .buttonStyle(WordButton(isMain: true))
           }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+      } else {
+        card("Recorded steps") {
+          VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(draft.actions.enumerated()), id: \.offset) { item in
+              HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("\(item.offset + 1).")
+                  .font(Look.mono(11, .semibold))
+                  .foregroundStyle(Look.quiet)
+                  .frame(width: 22, alignment: .trailing)
+                Text(item.element.summary)
+                  .font(Look.ours(12.5))
+                  .foregroundStyle(Look.ink)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+            }
+          }
+        }
 
         if !draft.parameters.isEmpty {
-          VStack(alignment: .leading, spacing: 3) {
+          card("Parameters") {
             Text("Inputs are required parameters with no stored value. Edit the workflow to set defaults before replay.")
-              .font(.system(size: 11.5))
-              .foregroundStyle(.secondary)
+              .font(Look.ours(11.5))
+              .foregroundStyle(Look.quiet)
               .fixedSize(horizontal: false, vertical: true)
             ForEach(draft.parameters, id: \.key) { parameter in
               Text("{{\(parameter.key)}} · \(parameter.label)")
-                .font(.system(size: 11.5, design: .monospaced))
+                .font(Look.mono(11.5))
+                .foregroundStyle(Look.ink)
             }
           }
         }
 
-        TextField("Workflow name", text: workflowNameBinding)
-        TextField("Voice aliases (comma separated, optional)", text: aliasTextBinding)
-        HStack {
-          Button("Save workflow") {
-            guard let workflow = controller.buildWorkflow() else { return }
-            if onSave(workflow) {
-              dismiss()
-            } else {
-              controller.setError("Could not save this workflow. Check the status in Automations.")
+        card("Save as workflow") {
+          TextField("Workflow name", text: workflowNameBinding)
+            .textFieldStyle(.plain)
+            .font(Look.ours(13))
+            .foregroundStyle(Look.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Look.line, lineWidth: 0.85)
             }
+            .accessibilityLabel("Workflow name")
+
+          TextField("Voice aliases (comma separated, optional)", text: aliasTextBinding)
+            .textFieldStyle(.plain)
+            .font(Look.ours(12.5))
+            .foregroundStyle(Look.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Look.line, lineWidth: 0.85)
+            }
+            .accessibilityLabel("Voice aliases")
+
+          HStack(spacing: 8) {
+            Spacer()
+            Button("Record another") { controller.resetAfterReview() }
+              .buttonStyle(WordButton())
+            Button("Save workflow") {
+              guard let workflow = controller.buildWorkflow() else { return }
+              if onSave(workflow) {
+                dismiss()
+              } else {
+                controller.setError("Could not save this workflow. Check the status in Automations.")
+              }
+            }
+            .buttonStyle(WordButton(isMain: true))
+            .disabled(controller.workflowName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
           }
-          .buttonStyle(.borderedProminent)
-          Button("Record another") { controller.resetAfterReview() }
         }
       }
+    }
+  }
+
+  private func infoRow(_ text: String, symbol: String) -> some View {
+    HStack(alignment: .top, spacing: 8) {
+      Image(systemName: symbol)
+        .font(Look.ours(11.5, .semibold))
+        .foregroundStyle(Look.falls)
+        .frame(width: 16)
+        .padding(.top, 2)
+        .accessibilityHidden(true)
+      Text(text)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  @ViewBuilder private func card<Content: View>(
+    _ title: String, @ViewBuilder content: () -> Content
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text(title.uppercased())
+        .font(Look.ours(11, .semibold))
+        .foregroundStyle(Look.quiet)
+        .accessibilityAddTraits(.isHeader)
+      content()
+    }
+    .padding(14)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 14, style: .continuous)
+        .strokeBorder(Look.line, lineWidth: 0.85)
+    }
+  }
+
+  private func banner(_ text: String, symbol: String, tint: Color) -> some View {
+    HStack(alignment: .top, spacing: 8) {
+      Image(systemName: symbol)
+        .font(Look.ours(12, .semibold))
+        .foregroundStyle(tint)
+        .accessibilityHidden(true)
+      Text(text)
+        .font(Look.ours(12))
+        .foregroundStyle(Look.ink)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .strokeBorder(tint.opacity(0.32), lineWidth: 0.85)
     }
   }
 }

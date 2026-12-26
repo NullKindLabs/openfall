@@ -55,10 +55,11 @@ struct HomeWindow: View {
   var body: some View {
     GeometryReader { proxy in
       let isNarrow = proxy.size.width < 540
+      let isCompactHeader = proxy.size.width < 660
       let isShort = proxy.size.height < 480
 
       VStack(alignment: .leading, spacing: 0) {
-        header(isNarrow: isNarrow)
+        header(isNarrow: isNarrow, isCompactHeader: isCompactHeader)
           .padding(.leading, 72)
           .padding(.trailing, isNarrow ? 14 : 20)
           .padding(.top, 12)
@@ -157,19 +158,20 @@ struct HomeWindow: View {
     }
     .sheet(isPresented: $showsPrivacyCenter) {
       PrivacyCenterView(
-        privacy: model.privacy, capture: model.capture, workspace: model.workspace)
-        .frame(minWidth: 700, minHeight: 600)
+        privacy: model.privacy, capture: model.capture, workspace: model.workspace,
+        showsHeader: true)
+        .frame(minWidth: 660, idealWidth: 740, minHeight: 540, idealHeight: 640)
     }
     .sheet(isPresented: $showsMemory) {
-      MemorySettingsView(memory: model.memory, privacy: model.privacy)
-        .frame(minWidth: 640, minHeight: 520)
+      MemorySettingsView(memory: model.memory, privacy: model.privacy, showsHeader: true)
+        .frame(minWidth: 600, idealWidth: 680, minHeight: 480, idealHeight: 580)
     }
     .sheet(
       isPresented: $showsAutomation,
       onDismiss: { model.refreshWorkspaceState() }
     ) {
       WorkflowAutomationView(controller: model.automation)
-        .frame(minWidth: 920, minHeight: 640)
+        .frame(minWidth: 740, idealWidth: 920, minHeight: 560, idealHeight: 660)
     }
     .sheet(
       isPresented: $showsWatchLearn,
@@ -186,81 +188,133 @@ struct HomeWindow: View {
 
   // MARK: Header
 
-  private func header(isNarrow: Bool) -> some View {
-    HStack(spacing: 10) {
+  private func header(isNarrow: Bool, isCompactHeader: Bool) -> some View {
+    HStack(spacing: isNarrow ? 6 : 8) {
       HStack(spacing: 8) {
         WindwakeIcon(size: 24)
-        Text("Windwake")
-          .font(Look.ours(14.5, .semibold))
-          .foregroundStyle(Look.ink)
-          .tracking(-0.3)
+        if !isNarrow {
+          Text("Windwake")
+            .font(Look.ours(14.5, .semibold))
+            .foregroundStyle(Look.ink)
+            .tracking(-0.3)
+        }
       }
       .accessibilityElement(children: .ignore)
       .accessibilityLabel("Windwake")
 
-      Spacer(minLength: 6)
+      Spacer(minLength: 4)
 
-      StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: !isNarrow)
+      StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: !isCompactHeader)
 
-      Button {
-        model.refreshWorkspaceState()
-        showsWorkspace = true
-      } label: {
-        Image(systemName: "square.grid.2x2")
-      }
-      .buttonStyle(SymbolButton())
-      .accessibilityLabel("Workspace dashboard")
-      .accessibilityHint("Shows tasks, approvals, queue, history, media, and diagnostics.")
-      .help("Workspace")
+      if isCompactHeader {
+        Menu {
+          Button {
+            model.refreshWorkspaceState()
+            showsWorkspace = true
+          } label: {
+            Label("Workspace dashboard", systemImage: "square.grid.2x2")
+          }
+          Button {
+            model.privacy.refreshIndicator(
+              captureStatus: model.capture.status, isListening: bar.isAnswering)
+            showsPrivacyCenter = true
+          } label: {
+            Label("Privacy center · \(model.privacy.indicator.title)", systemImage: model.privacy.indicator.symbol)
+          }
+          Button {
+            showsMemory = true
+          } label: {
+            Label("Local memory", systemImage: "brain")
+          }
+          Button {
+            showsControl = true
+          } label: {
+            Label("Desktop control", systemImage: model.agent.loop.isPaused ? "play.circle" : "cursorarrow.rays")
+          }
+          Button {
+            model.refreshWorkspaceState()
+            showsAutomation = true
+          } label: {
+            Label("Automations", systemImage: "square.stack.3d.up")
+          }
+        } label: {
+          Image(systemName: "ellipsis")
+            .font(Look.ours(11.5, .semibold))
+            .foregroundStyle(Look.quiet)
+            .frame(width: 28, height: 28)
+            .background(Look.fill, in: Circle())
+            .overlay { Circle().strokeBorder(Look.line.opacity(0.75), lineWidth: 0.75) }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .accessibilityLabel("More Windwake views")
+        .help("Workspace, Privacy, Memory, Control, and Automations")
+        .popover(isPresented: $showsControl, arrowEdge: .bottom) {
+          ControlCenterView(agent: model.agent)
+            .frame(width: 360)
+            .padding(4)
+        }
+      } else {
+        Button {
+          model.refreshWorkspaceState()
+          showsWorkspace = true
+        } label: {
+          Image(systemName: "square.grid.2x2")
+        }
+        .buttonStyle(SymbolButton())
+        .accessibilityLabel("Workspace dashboard")
+        .accessibilityHint("Shows tasks, approvals, queue, history, media, and diagnostics.")
+        .help("Workspace")
 
-      Button {
-        model.privacy.refreshIndicator(
-          captureStatus: model.capture.status, isListening: bar.isAnswering)
-        showsPrivacyCenter = true
-      } label: {
-        Image(systemName: model.privacy.indicator.symbol)
-      }
-      .buttonStyle(SymbolButton())
-      .accessibilityLabel("Privacy center")
-      .accessibilityValue(model.privacy.indicator.title)
-      .help("Privacy center · \(model.privacy.indicator.title)")
+        Button {
+          model.privacy.refreshIndicator(
+            captureStatus: model.capture.status, isListening: bar.isAnswering)
+          showsPrivacyCenter = true
+        } label: {
+          Image(systemName: model.privacy.indicator.symbol)
+        }
+        .buttonStyle(SymbolButton())
+        .accessibilityLabel("Privacy center")
+        .accessibilityValue(model.privacy.indicator.title)
+        .help("Privacy center · \(model.privacy.indicator.title)")
 
-      Button {
-        showsMemory = true
-      } label: {
-        Image(systemName: "brain")
-      }
-      .buttonStyle(SymbolButton())
-      .accessibilityLabel("Local memory")
-      .accessibilityHint("Optional opt-in local memory entries and settings.")
-      .help("Local memory")
+        Button {
+          showsMemory = true
+        } label: {
+          Image(systemName: "brain")
+        }
+        .buttonStyle(SymbolButton())
+        .accessibilityLabel("Local memory")
+        .accessibilityHint("Optional opt-in local memory entries and settings.")
+        .help("Local memory")
 
-      Button {
-        showsControl.toggle()
-      } label: {
-        Image(systemName: model.agent.loop.isPaused ? "play.circle" : "cursorarrow.rays")
-      }
-      .buttonStyle(SymbolButton())
-      .accessibilityLabel("Desktop control")
-      .accessibilityValue(model.agent.controlStatus.badgeText)
-      .accessibilityHint("Pause, steer, take over the mouse, show numbers or a grid.")
-      .help("Desktop control")
-      .popover(isPresented: $showsControl, arrowEdge: .bottom) {
-        ControlCenterView(agent: model.agent)
-          .frame(width: 360)
-          .padding(4)
-      }
+        Button {
+          showsControl.toggle()
+        } label: {
+          Image(systemName: model.agent.loop.isPaused ? "play.circle" : "cursorarrow.rays")
+        }
+        .buttonStyle(SymbolButton())
+        .accessibilityLabel("Desktop control")
+        .accessibilityValue(model.agent.controlStatus.badgeText)
+        .accessibilityHint("Pause, steer, take over the mouse, show numbers or a grid.")
+        .help("Desktop control")
+        .popover(isPresented: $showsControl, arrowEdge: .bottom) {
+          ControlCenterView(agent: model.agent)
+            .frame(width: 360)
+            .padding(4)
+        }
 
-      Button {
-        model.refreshWorkspaceState()
-        showsAutomation = true
-      } label: {
-        Image(systemName: "square.stack.3d.up")
+        Button {
+          model.refreshWorkspaceState()
+          showsAutomation = true
+        } label: {
+          Image(systemName: "square.stack.3d.up")
+        }
+        .buttonStyle(SymbolButton())
+        .accessibilityLabel("Automations")
+        .accessibilityHint("Workflows, quicklinks, queue, notifications, and Watch & Learn.")
+        .help("Automations")
       }
-      .buttonStyle(SymbolButton())
-      .accessibilityLabel("Automations")
-      .accessibilityHint("Workflows, quicklinks, queue, notifications, and Watch & Learn.")
-      .help("Automations")
 
       Button {
         appearance.cycle()
@@ -430,30 +484,7 @@ struct HomeWindow: View {
         if !remoteNoticeAccepted {
           remoteDataBanner
         }
-        HStack(spacing: 8) {
-          Button {
-            showsWatchLearn = true
-          } label: {
-            Label("Watch & Learn", systemImage: "record.circle")
-          }
-          .buttonStyle(WordButton())
-          .accessibilityHint("Records semantic Accessibility actions in one app after explicit consent.")
-          Button {
-            model.refreshWorkspaceState()
-            showsAutomation = true
-          } label: {
-            Label("Automations", systemImage: "square.stack.3d.up")
-          }
-          .buttonStyle(WordButton())
-          Button {
-            showsFileTransfer = true
-          } label: {
-            Label("Copy or move file…", systemImage: "doc.on.doc")
-          }
-          .buttonStyle(WordButton())
-          .accessibilityHint("Verifies Finder controls and asks you to confirm an explicit file copy or move.")
-          Spacer(minLength: 0)
-        }
+        quickActionsRow
         if !model.missing.isEmpty {
           setupSection
         }
@@ -467,6 +498,35 @@ struct HomeWindow: View {
       .padding(.vertical, 18)
       .frame(maxWidth: 720, alignment: .leading)
       .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .scrollBounceBehavior(.basedOnSize)
+  }
+
+  private var quickActionsRow: some View {
+    ScrollView(.horizontal, showsIndicators: false) {
+      HStack(spacing: 8) {
+        Button {
+          showsWatchLearn = true
+        } label: {
+          Label("Watch & Learn", systemImage: "record.circle")
+        }
+        .buttonStyle(WordButton())
+        .accessibilityHint("Records semantic Accessibility actions in one app after explicit consent.")
+        Button {
+          model.refreshWorkspaceState()
+          showsAutomation = true
+        } label: {
+          Label("Automations", systemImage: "square.stack.3d.up")
+        }
+        .buttonStyle(WordButton())
+        Button {
+          showsFileTransfer = true
+        } label: {
+          Label("Copy or move file…", systemImage: "doc.on.doc")
+        }
+        .buttonStyle(WordButton())
+        .accessibilityHint("Verifies Finder controls and asks you to confirm an explicit file copy or move.")
+      }
     }
     .scrollBounceBehavior(.basedOnSize)
   }

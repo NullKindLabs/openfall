@@ -8,6 +8,8 @@ import UniformTypeIdentifiers
 struct MemorySettingsView: View {
   @Bindable var memory: MemoryController
   @Bindable var privacy: PrivacyController
+  var showsHeader = false
+  @Environment(\.dismiss) private var dismiss
 
   @State private var showsAddSheet = false
   @State private var editingEntry: MemoryEntry?
@@ -15,20 +17,49 @@ struct MemorySettingsView: View {
   @State private var showsExport = false
 
   var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 16) {
-        optInCard
-        if privacy.isPrivateMode {
-          privateBanner
+    VStack(spacing: 0) {
+      if showsHeader {
+        HStack(spacing: 10) {
+          Image(systemName: "brain")
+            .font(Look.ours(15, .semibold))
+            .foregroundStyle(Look.falls)
+            .accessibilityHidden(true)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Local Memory")
+              .font(Look.ours(16, .semibold))
+              .foregroundStyle(Look.ink)
+              .accessibilityAddTraits(.isHeader)
+            Text("Optional opt-in aliases, preferences, corrections, folders, and task context.")
+              .font(Look.ours(11.5))
+              .foregroundStyle(Look.quiet)
+              .lineLimit(1)
+          }
+          Spacer(minLength: 8)
+          Button("Done") { dismiss() }
+            .buttonStyle(WordButton(isMain: true))
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("Close Local Memory")
         }
-        if memory.isEnabled {
-          addCard
-          entriesCard
-          exportCard
-        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        Rectangle().fill(Look.line).frame(height: 1)
       }
-      .padding(18)
-      .frame(maxWidth: 760, alignment: .leading)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 16) {
+          optInCard
+          if privacy.isPrivateMode {
+            privateBanner
+          }
+          if memory.isEnabled {
+            addCard
+            entriesCard
+            exportCard
+          }
+        }
+        .padding(18)
+        .frame(maxWidth: 760, alignment: .leading)
+      }
+      .scrollBounceBehavior(.basedOnSize)
     }
     .background { AirflowBackdrop() }
     .tint(Look.falls)
@@ -245,11 +276,16 @@ struct MemorySettingsView: View {
           .padding(12)
       }
       .background(Look.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .strokeBorder(Look.line, lineWidth: 0.85)
+      }
       .accessibilityLabel("Exported memory JSON")
     }
     .padding(20)
-    .frame(width: 640, height: 460)
-    .background(Look.surface)
+    .frame(minWidth: 520, idealWidth: 640, minHeight: 380, idealHeight: 460)
+    .background { AirflowBackdrop() }
+    .tint(Look.falls)
   }
 
   private func saveExport() {
@@ -370,8 +406,9 @@ private struct MemoryEntryEditor: View {
       }
     }
     .padding(20)
-    .frame(width: 460)
-    .background(Look.surface)
+    .frame(minWidth: 420, idealWidth: 460)
+    .background { AirflowBackdrop() }
+    .tint(Look.falls)
     .onAppear {
       guard entry == nil, !didApplyDefaultExpiry else { return }
       didApplyDefaultExpiry = true
