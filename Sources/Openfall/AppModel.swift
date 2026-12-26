@@ -41,6 +41,9 @@ enum KeyStore {
   var settingsPage = SettingsPage.general
   @ObservationIgnored private var hasStarted = false
   @ObservationIgnored private var openSettingsHandler: (id: UUID, action: @MainActor () -> Void)?
+  /// Bounded stable-ID ledger for local voice controls (stop/pause/resume/dismiss).
+  @ObservationIgnored private var handledVoiceLocalIDs: Set<UUID> = []
+  @ObservationIgnored private var handledVoiceLocalOrder: [UUID] = []
 
   var microphoneStatus: MicrophonePermissionState { .from(microphone) }
 
@@ -211,21 +214,54 @@ enum KeyStore {
       guard !self.bar.isConfirming, !self.bar.isAsking, !self.bar.isVisualConsentPending else {
         return false
       }
+      let decision = VoiceDirectiveIntent.resolve(
+        text,
+        id: id,
+        source: .voice,
+        pathway: .stableClause,
+        host: self.voiceDirectiveHostState
+      )
+      let directive = decision.directiveText ?? text
       if self.agent.loop.state.isActive {
-        switch self.agent.appendClause(
-          text, id: id, source: .voice, requireCompleteClause: true)
-        {
-        case .accepted, .ignoredDuplicate:
-          return true
-        case .ignoredInactive:
-          // Busy-state race: the task ended between the state check and append. A complete safe
-          // local action may still dispatch early; other text stays for the final transcript.
-          return self.bar.earlyDispatchSafeLocalAction(text: text, id: id)
-        case .rejected:
+        switch decision.intent {
+        case .local(let command):
+          return self.performVoiceLocalCommand(command, id: id)
+        case .appendClause:
+          switch self.agent.appendClause(
+            directive, id: id, source: .voice, requireCompleteClause: true)
+          {
+          case .accepted, .ignoredDuplicate:
+            return true
+          case .ignoredInactive:
+            // Busy-state race: the task ended between the state check and append. A complete safe
+            // local action may still dispatch early; other text stays for the final transcript.
+            return self.bar.earlyDispatchSafeLocalAction(text: text, id: id)
+          case .rejected:
+            return false
+          }
+        case .correction:
+          switch self.agent.correct(
+            directive, id: id, source: .voice, requireCompleteClause: true)
+          {
+          case .accepted, .ignoredDuplicate:
+            return true
+          case .ignoredInactive:
+            break
+          case .rejected:
+            return false
+          }
+        case .hold, .blocked:
           return false
         }
       }
-      return self.bar.earlyDispatchSafeLocalAction(text: text, id: id)
+      switch decision.intent {
+      case .local(let command):
+        return self.performVoiceLocalCommand(command, id: id)
+      case .hold, .blocked:
+        return false
+      case .appendClause, .correction:
+        return self.bar.earlyDispatchSafeLocalAction(text: text, id: id)
+      }
     }
     bar.pendingConsentSummary = { [weak self] in
       guard let self else { return nil }
@@ -336,6 +372,13 @@ enum KeyStore {
     source: AgentInputSource,
     requireCompleteClause: Bool? = nil
   ) -> String? {
+    if source == .voice {
+      return submitVoiceDirective(
+        instruction,
+        id: id ?? UUID(),
+        pathway: .finalTranscript
+      )
+    }
     let result: AgentCommandResult
     if let id {
       result = agent.correct(
@@ -354,6 +397,97 @@ enum KeyStore {
     case .rejected(let reason):
       return reason
     }
+  }
+
+  /// Routes a classified spoken final directive to local control, `appendClause`, or an explicit
+  /// `correct`, preserving the caller's stable ID and the final transcript's original text.
+  private func submitVoiceDirective(
+    _ text: String,
+    id: UUID,
+    pathway: VoiceDirectivePathway
+  ) -> String? {
+    let decision = VoiceDirectiveIntent.resolve(
+      text,
+      id: id,
+      source: .voice,
+      pathway: pathway,
+      host: voiceDirectiveHostState
+    )
+    let directive = decision.directiveText ?? text
+    switch decision.intent {
+    case .appendClause:
+      switch agent.appendClause(
+        directive, id: decision.id, source: .voice, requireCompleteClause: true)
+      {
+      case .accepted, .ignoredDuplicate:
+        return nil
+      case .ignoredInactive:
+        return "No task is running."
+      case .rejected(let reason):
+        return reason
+      }
+    case .correction:
+      switch agent.correct(
+        directive, id: decision.id, source: .voice, requireCompleteClause: true)
+      {
+      case .accepted, .ignoredDuplicate:
+        return nil
+      case .ignoredInactive:
+        return "No task is running."
+      case .rejected(let reason):
+        return reason
+      }
+    case .local(let command):
+      return performVoiceLocalCommand(command, id: decision.id) ? nil : "No task is running."
+    case .hold(let reason):
+      return reason.message
+    case .blocked(let reason):
+      return reason.message
+    }
+  }
+
+  /// Snapshot of prompt/session state used to hold spoken directives that must not bypass a
+  /// pending approval, question, or visual-consent prompt.
+  private var voiceDirectiveHostState: VoiceDirectiveHostState {
+    let snapshot = agent.sessionSnapshot
+    let visual = bar.isVisualConsentPending || snapshot.pendingVisualConsentID != nil
+    return VoiceDirectiveHostState(
+      isTaskActive: agent.loop.state.isActive || snapshot.phase.isActive,
+      isPaused: agent.isPaused || snapshot.isPaused,
+      isConfirming: bar.isConfirming || snapshot.pendingConfirmationID != nil,
+      isAsking: snapshot.pendingQuestionID != nil || (bar.isAsking && !visual),
+      isVisualConsentPending: visual
+    )
+  }
+
+  /// Executes a local spoken control at most once per stable voice directive ID. Local controls
+  /// never approve actions, answer questions, or resolve visual consent.
+  @discardableResult
+  private func performVoiceLocalCommand(_ command: VoiceLocalCommand, id: UUID) -> Bool {
+    guard claimVoiceLocalCommand(id) else { return true }
+    switch command {
+    case .stop:
+      guard agent.loop.state.isActive else { return true }
+      stopActiveTask(reason: "Stopped by voice.")
+    case .pause:
+      guard agent.loop.state.isActive, !agent.isPaused else { return true }
+      _ = agent.pause("Paused by voice.")
+    case .resume:
+      guard agent.loop.state.isActive, agent.isPaused else { return true }
+      _ = agent.resume()
+    case .dismiss:
+      dismissOverlay()
+    }
+    return true
+  }
+
+  private func claimVoiceLocalCommand(_ id: UUID) -> Bool {
+    guard handledVoiceLocalIDs.insert(id).inserted else { return false }
+    handledVoiceLocalOrder.append(id)
+    if handledVoiceLocalOrder.count > 512 {
+      handledVoiceLocalIDs.remove(handledVoiceLocalOrder.removeFirst())
+    }
+    return true
   }
   func stopActiveTask(reason: String = "Stopped by user.") {
     bar.stopActiveTask(reason: reason)
