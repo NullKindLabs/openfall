@@ -44,8 +44,8 @@ struct SpokenNameReconcilerTests {
     ]
     for input in inputs {
       let outcome = SpokenNameReconciler.reconcile(input)
-      expect(outcome.text == "Search for Devansh. And then...", "Input: \(input)")
-      expect(outcome.status == .reconciled(name: "Devansh"), "Input: \(input)")
+      expect(outcome.text == "Search for Devansh. And then...")
+      expect(outcome.status == .reconciled(name: "Devansh"))
     }
 
     let inline = SpokenNameReconciler.reconcile("Search for Devansh D-E-V-A-N-S-H and then...")
@@ -110,11 +110,10 @@ struct SpokenNameReconcilerTests {
     ]
     for (input, spelled) in inputs {
       let outcome = SpokenNameReconciler.reconcile(input)
-      expect(outcome.text == input, "Input: \(input)")
+      expect(outcome.text == input)
       expect(
         outcome.status
-          == .incomplete(SpokenNamePending(candidate: "Devansh", spelled: spelled)),
-        "Input: \(input)")
+          == .incomplete(SpokenNamePending(candidate: "Devansh", spelled: spelled)))
       expect(!outcome.requiresReview)
     }
   }
@@ -216,8 +215,8 @@ struct SpokenNameReconcilerTests {
       "Write down D-E-V-A-N-S-H exactly.",
     ] {
       let outcome = SpokenNameReconciler.reconcile(literal)
-      expect(outcome.text == literal, "Input: \(literal)")
-      expect(outcome.status == .none, "Input: \(literal)")
+      expect(outcome.text == literal)
+      expect(outcome.status == .none)
     }
 
     let identifiers =
@@ -249,8 +248,8 @@ struct SpokenNameReconcilerTests {
       "Spell check is on.",
     ] {
       let outcome = SpokenNameReconciler.reconcile(text)
-      expect(outcome.text == text, "Input: \(text)")
-      expect(outcome.status == .none, "Input: \(text)")
+      expect(outcome.text == text)
+      expect(outcome.status == .none)
     }
 
     let lowercase = SpokenNameReconciler.reconcile(
