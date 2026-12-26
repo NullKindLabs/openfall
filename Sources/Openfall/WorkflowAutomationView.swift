@@ -855,8 +855,8 @@ struct WorkflowAutomationView: View {
     switch kind {
     case .completed: Look.moss
     case .needsApproval: Look.amber
-    case .failed, .refused: Look.danger
-    case .stopped: Look.quiet
+    case .failed, .refused, .invalid: Look.danger
+    case .stopped, .declined, .cancelled: Look.quiet
     }
   }
 
@@ -864,9 +864,10 @@ struct WorkflowAutomationView: View {
     switch kind {
     case .completed: "checkmark.circle.fill"
     case .needsApproval: "hand.raised.fill"
-    case .failed: "exclamationmark.triangle.fill"
+    case .failed, .invalid: "exclamationmark.triangle.fill"
     case .refused: "hand.raised.slash"
-    case .stopped: "stop.circle"
+    case .stopped, .cancelled: "stop.circle"
+    case .declined: "minus.circle"
     }
   }
 
