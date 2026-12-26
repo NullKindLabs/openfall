@@ -468,13 +468,13 @@ struct WindwakeSpeechTests {
     }
 
     let parakeetGGUF = formatsDir.appendingPathComponent("parakeet-tdt-110m-q8_0.gguf")
-    try? makeGGUF(arch: "parakeet_tdt", name: "Parakeet TDT 110M").write(to: parakeetGGUF)
+    try? makeGGUF(arch: "parakeet", name: "Parakeet TDT 110M").write(to: parakeetGGUF)
     if case .success(let info) = SpeechModelFormatValidator.inspectGGUF(at: parakeetGGUF, minSizeBytes: 1024),
       case .success = SpeechModelFormatValidator.classifyGGUF(info: info, filename: parakeetGGUF.lastPathComponent)
     {
-      check(true, "validator accepts Parakeet GGUF v3 header")
+      check(true, "validator accepts Parakeet GGUF v3 header (arch=parakeet)")
     } else {
-      check(false, "validator accepts Parakeet GGUF v3 header")
+      check(false, "validator accepts Parakeet GGUF v3 header (arch=parakeet)")
     }
 
     let whisperGGUF = formatsDir.appendingPathComponent("whisper-small.gguf")
@@ -709,7 +709,29 @@ struct WindwakeSpeechTests {
     chmod(parakeetBundleDir.appendingPathComponent("sherpa-onnx-offline").path(percentEncoded: false), 0o755)
     let mockPKGGUF = """
       #!/bin/sh
-      printf '{"text":"Hello from Parakeet GGUF","language":"en","elapsedMs":25}\\n'
+      if [ -n "${OPENCODE_API_KEY+set}" ] || [ -n "${OPENAI_API_KEY+set}" ]; then
+        printf '%s\\n' 'leaked api key' >&2
+        exit 3
+      fi
+      if [ "$1" != "transcribe" ]; then
+        exit 2
+      fi
+      saw_model=0
+      saw_input=0
+      saw_threads=0
+      saw_json=0
+      for arg in "$@"; do
+        case "$arg" in
+          --model) saw_model=1 ;;
+          --input) saw_input=1 ;;
+          --threads) saw_threads=1 ;;
+          --json) saw_json=1 ;;
+        esac
+      done
+      if [ "$saw_model" != "1" ] || [ "$saw_input" != "1" ] || [ "$saw_threads" != "1" ] || [ "$saw_json" != "1" ]; then
+        exit 2
+      fi
+      printf '{"text":"Hello from Parakeet GGUF","frame_sec":0.080000,"words":[],"tokens":[]}\\n'
       exit 0
       """
     try? mockPKGGUF.write(to: parakeetBundleDir.appendingPathComponent("parakeet-cli"), atomically: true, encoding: .utf8)
@@ -806,10 +828,19 @@ struct WindwakeSpeechTests {
       let pkGGUF = ParakeetTranscriber(
         runtimePaths: pkPaths, model: ggufModel, requireSandbox: false, busyGate: SpeechBusyGate(), minModelBytes: 1024
       )
-      if let tx = try? await pkGGUF.transcribe(wavURL: minWAV, modelID: ggufModel.id) {
-        check(tx.text == "Hello from Parakeet GGUF" && tx.detectedLanguage == "en", "Parakeet GGUF transcriber parses JSON output")
+      if let txAuto = try? await pkGGUF.transcribe(wavURL: minWAV, modelID: ggufModel.id, language: "auto"),
+        let txEn = try? await pkGGUF.transcribe(wavURL: minWAV, modelID: ggufModel.id, language: "en")
+      {
+        check(
+          txAuto.text == "Hello from Parakeet GGUF"
+            && txAuto.detectedLanguage == nil
+            && txAuto.isUncertain
+            && txEn.text == "Hello from Parakeet GGUF"
+            && !txEn.isUncertain,
+          "Parakeet GGUF transcriber matches parakeet.cpp v0.6.1 CLI/JSON contract"
+        )
       } else {
-        check(false, "Parakeet GGUF transcriber parses JSON output")
+        check(false, "Parakeet GGUF transcriber matches parakeet.cpp v0.6.1 CLI/JSON contract")
       }
     } else {
       check(false, "GGUF fixture discovered for Parakeet test")

@@ -39,6 +39,10 @@ EXPECTED_AQ_COMMIT = "239b15ed9c092bc8967129fcafaa9145851d11b5"
 EXPECTED_AQ_SHA = "24ea61d9fd631f47a38a9f1539e63140926df66173e375fc3c706eab1411c803"
 EXPECTED_WH_COMMIT = "96ec4d9823e9d0211944172da35f9f29134af990"
 EXPECTED_WH_SHA = "4d46e659151f31535b3947e322a58b0c604d3cbe93dfb284294e989a19d25ad7"
+EXPECTED_PK_COMMIT = "5c9b0fbbd8e611d88e47d7e1ebae9bca9b447e8f"
+EXPECTED_PK_SHA = "a6544898a6721a9ab54a8af37362cb9a79a8b50feaf16a597091790a8874debe"
+EXPECTED_PK_GGML_COMMIT = "e705c5fed490514458bdd2eaddc43bd098fcce9b"
+EXPECTED_PK_GGML_SHA = "77eacb7cc20c2e47ffbaa5a69fe6f9fd9da0bea2a6431b7fae1a8283cb2c4e43"
 
 failures = 0
 
@@ -305,8 +309,32 @@ def test_static_invariants() -> None:
     for label, text in [("build-speech-helper.sh", build_sh), ("verify-speech-bundle.sh", verify_sh)]:
         check(EXPECTED_AQ_COMMIT in text and EXPECTED_AQ_SHA in text, f"{label} pins Afterquill alpha.7 commit and SHA-256")
         check(EXPECTED_WH_COMMIT in text and EXPECTED_WH_SHA in text, f"{label} pins whisper.cpp v1.9.6 commit and SHA-256")
+        check(EXPECTED_PK_COMMIT in text and EXPECTED_PK_SHA in text, f"{label} pins parakeet.cpp v0.6.1 commit and SHA-256")
+        check(EXPECTED_PK_GGML_COMMIT in text and EXPECTED_PK_GGML_SHA in text, f"{label} pins parakeet.cpp ggml commit and SHA-256")
     check("llama-completion" not in build_sh.replace("Does NOT build or bundle llama-completion", ""), "build-speech-helper.sh does not build llama-completion")
+    check(
+        "-DPARAKEET_BUILD_SERVER=OFF" in build_sh
+        and "-DPARAKEET_WITH_CED=OFF" in build_sh
+        and "-DPARAKEET_WITH_VOICEDETECT=OFF" in build_sh
+        and "--target parakeet-cli" in build_sh
+        and "-DGGML_METAL_EMBED_LIBRARY=ON" in build_sh,
+        "build-speech-helper.sh builds CLI-only parakeet-cli with embedded Metal and no server/optional submodules",
+    )
     check("-DGGML_NATIVE=OFF" in build_sh and "-DGGML_BACKEND_DL=OFF" in build_sh and "-DGGML_OPENMP=OFF" in build_sh, "build-speech-helper.sh sets portable static ggml flags")
+
+    ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    release_yml = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    build_app = (ROOT / "scripts/build-app.sh").read_text(encoding="utf-8")
+    build_dmg = (ROOT / "scripts/build-dmg.sh").read_text(encoding="utf-8")
+    for label, text in [
+        ("ci.yml", ci_yml),
+        ("release.yml", release_yml),
+        ("build-app.sh", build_app),
+        ("build-dmg.sh", build_dmg),
+    ]:
+        check("--require-parakeet" in text, f"{label} enforces --require-parakeet")
+    check("check-speech-bundle-smoke.sh" in release_yml, "release.yml runs clean-machine speech bundle smoke check")
+    check("check-speech-bundle-smoke.sh" in ci_yml, "ci.yml runs clean-machine speech bundle smoke check")
 
 
 def test_wav_matrix(tmp: Path) -> None:
@@ -342,15 +370,21 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def make_mock_bundle(dest: Path, manifest_patch: dict | None = None) -> None:
+def make_mock_bundle(dest: Path, manifest_patch: dict | None = None, include_parakeet: bool = True) -> None:
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    for name in ("hewn", "whisper-cli", "hewn-whisper-helper"):
+    names = ["hewn", "whisper-cli", "hewn-whisper-helper"]
+    if include_parakeet:
+        names.append("parakeet-cli")
+    for name in names:
         p = dest / name
         p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(p, 0o755)
-    (dest / "LICENSES.txt").write_text("MIT license notices\n", encoding="utf-8")
+    (dest / "LICENSES.txt").write_text(
+        f"MIT license notices\nparakeet.cpp v0.6.1\nggml {EXPECTED_PK_GGML_COMMIT}\n",
+        encoding="utf-8",
+    )
     os.chmod(dest / "LICENSES.txt", 0o644)
     manifest = {
         "schemaVersion": 1,
@@ -359,6 +393,13 @@ def make_mock_bundle(dest: Path, manifest_patch: dict | None = None) -> None:
         "weightsBundled": False,
         "platform": "linux",
         "arch": "x86_64",
+        "runtimes": {
+            "whisperCli": True,
+            "hewnHelper": True,
+            "parakeetONNX": False,
+            "parakeetGGUF": include_parakeet,
+            "parakeetCoreML": False,
+        },
         "afterquill": {
             "commit": EXPECTED_AQ_COMMIT,
             "tarballSha256": EXPECTED_AQ_SHA,
@@ -367,12 +408,22 @@ def make_mock_bundle(dest: Path, manifest_patch: dict | None = None) -> None:
             "commit": EXPECTED_WH_COMMIT,
             "tarballSha256": EXPECTED_WH_SHA,
         },
-        "binaries": {
-            "hewn": {"sha256": sha256_file(dest / "hewn")},
-            "whisper-cli": {"sha256": sha256_file(dest / "whisper-cli")},
-            "hewn-whisper-helper": {"sha256": sha256_file(dest / "hewn-whisper-helper")},
-        },
+        "binaries": {name: {"sha256": sha256_file(dest / name)} for name in names},
     }
+    if include_parakeet:
+        manifest["parakeetCpp"] = {
+            "repo": "mudler/parakeet.cpp",
+            "tag": "v0.6.1",
+            "version": "0.6.1",
+            "commit": EXPECTED_PK_COMMIT,
+            "tarballSha256": EXPECTED_PK_SHA,
+            "ggmlRepo": "ggml-org/ggml",
+            "ggmlCommit": EXPECTED_PK_GGML_COMMIT,
+            "ggmlTarballSha256": EXPECTED_PK_GGML_SHA,
+            "license": "MIT",
+            "sourceBuild": True,
+            "serverBuilt": False,
+        }
     if manifest_patch:
         manifest.update(manifest_patch)
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -387,8 +438,13 @@ def run_verify(bundle: Path, extra: list[str] | None = None) -> subprocess.Compl
 def test_verify_bundle_matrix(tmp: Path) -> None:
     good = tmp / "bundle-good"
     make_mock_bundle(good)
-    r = run_verify(good, ["--expected-arch", "x86_64"])
-    check(r.returncode == 0, "verify-speech-bundle accepts valid bundle", r.stderr)
+    r = run_verify(good, ["--expected-arch", "x86_64", "--require-parakeet"])
+    check(r.returncode == 0, "verify-speech-bundle accepts valid bundle with parakeet-cli", r.stderr)
+
+    no_pk = tmp / "bundle-no-parakeet"
+    make_mock_bundle(no_pk, include_parakeet=False)
+    check(run_verify(no_pk, ["--expected-arch", "x86_64", "--require-parakeet"]).returncode != 0, "verify-speech-bundle --require-parakeet rejects Whisper-only bundle")
+    check(run_verify(no_pk, ["--expected-arch", "x86_64"]).returncode == 0, "verify-speech-bundle accepts Whisper-only bundle without --require-parakeet")
 
     cases = []
     b = tmp / "bundle-no-hewn"
@@ -442,6 +498,75 @@ def test_verify_bundle_matrix(tmp: Path) -> None:
     (b / "llama-completion").write_text("#!/bin/sh\n", encoding="utf-8")
     os.chmod(b / "llama-completion", 0o755)
     cases.append(("bundled llama-completion rejected", b))
+
+    b = tmp / "bundle-parakeet-server"
+    make_mock_bundle(b)
+    (b / "parakeet-server").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(b / "parakeet-server", 0o755)
+    cases.append(("bundled parakeet-server rejected", b))
+
+    b = tmp / "bundle-bad-pk-commit"
+    make_mock_bundle(b, {
+        "parakeetCpp": {
+            "sourceBuild": True,
+            "serverBuilt": False,
+            "commit": "0" * 40,
+            "tarballSha256": EXPECTED_PK_SHA,
+            "ggmlCommit": EXPECTED_PK_GGML_COMMIT,
+            "ggmlTarballSha256": EXPECTED_PK_GGML_SHA,
+        }
+    })
+    cases.append(("mismatched parakeet.cpp commit", b))
+
+    b = tmp / "bundle-bad-pk-ggml-sha"
+    make_mock_bundle(b, {
+        "parakeetCpp": {
+            "sourceBuild": True,
+            "serverBuilt": False,
+            "commit": EXPECTED_PK_COMMIT,
+            "tarballSha256": EXPECTED_PK_SHA,
+            "ggmlCommit": EXPECTED_PK_GGML_COMMIT,
+            "ggmlTarballSha256": "f" * 64,
+        }
+    })
+    cases.append(("mismatched parakeet ggml SHA-256", b))
+
+    b = tmp / "bundle-pk-server-built"
+    make_mock_bundle(b, {
+        "parakeetCpp": {
+            "sourceBuild": True,
+            "serverBuilt": True,
+            "commit": EXPECTED_PK_COMMIT,
+            "tarballSha256": EXPECTED_PK_SHA,
+            "ggmlCommit": EXPECTED_PK_GGML_COMMIT,
+            "ggmlTarballSha256": EXPECTED_PK_GGML_SHA,
+        }
+    })
+    cases.append(("parakeetCpp.serverBuilt true rejected", b))
+
+    b = tmp / "bundle-pk-runtime-flag-mismatch"
+    make_mock_bundle(b, {
+        "runtimes": {
+            "whisperCli": True,
+            "hewnHelper": True,
+            "parakeetONNX": False,
+            "parakeetGGUF": False,
+            "parakeetCoreML": False,
+        }
+    })
+    cases.append(("runtimes.parakeetGGUF mismatch rejected", b))
+
+    b = tmp / "bundle-pk-missing-meta"
+    make_mock_bundle(b)
+    m_missing = json.loads((b / "manifest.json").read_text(encoding="utf-8"))
+    del m_missing["parakeetCpp"]
+    (b / "manifest.json").write_text(json.dumps(m_missing, indent=2) + "\n", encoding="utf-8")
+    cases.append(("parakeet-cli missing parakeetCpp metadata rejected", b))
+
+    b = tmp / "bundle-pk-missing-license"
+    make_mock_bundle(b)
+    (b / "LICENSES.txt").write_text("whisper.cpp MIT only\n", encoding="utf-8")
+    cases.append(("parakeet-cli missing LICENSES.txt attribution rejected", b))
 
     b = tmp / "bundle-not-tx-only"
     make_mock_bundle(b, {"transcriptionOnly": False})
@@ -502,13 +627,15 @@ def test_verify_bundle_matrix(tmp: Path) -> None:
     pk_good = tmp / "bundle-pk-good"
     make_mock_bundle(pk_good)
     pk_manifest = json.loads((pk_good / "manifest.json").read_text(encoding="utf-8"))
-    for opt in ("sherpa-onnx-offline", "parakeet-cli", "parakeet-coreml-cli"):
+    for opt in ("sherpa-onnx-offline", "parakeet-coreml-cli"):
         p = pk_good / opt
         p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(p, 0o755)
         pk_manifest["binaries"][opt] = {"sha256": sha256_file(p)}
+    pk_manifest["runtimes"]["parakeetONNX"] = True
+    pk_manifest["runtimes"]["parakeetCoreML"] = True
     (pk_good / "manifest.json").write_text(json.dumps(pk_manifest, indent=2) + "\n", encoding="utf-8")
-    r_pk = run_verify(pk_good, ["--expected-arch", "x86_64"])
+    r_pk = run_verify(pk_good, ["--expected-arch", "x86_64", "--require-parakeet"])
     check(r_pk.returncode == 0, "verify-speech-bundle accepts bundle with verified Parakeet runtimes", r_pk.stderr)
 
 

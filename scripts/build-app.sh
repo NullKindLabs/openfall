@@ -129,11 +129,11 @@ except Exception:
 PY
 }
 
-# Stage and verify the pinned, transcription-only Afterquill speech helper & worker
+# Stage and verify the pinned, transcription-only Afterquill + Parakeet speech helper & workers
 # (inside-out signing before signing $staged_app).
 # Set WINDWAKE_SPEECH_DIR to reuse a prebuilt cached bundle (for example, in CI).
 speech_dst="$staged_app/Contents/Resources/speech"
-verify_args=()
+verify_args=(--require-parakeet)
 if [[ "$(uname -s)" == "Darwin" ]]; then
 	verify_args+=(--expected-arch arm64)
 fi

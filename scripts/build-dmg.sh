@@ -137,7 +137,7 @@ fi
 if [[ "${ALLOW_MISSING_SPEECH_BUNDLE:-0}" == "1" ]]; then
 	echo "warning: ALLOW_MISSING_SPEECH_BUNDLE=1; skipping bundled speech helper verification" >&2
 elif [[ -x "$root/scripts/verify-speech-bundle.sh" ]]; then
-	"$root/scripts/verify-speech-bundle.sh" "$mountpoint/Windwake.app/Contents/Resources/speech" --expected-arch arm64
+	"$root/scripts/verify-speech-bundle.sh" "$mountpoint/Windwake.app/Contents/Resources/speech" --expected-arch arm64 --require-parakeet
 else
 	echo "error: scripts/verify-speech-bundle.sh is missing or not executable; cannot verify bundled speech helper inside DMG" >&2
 	exit 1

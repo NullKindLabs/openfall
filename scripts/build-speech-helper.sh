@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Build and stage a reproducible, pinned, transcription-only Afterquill speech bundle for Windwake.
+# Build and stage a reproducible, pinned, transcription-only Afterquill + Parakeet speech bundle for Windwake.
 #
 # Bundles:
 #   - hewn                  (pinned NullKindLabs/afterquill hewn-cli)
 #   - whisper-cli           (pinned ggml-org/whisper.cpp, static ggml, no OpenMP/Homebrew dylibs)
 #   - hewn-whisper-helper   (same pinned whisper.cpp source + Afterquill helper fixes)
-#   - LICENSES.txt          (third-party attribution + whisper.cpp MIT LICENSE text)
+#   - parakeet-cli          (pinned mudler/parakeet.cpp + pinned ggml, static, Metal embedded on macOS)
+#   - LICENSES.txt          (third-party attribution + whisper.cpp, parakeet.cpp, and ggml MIT LICENSE texts)
 #   - manifest.json         (pinned SHAs, tarball checksums, binary checksums, build metadata)
 #
-# Does NOT build or bundle llama-completion or any model weights.
+# Does NOT build or bundle llama-completion, parakeet-server, or any model weights.
 #
 # Usage:
 #   scripts/build-speech-helper.sh [--out DIR] [--build-dir DIR] [--sign IDENTITY]
@@ -30,6 +31,16 @@ readonly WHISPER_REPO="ggml-org/whisper.cpp"
 readonly WHISPER_TAG="v1.9.6"
 readonly WHISPER_COMMIT="96ec4d9823e9d0211944172da35f9f29134af990"
 readonly WHISPER_TAR_SHA="4d46e659151f31535b3947e322a58b0c604d3cbe93dfb284294e989a19d25ad7"
+
+readonly PARAKEET_REPO="mudler/parakeet.cpp"
+readonly PARAKEET_TAG="v0.6.1"
+readonly PARAKEET_VERSION="0.6.1"
+readonly PARAKEET_COMMIT="5c9b0fbbd8e611d88e47d7e1ebae9bca9b447e8f"
+readonly PARAKEET_TAR_SHA="a6544898a6721a9ab54a8af37362cb9a79a8b50feaf16a597091790a8874debe"
+
+readonly PARAKEET_GGML_REPO="ggml-org/ggml"
+readonly PARAKEET_GGML_COMMIT="e705c5fed490514458bdd2eaddc43bd098fcce9b"
+readonly PARAKEET_GGML_TAR_SHA="77eacb7cc20c2e47ffbaa5a69fe6f9fd9da0bea2a6431b7fae1a8283cb2c4e43"
 
 OUT_DIR="${SPEECH_OUT_DIR:-$ROOT/.build/speech-bundle}"
 BUILD_ROOT="${SPEECH_BUILD_DIR:-$ROOT/.build/speech-build}"
@@ -68,7 +79,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if (( VERIFY_ONLY )); then
-  exec "$ROOT/scripts/verify-speech-bundle.sh" "$OUT_DIR"
+  exec "$ROOT/scripts/verify-speech-bundle.sh" "$OUT_DIR" --require-parakeet
 fi
 
 if [[ "$PLATFORM" == "auto" ]]; then
@@ -111,6 +122,7 @@ require_cmd curl
 require_cmd tar
 require_cmd cmake
 require_cmd cargo
+require_cmd git
 require_cmd python3
 if [[ "$PLATFORM" == "macos" ]]; then
   require_cmd codesign
@@ -152,6 +164,13 @@ fetch_and_verify() {
 
 fetch_and_verify "Afterquill $AFTERQUILL_TAG" "$AFTERQUILL_REPO" "$AFTERQUILL_COMMIT" "$AFTERQUILL_TAR_SHA" "afterquill"
 fetch_and_verify "whisper.cpp $WHISPER_TAG" "$WHISPER_REPO" "$WHISPER_COMMIT" "$WHISPER_TAR_SHA" "whisper"
+
+PK_GGUF_SOURCE_BUILD=0
+if [[ -z "$PARAKEET_GGUF_BIN" ]]; then
+  PK_GGUF_SOURCE_BUILD=1
+  fetch_and_verify "parakeet.cpp $PARAKEET_TAG" "$PARAKEET_REPO" "$PARAKEET_COMMIT" "$PARAKEET_TAR_SHA" "parakeet"
+  fetch_and_verify "ggml $PARAKEET_GGML_COMMIT" "$PARAKEET_GGML_REPO" "$PARAKEET_GGML_COMMIT" "$PARAKEET_GGML_TAR_SHA" "parakeet-ggml"
+fi
 
 # 1. Build static transcription-only whisper-cli + hewn-whisper-helper.
 rm -rf "$SRC/whisper/examples/hewn-whisper-helper"
@@ -214,8 +233,70 @@ else
 fi
 cargo "${cargo_args[@]}" > "$BUILD_ROOT/hewn-build.log" 2>&1
 
+# 3. Build pinned standalone parakeet-cli (MIT, static, transcription-only; no parakeet-server/CED/voice-detect).
+PARAKEET_BUILT_BIN=""
+if (( PK_GGUF_SOURCE_BUILD )); then
+  PK_GGML_DEST="$SRC/parakeet/third_party/ggml"
+  PK_GGML_STAMP="$PK_GGML_DEST/.windwake-ggml-sha"
+  if [[ ! -f "$PK_GGML_STAMP" || "$(cat "$PK_GGML_STAMP")" != "$PARAKEET_GGML_TAR_SHA" ]]; then
+    rm -rf "$PK_GGML_DEST"
+    mkdir -p "$PK_GGML_DEST"
+    cp -R "$SRC/parakeet-ggml/." "$PK_GGML_DEST/"
+    git -C "$PK_GGML_DEST" init -q
+    printf '%s\n' "$PARAKEET_GGML_TAR_SHA" > "$PK_GGML_STAMP"
+  fi
+  echo "== Applying pinned parakeet.cpp ggml patches"
+  bash "$SRC/parakeet/scripts/apply_ggml_patches.sh" > "$BUILD_ROOT/parakeet-patch.log" 2>&1
+
+  PARAKEET_BUILD="$BUILD_ROOT/build-parakeet"
+  rm -rf "$PARAKEET_BUILD"
+  pk_cmake_args=(
+    -S "$SRC/parakeet"
+    -B "$PARAKEET_BUILD"
+    -DCMAKE_BUILD_TYPE=Release
+    -DBUILD_SHARED_LIBS=OFF
+    -DPARAKEET_SHARED=OFF
+    -DGGML_NATIVE=OFF
+    -DGGML_BACKEND_DL=OFF
+    -DGGML_OPENMP=OFF
+    -DPARAKEET_BUILD_CLI=ON
+    -DPARAKEET_BUILD_SERVER=OFF
+    -DPARAKEET_BUILD_TESTS=OFF
+    -DPARAKEET_WITH_CED=OFF
+    -DPARAKEET_WITH_VOICEDETECT=OFF
+    -DPARAKEET_VERSION="$PARAKEET_VERSION"
+  )
+  if [[ "$PLATFORM" == "macos" ]]; then
+    pk_cmake_args+=(
+      -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN"
+      -DCMAKE_OSX_ARCHITECTURES=arm64
+      -DPARAKEET_GGML_METAL=ON
+      -DGGML_METAL_EMBED_LIBRARY=ON
+      -DGGML_ACCELERATE=ON
+    )
+  else
+    pk_cmake_args+=(
+      -DPARAKEET_GGML_METAL=OFF
+      -DGGML_ACCELERATE=OFF
+    )
+  fi
+  echo "== Configuring parakeet.cpp $PARAKEET_TAG ($PLATFORM, $ARCH, static, CLI-only)"
+  cmake "${pk_cmake_args[@]}" > "$BUILD_ROOT/parakeet-config.log" 2>&1
+  echo "== Building parakeet-cli (-j $JOBS)"
+  cmake --build "$PARAKEET_BUILD" --target parakeet-cli -j "$JOBS" > "$BUILD_ROOT/parakeet-build.log" 2>&1
+  PARAKEET_BUILT_BIN="$PARAKEET_BUILD/examples/cli/parakeet-cli"
+  if [[ ! -x "$PARAKEET_BUILT_BIN" ]]; then
+    echo "error: expected built parakeet-cli at $PARAKEET_BUILT_BIN" >&2
+    exit 1
+  fi
+  if [[ -e "$PARAKEET_BUILD/examples/server/parakeet-server" ]]; then
+    echo "error: unexpected parakeet-server artifact built at $PARAKEET_BUILD/examples/server/parakeet-server" >&2
+    exit 1
+  fi
+fi
+
 OUT_DIR="${OUT_DIR%/}"
-# 3. Stage atomically with strict modes and zero model weights / llama worker.
+# 4. Stage atomically with strict modes and zero model weights / llama / HTTP server workers.
 mkdir -p "$(dirname "$OUT_DIR")"
 STAGE="$(mktemp -d "$(dirname "$OUT_DIR")/.speech-bundle.stage.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
@@ -224,6 +305,11 @@ cp "$HEWN_BIN" "$STAGE/hewn"
 cp "$WHISPER_BUILD/bin/whisper-cli" "$STAGE/whisper-cli"
 cp "$WHISPER_BUILD/bin/hewn-whisper-helper" "$STAGE/hewn-whisper-helper"
 chmod 0755 "$STAGE/hewn" "$STAGE/whisper-cli" "$STAGE/hewn-whisper-helper"
+
+if (( PK_GGUF_SOURCE_BUILD )); then
+  cp "$PARAKEET_BUILT_BIN" "$STAGE/parakeet-cli"
+  chmod 0755 "$STAGE/parakeet-cli"
+fi
 
 stage_optional_bin() {
   local src="$1" name="$2"
@@ -262,13 +348,37 @@ fi
   echo "   Tarball SHA-256: $WHISPER_TAR_SHA"
   echo "   License: MIT (reproduced below)"
   echo
-  echo "3. Speech model weights are NOT bundled. Users explicitly download curated MIT weights or import local .bin files."
+  echo "3. parakeet.cpp (parakeet-cli, GGUF Parakeet runtime) — $PARAKEET_TAG ($PARAKEET_COMMIT)"
+  echo "   Source: https://github.com/$PARAKEET_REPO/tree/$PARAKEET_COMMIT"
+  echo "   Tarball SHA-256: $PARAKEET_TAR_SHA"
+  echo "   Bundled ggml commit: $PARAKEET_GGML_COMMIT (https://github.com/$PARAKEET_GGML_REPO/tree/$PARAKEET_GGML_COMMIT, tarball SHA-256: $PARAKEET_GGML_TAR_SHA)"
+  echo "   Bundled single-header WAV reader: dr_wav.h (MIT-0 / Public Domain)"
+  if (( PK_GGUF_SOURCE_BUILD )); then
+    echo "   License: MIT (parakeet.cpp and ggml reproduced below; parakeet-server excluded)"
+  else
+    echo "   Override binary staged via --parakeet-gguf-bin (see license below if provided)"
+  fi
+  echo
+  echo "4. Speech model weights are NOT bundled. Users explicitly download curated MIT Whisper weights or point to local files."
   echo "   - whisper-small-q5_1 (default): sha256=ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb (190,085,487 bytes)"
   echo "   - whisper-large-v3-q5_0 (optional): sha256=d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1 (1,081,140,203 bytes)"
+  echo "   - Parakeet GGUF (.gguf) weights are user-supplied and retain upstream licenses (e.g. CC-BY-4.0 for NVIDIA Parakeet TDT v2/v3; NVIDIA Open Model License for EOU 120M)."
   echo
   if [[ -f "$SRC/whisper/LICENSE" ]]; then
     echo "--- whisper.cpp LICENSE ---"
     cat "$SRC/whisper/LICENSE"
+  fi
+  if (( PK_GGUF_SOURCE_BUILD )); then
+    if [[ -f "$SRC/parakeet/LICENSE" ]]; then
+      echo
+      echo "--- parakeet.cpp LICENSE ---"
+      cat "$SRC/parakeet/LICENSE"
+    fi
+    if [[ -f "$SRC/parakeet/third_party/ggml/LICENSE" ]]; then
+      echo
+      echo "--- ggml (for parakeet.cpp) LICENSE ---"
+      cat "$SRC/parakeet/third_party/ggml/LICENSE"
+    fi
   fi
   if [[ -n "$PARAKEET_LICENSE_FILE" && -f "$PARAKEET_LICENSE_FILE" ]]; then
     echo
@@ -293,6 +403,9 @@ if [[ "$EXPECTED_ARCH" == "aarch64" ]]; then EXPECTED_ARCH="arm64"; fi
 python3 - "$STAGE/manifest.json" \
   "$AFTERQUILL_REPO" "$AFTERQUILL_TAG" "$AFTERQUILL_COMMIT" "$AFTERQUILL_TAR_SHA" \
   "$WHISPER_REPO" "$WHISPER_TAG" "$WHISPER_COMMIT" "$WHISPER_TAR_SHA" \
+  "$PARAKEET_REPO" "$PARAKEET_TAG" "$PARAKEET_VERSION" "$PARAKEET_COMMIT" "$PARAKEET_TAR_SHA" \
+  "$PARAKEET_GGML_REPO" "$PARAKEET_GGML_COMMIT" "$PARAKEET_GGML_TAR_SHA" \
+  "$PK_GGUF_SOURCE_BUILD" \
   "$PLATFORM" "$EXPECTED_ARCH" "$MACOS_MIN" \
   "$HEWN_SHA" "$WHISPER_SHA" "$HELPER_SHA" \
   "$PK_ONNX_SHA" "$PK_GGUF_SHA" "$PK_COREML_SHA" <<'PY'
@@ -304,6 +417,9 @@ from pathlib import Path
     out_path,
     aq_repo, aq_tag, aq_commit, aq_sha,
     wh_repo, wh_tag, wh_commit, wh_sha,
+    pk_repo, pk_tag, pk_version, pk_commit, pk_sha,
+    pk_ggml_repo, pk_ggml_commit, pk_ggml_sha,
+    pk_gguf_source_build,
     platform, arch, macos_min,
     hewn_sha, whisper_sha, helper_sha,
     pk_onnx_sha, pk_gguf_sha, pk_coreml_sha,
@@ -376,11 +492,37 @@ manifest = {
         },
     ],
 }
+if pk_gguf_sha:
+    if pk_gguf_source_build == "1":
+        manifest["parakeetCpp"] = {
+            "repo": pk_repo,
+            "tag": pk_tag,
+            "version": pk_version,
+            "commit": pk_commit,
+            "tarballSha256": pk_sha,
+            "ggmlRepo": pk_ggml_repo,
+            "ggmlCommit": pk_ggml_commit,
+            "ggmlTarballSha256": pk_ggml_sha,
+            "license": "MIT",
+            "sourceBuild": True,
+            "staticBuild": True,
+            "serverBuilt": False,
+            "ggmlNative": False,
+            "ggmlOpenMP": False,
+            "ggmlBackendDL": False,
+            "ggmlMetal": platform == "macos",
+        }
+    else:
+        manifest["parakeetCpp"] = {
+            "sourceBuild": False,
+            "prebuiltOverride": True,
+            "serverBuilt": False,
+        }
 Path(out_path).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 PY
 chmod 0644 "$STAGE/manifest.json"
 
-"$ROOT/scripts/verify-speech-bundle.sh" "$STAGE" --expected-arch "$EXPECTED_ARCH"
+"$ROOT/scripts/verify-speech-bundle.sh" "$STAGE" --expected-arch "$EXPECTED_ARCH" --require-parakeet
 
 rm -rf "$OUT_DIR"
 mv "$STAGE" "$OUT_DIR"
