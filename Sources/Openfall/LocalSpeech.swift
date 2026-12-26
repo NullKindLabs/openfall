@@ -19,6 +19,8 @@ enum SpeechError: LocalizedError, Equatable, Sendable {
   case busy
   case noSpeech
   case modelUnavailable(String)
+  case runtimeUnavailable(String)
+  case modelAlreadyAvailable(String)
   case invalidModel(String)
   case downloadFailed(String)
   case downloadNotAllowed
@@ -49,16 +51,20 @@ enum SpeechError: LocalizedError, Equatable, Sendable {
       "No speech was detected in the recording. Try again and speak clearly."
     case .modelUnavailable(let id):
       if id.isEmpty {
-        "No local speech model is installed. Download Whisper Small in Voice settings, or keep typing."
+        "No local speech model is installed or detected. Download Whisper Small or add a local model folder in Voice settings; typing works without one."
       } else {
-        "Speech model “\(id)” isn’t installed or failed verification. Install or re-verify it in Voice settings."
+        "Speech model “\(id)” isn’t installed or failed verification. Select another model or re-verify it in Voice settings."
       }
+    case .runtimeUnavailable(let detail):
+      detail.isEmpty ? "The required standalone speech runtime isn’t bundled in this Windwake build." : detail
+    case .modelAlreadyAvailable(let detail):
+      detail
     case .invalidModel(let detail):
       "The model file couldn’t be imported: \(detail)"
     case .downloadFailed(let detail):
       detail.isEmpty ? "Model download failed. Try again." : "Model download failed: \(detail)"
     case .downloadNotAllowed:
-      "Only curated speech models from the signed Afterquill catalog can be downloaded."
+      "Only curated speech models from the bundled Windwake catalog can be downloaded."
     case .timedOut:
       "Local transcription timed out. Try a shorter recording or cancel and try again."
     case .launchFailed:
@@ -80,11 +86,13 @@ enum SpeechError: LocalizedError, Equatable, Sendable {
 enum SpeechModelSource: String, Codable, Equatable, Sendable {
   case curated
   case imported
+  case discovered
 
   var label: String {
     switch self {
     case .curated: "Curated catalog"
     case .imported: "Imported file"
+    case .discovered: "Detected locally"
     }
   }
 }
@@ -109,6 +117,79 @@ struct SpeechModelDescriptor: Identifiable, Codable, Equatable, Sendable {
   let fileSHA256: String?
   let isCompatible: Bool
   let isVerified: Bool
+  let engine: SpeechEngineKind
+  let formatLabel: String
+  let runtimeName: String
+  let runtimeAvailable: Bool
+  let localPath: String?
+  let cacheLabel: String?
+  let reusesExistingModel: Bool
+  let unavailableReason: String?
+  let matchedCuratedID: String?
+
+  init(
+    id: String,
+    displayName: String,
+    modelVersion: String,
+    source: SpeechModelSource,
+    languages: [String],
+    downloadSizeBytes: UInt64,
+    requiredStorageBytes: UInt64,
+    licenseName: String,
+    licenseURL: String?,
+    sourceURL: String?,
+    statusNote: String?,
+    isDefault: Bool,
+    isInstalled: Bool,
+    installedAtUnix: UInt64?,
+    verifiedAtUnix: UInt64?,
+    totalSizeBytes: UInt64?,
+    fileSHA256: String?,
+    isCompatible: Bool,
+    isVerified: Bool,
+    engine: SpeechEngineKind = .whisper,
+    formatLabel: String = SpeechModelFormat.whisperGGMLBin.label,
+    runtimeName: String = SpeechRuntimeKind.whisperCLI.binaryName,
+    runtimeAvailable: Bool = true,
+    localPath: String? = nil,
+    cacheLabel: String? = nil,
+    reusesExistingModel: Bool = false,
+    unavailableReason: String? = nil,
+    matchedCuratedID: String? = nil
+  ) {
+    self.id = id
+    self.displayName = displayName
+    self.modelVersion = modelVersion
+    self.source = source
+    self.languages = languages
+    self.downloadSizeBytes = downloadSizeBytes
+    self.requiredStorageBytes = requiredStorageBytes
+    self.licenseName = licenseName
+    self.licenseURL = licenseURL
+    self.sourceURL = sourceURL
+    self.statusNote = statusNote
+    self.isDefault = isDefault
+    self.isInstalled = isInstalled
+    self.installedAtUnix = installedAtUnix
+    self.verifiedAtUnix = verifiedAtUnix
+    self.totalSizeBytes = totalSizeBytes
+    self.fileSHA256 = fileSHA256
+    self.isCompatible = isCompatible
+    self.isVerified = isVerified
+    self.engine = engine
+    self.formatLabel = formatLabel
+    self.runtimeName = runtimeName
+    self.runtimeAvailable = runtimeAvailable
+    self.localPath = localPath
+    self.cacheLabel = cacheLabel
+    self.reusesExistingModel = reusesExistingModel
+    self.unavailableReason = unavailableReason
+    self.matchedCuratedID = matchedCuratedID
+  }
+
+  var isRunnable: Bool {
+    isInstalled && isCompatible && runtimeAvailable
+  }
 
   var downloadSizeLabel: String {
     Self.formatBytes(downloadSizeBytes)
@@ -116,6 +197,10 @@ struct SpeechModelDescriptor: Identifiable, Codable, Equatable, Sendable {
 
   var requiredStorageLabel: String {
     Self.formatBytes(requiredStorageBytes)
+  }
+
+  var sizeLabel: String {
+    Self.formatBytes(totalSizeBytes ?? downloadSizeBytes)
   }
 
   private static func formatBytes(_ bytes: UInt64) -> String {
@@ -193,21 +278,83 @@ struct SpeechCatalogSnapshot: Equatable, Sendable {
 
 // MARK: - Bundle & Runtime Discovery
 
+struct SpeechRuntimeCapabilities: Equatable, Sendable {
+  let hewnHelperAvailable: Bool
+  let whisperCLIAvailable: Bool
+  let parakeetCoreMLAvailable: Bool
+  let parakeetONNXAvailable: Bool
+  let parakeetGGUFAvailable: Bool
+  let sandboxAvailable: Bool
+  let sandboxProblem: String?
+
+  var hasAnyTranscriptionRuntime: Bool {
+    whisperCLIAvailable || parakeetCoreMLAvailable || parakeetONNXAvailable || parakeetGGUFAvailable
+  }
+
+  var hasAnyParakeetRuntime: Bool {
+    parakeetCoreMLAvailable || parakeetONNXAvailable || parakeetGGUFAvailable
+  }
+
+  func isAvailable(for runtime: SpeechRuntimeKind) -> Bool {
+    switch runtime {
+    case .whisperCLI: whisperCLIAvailable
+    case .parakeetCoreML: parakeetCoreMLAvailable
+    case .parakeetONNX: parakeetONNXAvailable
+    case .parakeetGGUF: parakeetGGUFAvailable
+    }
+  }
+
+  static let empty = SpeechRuntimeCapabilities(
+    hewnHelperAvailable: false,
+    whisperCLIAvailable: false,
+    parakeetCoreMLAvailable: false,
+    parakeetONNXAvailable: false,
+    parakeetGGUFAvailable: false,
+    sandboxAvailable: false,
+    sandboxProblem: "Speech runtime directory is unavailable."
+  )
+}
+
 struct SpeechRuntimePaths: Equatable, Sendable {
   let rootURL: URL
   let helperURL: URL
   let workerURL: URL
   let warmHelperURL: URL?
   let manifestURL: URL?
+  let parakeetCoreMLURL: URL?
+  let parakeetONNXURL: URL?
+  let parakeetGGUFURL: URL?
 
   static let helperBinaryName = "hewn"
   static let workerBinaryName = "whisper-cli"
   static let warmHelperBinaryName = "hewn-whisper-helper"
+  static let parakeetCoreMLBinaryName = "parakeet-coreml-cli"
+  static let parakeetONNXBinaryName = "sherpa-onnx-offline"
+  static let parakeetGGUFBinaryName = "parakeet-cli"
   static let manifestFileName = "manifest.json"
 
+  init(
+    rootURL: URL,
+    helperURL: URL,
+    workerURL: URL,
+    warmHelperURL: URL? = nil,
+    manifestURL: URL? = nil,
+    parakeetCoreMLURL: URL? = nil,
+    parakeetONNXURL: URL? = nil,
+    parakeetGGUFURL: URL? = nil
+  ) {
+    self.rootURL = rootURL
+    self.helperURL = helperURL
+    self.workerURL = workerURL
+    self.warmHelperURL = warmHelperURL
+    self.manifestURL = manifestURL
+    self.parakeetCoreMLURL = parakeetCoreMLURL
+    self.parakeetONNXURL = parakeetONNXURL
+    self.parakeetGGUFURL = parakeetGGUFURL
+  }
+
   /// Strict bundle-only lookup at `<bundle>/Contents/Resources/speech/`.
-  /// Never consults PATH, Homebrew, developer checkouts, `/Applications/Hex.app`, or
-  /// `/Applications/Afterquill.app`.
+  /// Never consults PATH, Homebrew, developer checkouts, or external app bundles.
   static func bundleDefault(bundle: Bundle = .main) -> SpeechRuntimePaths {
     let base: URL
     if let resourceURL = bundle.resourceURL {
@@ -224,19 +371,38 @@ struct SpeechRuntimePaths: Equatable, Sendable {
     let worker = directory.appendingPathComponent(workerBinaryName, isDirectory: false)
     let warm = directory.appendingPathComponent(warmHelperBinaryName, isDirectory: false)
     let manifest = directory.appendingPathComponent(manifestFileName, isDirectory: false)
-    let warmURL = FileManager.default.fileExists(atPath: warm.path) ? warm : nil
-    let manifestURL = FileManager.default.fileExists(atPath: manifest.path) ? manifest : nil
+    let pkCoreML = directory.appendingPathComponent(parakeetCoreMLBinaryName, isDirectory: false)
+    let pkONNX = directory.appendingPathComponent(parakeetONNXBinaryName, isDirectory: false)
+    let pkGGUF = directory.appendingPathComponent(parakeetGGUFBinaryName, isDirectory: false)
     return SpeechRuntimePaths(
       rootURL: directory,
       helperURL: helper,
       workerURL: worker,
-      warmHelperURL: warmURL,
-      manifestURL: manifestURL
+      warmHelperURL: entryExists(warm) ? warm : nil,
+      manifestURL: entryExists(manifest) ? manifest : nil,
+      parakeetCoreMLURL: entryExists(pkCoreML) ? pkCoreML : nil,
+      parakeetONNXURL: entryExists(pkONNX) ? pkONNX : nil,
+      parakeetGGUFURL: entryExists(pkGGUF) ? pkGGUF : nil
     )
   }
 
+  /// Detects symlink entries too so tampering is rejected rather than silently ignored.
+  private static func entryExists(_ url: URL) -> Bool {
+    var st = stat()
+    return lstat(url.path(percentEncoded: false), &st) == 0
+  }
+
+  func parakeetExecutableURL(for runtime: SpeechRuntimeKind) -> URL? {
+    switch runtime {
+    case .whisperCLI: workerURL
+    case .parakeetCoreML: parakeetCoreMLURL
+    case .parakeetONNX: parakeetONNXURL
+    case .parakeetGGUF: parakeetGGUFURL
+    }
+  }
+
   /// Windwake-owned local speech data directory (models, blobs, records, private temp dir).
-  /// Never shares state with Hex or a standalone Afterquill desktop app.
+  /// Never shares writable state with Hex or a standalone Afterquill desktop app.
   static func defaultDataDirectory(bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> URL {
     let effectiveID: String
     if let id = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
@@ -264,25 +430,77 @@ struct SpeechRuntimePaths: Equatable, Sendable {
       .appendingPathComponent("speech", isDirectory: true)
   }
 
-  /// Validates that both helper and worker are non-empty, regular, non-symlink, executable,
-  /// non-group/world-writable files residing inside `rootURL`, and checks OS sandbox wrapper
-  /// availability when `requireSandbox` is true.
+  /// Validates bundled runtimes inside `rootURL` and checks OS sandbox wrapper availability.
+  /// Works cleanly for full bundles (`hewn` + `whisper-cli`), standalone `whisper-cli` bundles,
+  /// or bundles that include optional standalone Parakeet runtimes.
+  /// If ANY expected runtime filename exists (including as a symlink or writable file), it MUST
+  /// pass validation rather than being silently ignored.
   func validate(requireSandbox: Bool = true) -> SpeechReadiness? {
-    let rootPath = rootURL.path(percentEncoded: false)
-    let canonicalRoot = rootURL.resolvingSymlinksInPath().path(percentEncoded: false)
-    var rootStat = stat()
-    guard lstat(rootPath, &rootStat) == 0,
-      (rootStat.st_mode & S_IFMT) == S_IFDIR || (rootStat.st_mode & S_IFMT) == S_IFLNK
-    else {
-      return .missingHelper("Bundled speech runtime directory is missing. Reinstall Windwake or continue by typing.")
-    }
-    var canonicalRootStat = stat()
-    guard lstat(canonicalRoot, &canonicalRootStat) == 0,
-      (canonicalRootStat.st_mode & S_IFMT) == S_IFDIR
-    else {
-      return .missingHelper("Bundled speech runtime directory isn’t accessible.")
+    guard let canonicalRoot = validateCanonicalRoot() else {
+      return .missingHelper("Bundled speech runtime directory is missing or inaccessible. Reinstall Windwake or continue by typing.")
     }
 
+    let hewnPresent = Self.entryExists(helperURL)
+    let whisperPresent = Self.entryExists(workerURL)
+    let coreMLPresent = parakeetCoreMLURL.map(Self.entryExists) ?? false
+    let onnxPresent = parakeetONNXURL.map(Self.entryExists) ?? false
+    let ggufPresent = parakeetGGUFURL.map(Self.entryExists) ?? false
+
+    if hewnPresent,
+      let problem = Self.validateExecutable(
+        helperURL, withinCanonicalRoot: canonicalRoot, label: "Windwake speech helper")
+    {
+      return .missingHelper(problem)
+    }
+    if whisperPresent,
+      let problem = Self.validateExecutable(
+        workerURL, withinCanonicalRoot: canonicalRoot, label: "whisper-cli worker")
+    {
+      return .missingWorker(problem)
+    }
+    if let warmHelperURL, Self.entryExists(warmHelperURL),
+      let problem = Self.validateExecutable(
+        warmHelperURL, withinCanonicalRoot: canonicalRoot, label: "warm speech helper")
+    {
+      return .missingHelper(problem)
+    }
+    if let url = parakeetCoreMLURL, coreMLPresent,
+      let problem = Self.validateExecutable(
+        url, withinCanonicalRoot: canonicalRoot, label: "Parakeet CoreML runtime")
+    {
+      return .missingWorker(problem)
+    }
+    if let url = parakeetONNXURL, onnxPresent,
+      let problem = Self.validateExecutable(
+        url, withinCanonicalRoot: canonicalRoot, label: "Parakeet ONNX runtime")
+    {
+      return .missingWorker(problem)
+    }
+    if let url = parakeetGGUFURL, ggufPresent,
+      let problem = Self.validateExecutable(
+        url, withinCanonicalRoot: canonicalRoot, label: "Parakeet GGUF runtime")
+    {
+      return .missingWorker(problem)
+    }
+
+    guard whisperPresent || coreMLPresent || onnxPresent || ggufPresent else {
+      if hewnPresent {
+        return .missingWorker("whisper-cli worker isn’t bundled at the expected location. Reinstall Windwake or continue by typing.")
+      }
+      return .missingHelper("Bundled speech runtime is missing. Reinstall Windwake or continue by typing.")
+    }
+
+    if requireSandbox, let sandboxProblem = Self.validateSandboxWrapper() {
+      return .sandboxUnavailable(sandboxProblem)
+    }
+    return nil
+  }
+
+  /// Strict check for managed `hewn` + `whisper-cli` operations (catalog install, import, managed transcribe).
+  func validateAfterquill(requireSandbox: Bool = true) -> SpeechReadiness? {
+    guard let canonicalRoot = validateCanonicalRoot() else {
+      return .missingHelper("Bundled speech runtime directory is missing. Reinstall Windwake or continue by typing.")
+    }
     if let problem = Self.validateExecutable(
       helperURL, withinCanonicalRoot: canonicalRoot, label: "Windwake speech helper")
     {
@@ -297,6 +515,91 @@ struct SpeechRuntimePaths: Equatable, Sendable {
       return .sandboxUnavailable(sandboxProblem)
     }
     return nil
+  }
+
+  /// Check for direct standalone `whisper-cli` execution (no `hewn` required).
+  func validateWhisperWorker(requireSandbox: Bool = true) -> SpeechReadiness? {
+    guard let canonicalRoot = validateCanonicalRoot() else {
+      return .missingWorker("Bundled speech runtime directory is missing. Reinstall Windwake or continue by typing.")
+    }
+    if let problem = Self.validateExecutable(
+      workerURL, withinCanonicalRoot: canonicalRoot, label: "whisper-cli worker")
+    {
+      return .missingWorker(problem)
+    }
+    if requireSandbox, let sandboxProblem = Self.validateSandboxWrapper() {
+      return .sandboxUnavailable(sandboxProblem)
+    }
+    return nil
+  }
+
+  /// Check for standalone bundled Parakeet runtime execution.
+  func validateParakeetRuntime(_ runtime: SpeechRuntimeKind, requireSandbox: Bool = true) -> SpeechReadiness? {
+    guard runtime != .whisperCLI else {
+      return validateWhisperWorker(requireSandbox: requireSandbox)
+    }
+    guard let canonicalRoot = validateCanonicalRoot() else {
+      return .missingWorker(runtime.missingRuntimeExplanation)
+    }
+    guard let executable = parakeetExecutableURL(for: runtime), Self.entryExists(executable) else {
+      return .missingWorker(runtime.missingRuntimeExplanation)
+    }
+    if let problem = Self.validateExecutable(
+      executable, withinCanonicalRoot: canonicalRoot, label: runtime.displayName)
+    {
+      return .missingWorker(problem)
+    }
+    if requireSandbox, let sandboxProblem = Self.validateSandboxWrapper() {
+      return .sandboxUnavailable(sandboxProblem)
+    }
+    return nil
+  }
+
+  func capabilities(requireSandbox: Bool = true) -> SpeechRuntimeCapabilities {
+    guard let canonicalRoot = validateCanonicalRoot() else {
+      let sandboxProblem = requireSandbox ? Self.validateSandboxWrapper() : nil
+      return SpeechRuntimeCapabilities(
+        hewnHelperAvailable: false,
+        whisperCLIAvailable: false,
+        parakeetCoreMLAvailable: false,
+        parakeetONNXAvailable: false,
+        parakeetGGUFAvailable: false,
+        sandboxAvailable: sandboxProblem == nil,
+        sandboxProblem: sandboxProblem
+      )
+    }
+    func ok(_ url: URL?, _ label: String) -> Bool {
+      guard let url, Self.entryExists(url) else { return false }
+      return Self.validateExecutable(url, withinCanonicalRoot: canonicalRoot, label: label) == nil
+    }
+    let sandboxProblem = requireSandbox ? Self.validateSandboxWrapper() : nil
+    return SpeechRuntimeCapabilities(
+      hewnHelperAvailable: ok(helperURL, "Windwake speech helper"),
+      whisperCLIAvailable: ok(workerURL, "whisper-cli worker"),
+      parakeetCoreMLAvailable: ok(parakeetCoreMLURL, SpeechRuntimeKind.parakeetCoreML.displayName),
+      parakeetONNXAvailable: ok(parakeetONNXURL, SpeechRuntimeKind.parakeetONNX.displayName),
+      parakeetGGUFAvailable: ok(parakeetGGUFURL, SpeechRuntimeKind.parakeetGGUF.displayName),
+      sandboxAvailable: sandboxProblem == nil,
+      sandboxProblem: sandboxProblem
+    )
+  }
+
+  private func validateCanonicalRoot() -> String? {
+    let rootPath = rootURL.path(percentEncoded: false)
+    let canonicalRoot = rootURL.resolvingSymlinksInPath().path(percentEncoded: false)
+    var rootStat = stat()
+    guard lstat(rootPath, &rootStat) == 0,
+      (rootStat.st_mode & S_IFMT) == S_IFDIR || (rootStat.st_mode & S_IFMT) == S_IFLNK
+    else {
+      return nil
+    }
+    var canonicalRootStat = stat()
+    guard lstat(canonicalRoot, &canonicalRootStat) == 0,
+      (canonicalRootStat.st_mode & S_IFMT) == S_IFDIR
+    else {
+      return nil
+    }
+    return canonicalRoot
   }
 
   private static func validateExecutable(
@@ -331,7 +634,7 @@ struct SpeechRuntimePaths: Equatable, Sendable {
     return nil
   }
 
-  private static func validateSandboxWrapper() -> String? {
+  static func sandboxWrapperPath() -> String? {
     #if os(macOS)
       let wrapper = "/usr/bin/sandbox-exec"
       var info = stat()
@@ -339,9 +642,9 @@ struct SpeechRuntimePaths: Equatable, Sendable {
         (info.st_mode & S_IFMT) == S_IFREG,
         (info.st_mode & 0o111) != 0
       else {
-        return "macOS sandbox-exec is unavailable; refusing to start an unisolated speech worker."
+        return nil
       }
-      return nil
+      return wrapper
     #elseif os(Linux)
       let candidates = ["/usr/bin/bwrap", "/bin/bwrap"]
       for candidate in candidates {
@@ -352,12 +655,80 @@ struct SpeechRuntimePaths: Equatable, Sendable {
           info.st_uid == 0,
           (info.st_mode & 0o022) == 0
         {
-          return nil
+          return candidate
         }
       }
+      return nil
+    #else
+      return nil
+    #endif
+  }
+
+  private static func validateSandboxWrapper() -> String? {
+    if sandboxWrapperPath() != nil { return nil }
+    #if os(macOS)
+      return "macOS sandbox-exec is unavailable; refusing to start an unisolated speech worker."
+    #elseif os(Linux)
       return "bubblewrap (bwrap) isn’t installed; install bubblewrap for network-isolated local speech."
     #else
       return "OS network isolation for local speech workers isn’t available on this platform."
+    #endif
+  }
+}
+
+// MARK: - OS Network Isolation Wrapper for Direct Workers
+
+enum SpeechSandbox {
+  static let macOSSandboxProfile = "(version 1)(allow default)(deny network*)"
+
+  static func wrap(
+    executableURL: URL,
+    arguments: [String],
+    readOnlyPaths: [URL],
+    writableTempDir: URL,
+    requireSandbox: Bool
+  ) throws -> (executableURL: URL, arguments: [String]) {
+    guard requireSandbox else {
+      return (executableURL, arguments)
+    }
+    guard let wrapper = SpeechRuntimePaths.sandboxWrapperPath() else {
+      throw SpeechError.sandboxUnavailable
+    }
+    #if os(macOS)
+      let wrappedArgs = ["-p", macOSSandboxProfile, executableURL.path(percentEncoded: false)] + arguments
+      return (URL(fileURLWithPath: wrapper), wrappedArgs)
+    #elseif os(Linux)
+      var args = [
+        "--unshare-net",
+        "--die-with-parent",
+        "--ro-bind", "/usr", "/usr",
+      ]
+      for sysPath in ["/lib", "/lib64", "/bin"] {
+        var st = stat()
+        if lstat(sysPath, &st) == 0 {
+          if (st.st_mode & S_IFMT) == S_IFLNK,
+            let target = try? FileManager.default.destinationOfSymbolicLink(atPath: sysPath)
+          {
+            args += ["--symlink", target, sysPath]
+          } else {
+            args += ["--ro-bind", sysPath, sysPath]
+          }
+        }
+      }
+      args += ["--proc", "/proc", "--dev", "/dev"]
+      var bound = Set<String>()
+      for url in readOnlyPaths {
+        let p = url.standardizedFileURL.resolvingSymlinksInPath().path(percentEncoded: false)
+        if bound.insert(p).inserted {
+          args += ["--ro-bind", p, p]
+        }
+      }
+      let tmp = writableTempDir.standardizedFileURL.resolvingSymlinksInPath().path(percentEncoded: false)
+      args += ["--bind", tmp, tmp]
+      args += ["--", executableURL.path(percentEncoded: false)] + arguments
+      return (URL(fileURLWithPath: wrapper), args)
+    #else
+      throw SpeechError.sandboxUnavailable
     #endif
   }
 }
@@ -371,7 +742,7 @@ enum SpeechPreferencesMigration {
   static let migrationNoticeDismissedKey = "windwake.speech.hexMigrationDismissed"
 
   static let noticeText =
-    "Windwake replaced Hex with a bundled local speech runtime. Legacy Whisper Turbo and Parakeet preferences were retired. Install Whisper Small (190 MB) in Voice settings or import a local model; typing works without it."
+    "Windwake replaced Hex with bundled local speech runtimes. Legacy preferences were retired. Existing Whisper and Parakeet models in known caches or approved folders can be detected in Voice settings (Parakeet needs its matching standalone runtime); typing works without a model."
 
   /// Retires the legacy Hex-specific `usesParakeet` key without mapping it to a nonexistent model.
   /// Returns the user-facing migration notice until the user explicitly dismisses it.
@@ -833,7 +1204,11 @@ enum SpeechProcessRunner {
       _ = fcntl(stdoutFDs[0], F_SETFD, FD_CLOEXEC)
       _ = fcntl(stderrFDs[0], F_SETFD, FD_CLOEXEC)
 
-      var fileActions: posix_spawn_file_actions_t? = nil
+      #if canImport(Darwin)
+        var fileActions: posix_spawn_file_actions_t? = nil
+      #else
+        var fileActions = posix_spawn_file_actions_t()
+      #endif
       posix_spawn_file_actions_init(&fileActions)
       defer { posix_spawn_file_actions_destroy(&fileActions) }
 
@@ -853,7 +1228,11 @@ enum SpeechProcessRunner {
         posix_spawn_file_actions_addclose(&fileActions, stderrFDs[1])
       }
 
-      var attrs: posix_spawnattr_t? = nil
+      #if canImport(Darwin)
+        var attrs: posix_spawnattr_t? = nil
+      #else
+        var attrs = posix_spawnattr_t()
+      #endif
       posix_spawnattr_init(&attrs)
       defer { posix_spawnattr_destroy(&attrs) }
       // Start the child as the leader of its own process group so cancel/timeout signals reach
@@ -1171,7 +1550,7 @@ final class AfterquillTranscriber: SpeechTranscribing, @unchecked Sendable {
     }
     let normalizedLanguage = Self.sanitizeLanguage(language)
     try SpeechWAVValidator.validateFile(at: wavURL)
-    if let readinessProblem = runtimePaths.validate(requireSandbox: requireSandbox) {
+    if let readinessProblem = runtimePaths.validateAfterquill(requireSandbox: requireSandbox) {
       throw Self.error(for: readinessProblem)
     }
     guard busyGate.tryAcquire() else {
@@ -1372,6 +1751,462 @@ final class AfterquillTranscriber: SpeechTranscribing, @unchecked Sendable {
   }
 }
 
+// MARK: - Standalone Direct Whisper & Parakeet Transcribers
+
+final class WhisperDirectTranscriber: SpeechTranscribing, @unchecked Sendable {
+  let runtimePaths: SpeechRuntimePaths
+  let modelURL: URL
+  let displayModelID: String
+  let requireSandbox: Bool
+  let busyGate: SpeechBusyGate
+  let minModelBytes: UInt64
+
+  init(
+    runtimePaths: SpeechRuntimePaths = .bundleDefault(),
+    modelURL: URL,
+    modelID: String,
+    requireSandbox: Bool = true,
+    busyGate: SpeechBusyGate = .shared,
+    minModelBytes: UInt64 = SpeechModelFormatValidator.defaultMinModelBytes
+  ) {
+    self.runtimePaths = runtimePaths
+    self.modelURL = modelURL
+    self.displayModelID = modelID
+    self.requireSandbox = requireSandbox
+    self.busyGate = busyGate
+    self.minModelBytes = minModelBytes
+  }
+
+  func transcribe(
+    wavURL: URL,
+    modelID: String,
+    language: String = "auto",
+    timeout: Duration = .seconds(180)
+  ) async throws -> SpeechTranscript {
+    let normalizedLanguage = AfterquillTranscriber.sanitizeLanguage(language)
+    try SpeechWAVValidator.validateFile(at: wavURL)
+    if let problem = runtimePaths.validateWhisperWorker(requireSandbox: requireSandbox) {
+      throw Self.mapReadiness(problem)
+    }
+    guard case .success(let modelInfo) = SpeechModelFormatValidator.validateWhisperGGMLBin(
+      at: modelURL, minSizeBytes: minModelBytes
+    ) else {
+      throw SpeechError.modelUnavailable(displayModelID)
+    }
+    guard busyGate.tryAcquire() else {
+      throw SpeechError.busy
+    }
+    defer { busyGate.release() }
+
+    let tempDir = try SpeechTempFiles.createPrivateDirectory(prefix: "WindwakeWhisperRun")
+    defer { SpeechTempFiles.removeIfPresent(tempDir) }
+
+    let threads = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 1))
+    let rawArgs = [
+      "-m", modelInfo.resolvedURL.path(percentEncoded: false),
+      "-f", wavURL.path(percentEncoded: false),
+      "-l", normalizedLanguage,
+      "-t", String(threads),
+      "-nt",
+    ]
+    let wrapped = try SpeechSandbox.wrap(
+      executableURL: runtimePaths.workerURL,
+      arguments: rawArgs,
+      readOnlyPaths: [
+        runtimePaths.rootURL,
+        modelInfo.resolvedURL.deletingLastPathComponent(),
+        wavURL.deletingLastPathComponent(),
+      ],
+      writableTempDir: tempDir,
+      requireSandbox: requireSandbox
+    )
+    let env: [String: String] = [
+      "PATH": "/usr/bin:/bin",
+      "LC_ALL": "C",
+      "HOME": tempDir.path(percentEncoded: false),
+      "TMPDIR": tempDir.path(percentEncoded: false),
+    ]
+    let start = ContinuousClock.now
+    let result = try await SpeechProcessRunner.run(
+      executableURL: wrapped.executableURL,
+      arguments: wrapped.arguments,
+      environment: env,
+      timeout: timeout
+    )
+    let elapsedMs = UInt64(max(0, (ContinuousClock.now - start) / .milliseconds(1)))
+    return try Self.parseWhisperCLIOutput(
+      status: result.exitStatus,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      requestedModelID: modelID.isEmpty ? displayModelID : modelID,
+      requestedLanguage: normalizedLanguage,
+      totalElapsedMs: elapsedMs
+    )
+  }
+
+  static func parseWhisperCLIOutput(
+    status: Int32,
+    stdout: Data,
+    stderr: Data,
+    requestedModelID: String,
+    requestedLanguage: String,
+    totalElapsedMs: UInt64? = nil
+  ) throws -> SpeechTranscript {
+    let errText = String(decoding: stderr, as: UTF8.self)
+    guard status == 0 else {
+      throw AfterquillTranscriber.mapCLIError(stderr: errText, modelID: requestedModelID)
+    }
+    let outText = String(decoding: stdout, as: UTF8.self)
+    let lines = outText
+      .split(whereSeparator: \.isNewline)
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty && !AfterquillTranscriber.isNonSpeechPlaceholder($0) }
+    let cleaned = lines.joined(separator: " ")
+      .split(whereSeparator: \.isWhitespace)
+      .joined(separator: " ")
+    guard !cleaned.isEmpty else {
+      throw SpeechError.noSpeech
+    }
+    let detected = parseAutoDetectedLanguage(from: errText)
+    let workerMs = parseTimingTotalMs(from: errText)
+    let reasons = AfterquillTranscriber.assessUncertainty(
+      text: cleaned, detectedLanguage: detected, requestedLanguage: requestedLanguage
+    )
+    return SpeechTranscript(
+      text: cleaned,
+      modelID: requestedModelID,
+      requestedLanguage: requestedLanguage,
+      detectedLanguage: detected,
+      workerElapsedMs: workerMs,
+      totalElapsedMs: totalElapsedMs,
+      isUncertain: !reasons.isEmpty,
+      uncertaintyReasons: reasons
+    )
+  }
+
+  static func parseAutoDetectedLanguage(from stderr: String) -> String? {
+    let marker = "auto-detected language:"
+    for line in stderr.split(whereSeparator: \.isNewline) {
+      let s = String(line)
+      let lower = s.lowercased()
+      guard let range = lower.range(of: marker) else { continue }
+      let rest = s[range.upperBound...].trimmingCharacters(in: .whitespaces)
+      let token = rest
+        .prefix(while: { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" })
+        .lowercased()
+      if !token.isEmpty, token.count <= 16 { return token }
+    }
+    return nil
+  }
+
+  private static func parseTimingTotalMs(from stderr: String) -> UInt64? {
+    for line in stderr.split(whereSeparator: \.isNewline) {
+      let lower = line.lowercased()
+      guard lower.contains("whisper_print_timings"), lower.contains("total time"),
+        let eq = line.lastIndex(of: "=")
+      else { continue }
+      let rhs = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+      guard let token = rhs.split(whereSeparator: \.isWhitespace).first,
+        let value = Double(token), value.isFinite, value >= 0
+      else { continue }
+      return UInt64(value.rounded())
+    }
+    return nil
+  }
+
+  private static func mapReadiness(_ readiness: SpeechReadiness) -> SpeechError {
+    switch readiness {
+    case .sandboxUnavailable: .sandboxUnavailable
+    case .missingWorker: .workerUnavailable
+    case .missingHelper: .helperUnavailable
+    case .noModelInstalled: .modelUnavailable("")
+    case .selectedModelMissing(let id): .modelUnavailable(id)
+    case .ready: .failed("Local speech isn’t ready.")
+    }
+  }
+}
+
+final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
+  let runtimePaths: SpeechRuntimePaths
+  let model: DiscoveredSpeechModel
+  let requireSandbox: Bool
+  let busyGate: SpeechBusyGate
+  let minModelBytes: UInt64
+
+  init(
+    runtimePaths: SpeechRuntimePaths = .bundleDefault(),
+    model: DiscoveredSpeechModel,
+    requireSandbox: Bool = true,
+    busyGate: SpeechBusyGate = .shared,
+    minModelBytes: UInt64 = SpeechModelFormatValidator.defaultMinModelBytes
+  ) {
+    self.runtimePaths = runtimePaths
+    self.model = model
+    self.requireSandbox = requireSandbox
+    self.busyGate = busyGate
+    self.minModelBytes = minModelBytes
+  }
+
+  func transcribe(
+    wavURL: URL,
+    modelID: String,
+    language: String = "auto",
+    timeout: Duration = .seconds(180)
+  ) async throws -> SpeechTranscript {
+    let normalizedLanguage = AfterquillTranscriber.sanitizeLanguage(language)
+    try SpeechWAVValidator.validateFile(at: wavURL)
+    let runtime = model.runtime
+    if let problem = runtimePaths.validateParakeetRuntime(runtime, requireSandbox: requireSandbox) {
+      if case .sandboxUnavailable = problem { throw SpeechError.sandboxUnavailable }
+      throw SpeechError.runtimeUnavailable(runtime.missingRuntimeExplanation)
+    }
+    guard let executableURL = runtimePaths.parakeetExecutableURL(for: runtime) else {
+      throw SpeechError.runtimeUnavailable(runtime.missingRuntimeExplanation)
+    }
+    guard busyGate.tryAcquire() else {
+      throw SpeechError.busy
+    }
+    defer { busyGate.release() }
+
+    let tempDir = try SpeechTempFiles.createPrivateDirectory(prefix: "WindwakeParakeetRun")
+    defer { SpeechTempFiles.removeIfPresent(tempDir) }
+
+    let threads = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 1))
+    let rawArgs: [String]
+    let readOnlyDir: URL
+
+    switch model.format {
+    case .parakeetONNX:
+      let files: ParakeetONNXFiles
+      if let provided = model.onnxFiles {
+        files = provided
+      } else {
+        guard case .success(let validated) = SpeechModelFormatValidator.validateParakeetONNXDirectory(
+          at: model.locationURL
+        ) else {
+          throw SpeechError.modelUnavailable(model.id)
+        }
+        files = validated.files
+      }
+      rawArgs = [
+        "--model-type=nemo_transducer",
+        "--encoder=\(files.encoderURL.path(percentEncoded: false))",
+        "--decoder=\(files.decoderURL.path(percentEncoded: false))",
+        "--joiner=\(files.joinerURL.path(percentEncoded: false))",
+        "--tokens=\(files.tokensURL.path(percentEncoded: false))",
+        "--num-threads=\(threads)",
+        wavURL.path(percentEncoded: false),
+      ]
+      readOnlyDir = model.locationURL
+
+    case .parakeetGGUF:
+      guard case .success(let info) = SpeechModelFormatValidator.inspectGGUF(
+        at: model.locationURL, minSizeBytes: minModelBytes
+      ), case .success = SpeechModelFormatValidator.classifyGGUF(
+        info: info, filename: model.locationURL.lastPathComponent
+      ) else {
+        throw SpeechError.modelUnavailable(model.id)
+      }
+      rawArgs = [
+        "transcribe",
+        "--model", info.resolvedURL.path(percentEncoded: false),
+        "--input", wavURL.path(percentEncoded: false),
+        "--threads", String(threads),
+        "--json",
+      ]
+      readOnlyDir = info.resolvedURL.deletingLastPathComponent()
+
+    case .parakeetCoreML:
+      guard case .success(let info) = SpeechModelFormatValidator.validateParakeetCoreMLDirectory(
+        at: model.locationURL
+      ) else {
+        throw SpeechError.modelUnavailable(model.id)
+      }
+      rawArgs = [
+        "--model-dir", info.resolvedURL.path(percentEncoded: false),
+        "--wav", wavURL.path(percentEncoded: false),
+        "--lang", normalizedLanguage,
+        "--json",
+      ]
+      readOnlyDir = info.resolvedURL
+
+    case .whisperGGMLBin:
+      throw SpeechError.runtimeUnavailable("Expected a Parakeet model for ParakeetTranscriber.")
+    }
+
+    let wrapped = try SpeechSandbox.wrap(
+      executableURL: executableURL,
+      arguments: rawArgs,
+      readOnlyPaths: [runtimePaths.rootURL, readOnlyDir, wavURL.deletingLastPathComponent()],
+      writableTempDir: tempDir,
+      requireSandbox: requireSandbox
+    )
+    let env: [String: String] = [
+      "PATH": "/usr/bin:/bin",
+      "LC_ALL": "C",
+      "HOME": tempDir.path(percentEncoded: false),
+      "TMPDIR": tempDir.path(percentEncoded: false),
+    ]
+    let start = ContinuousClock.now
+    let result = try await SpeechProcessRunner.run(
+      executableURL: wrapped.executableURL,
+      arguments: wrapped.arguments,
+      environment: env,
+      timeout: timeout
+    )
+    let elapsedMs = UInt64(max(0, (ContinuousClock.now - start) / .milliseconds(1)))
+
+    switch model.format {
+    case .parakeetONNX:
+      return try Self.parseSherpaONNXOutput(
+        status: result.exitStatus,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        requestedModelID: modelID.isEmpty ? model.id : modelID,
+        requestedLanguage: normalizedLanguage,
+        totalElapsedMs: elapsedMs
+      )
+    case .parakeetGGUF, .parakeetCoreML:
+      return try Self.parseJSONOutput(
+        status: result.exitStatus,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        requestedModelID: modelID.isEmpty ? model.id : modelID,
+        requestedLanguage: normalizedLanguage,
+        totalElapsedMs: elapsedMs
+      )
+    case .whisperGGMLBin:
+      throw SpeechError.failed("Invalid runtime format.")
+    }
+  }
+
+  /// Parses `sherpa-onnx-offline` stdout (both JSON output and standard `Recognition result:` / `----` blocks).
+  static func parseSherpaONNXOutput(
+    status: Int32,
+    stdout: Data,
+    stderr: Data,
+    requestedModelID: String,
+    requestedLanguage: String,
+    totalElapsedMs: UInt64? = nil
+  ) throws -> SpeechTranscript {
+    let errText = String(decoding: stderr, as: UTF8.self)
+    guard status == 0 else {
+      throw AfterquillTranscriber.mapCLIError(stderr: errText, modelID: requestedModelID)
+    }
+    let trimmedRaw = String(decoding: stdout, as: UTF8.self)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedRaw.isEmpty else {
+      throw SpeechError.noSpeech
+    }
+    // Try JSON payload first (sherpa-onnx outputs {"text": "...", "tokens": [...], ...} in newer/wrapped builds).
+    if trimmedRaw.hasPrefix("{") {
+      return try parseJSONOutput(
+        status: status,
+        stdout: Data(trimmedRaw.utf8),
+        stderr: stderr,
+        requestedModelID: requestedModelID,
+        requestedLanguage: requestedLanguage,
+        totalElapsedMs: totalElapsedMs
+      )
+    }
+    // Parse standard `sherpa-onnx-offline.cc` plain text output.
+    var extracted = ""
+    let lines = trimmedRaw.split(whereSeparator: \.isNewline).map { String($0).trimmingCharacters(in: .whitespaces) }
+    if let idx = lines.firstIndex(where: { $0.lowercased().hasPrefix("recognition result:") }) {
+      let rest = lines.dropFirst(idx + 1)
+      let content = rest.prefix(while: {
+        !$0.hasPrefix("----")
+          && !$0.lowercased().hasPrefix("num threads:")
+          && !$0.lowercased().hasPrefix("decoding method:")
+          && !$0.lowercased().hasPrefix("elapsed seconds:")
+          && !$0.lowercased().hasPrefix("real time factor")
+          && !$0.lowercased().hasPrefix("wave duration:")
+      })
+      extracted = content.joined(separator: " ")
+    } else if let firstDash = lines.firstIndex(where: { $0.hasPrefix("----") }) {
+      let afterFirst = lines.dropFirst(firstDash + 1)
+      let content = afterFirst.prefix(while: {
+        !$0.hasPrefix("----")
+          && !$0.lowercased().hasPrefix("num threads:")
+          && !$0.lowercased().hasPrefix("elapsed seconds:")
+          && !$0.lowercased().hasPrefix("real time factor")
+      })
+      extracted = content.joined(separator: " ")
+    } else {
+      extracted = lines.filter {
+        !$0.lowercased().hasPrefix("num threads:")
+          && !$0.lowercased().hasPrefix("decoding method:")
+          && !$0.lowercased().hasPrefix("elapsed seconds:")
+          && !$0.lowercased().hasPrefix("real time factor")
+          && !$0.lowercased().hasPrefix("wave duration:")
+      }.joined(separator: " ")
+    }
+    let normalized = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
+    if normalized.isEmpty || AfterquillTranscriber.isNonSpeechPlaceholder(normalized) {
+      throw SpeechError.noSpeech
+    }
+    let reasons = AfterquillTranscriber.assessUncertainty(
+      text: normalized, detectedLanguage: nil, requestedLanguage: requestedLanguage
+    )
+    return SpeechTranscript(
+      text: normalized,
+      modelID: requestedModelID,
+      requestedLanguage: requestedLanguage,
+      detectedLanguage: nil,
+      workerElapsedMs: totalElapsedMs,
+      totalElapsedMs: totalElapsedMs,
+      isUncertain: !reasons.isEmpty,
+      uncertaintyReasons: reasons
+    )
+  }
+
+  /// Parses JSON output from `parakeet-cli --json` or `parakeet-coreml-cli --json`.
+  static func parseJSONOutput(
+    status: Int32,
+    stdout: Data,
+    stderr: Data,
+    requestedModelID: String,
+    requestedLanguage: String,
+    totalElapsedMs: UInt64? = nil
+  ) throws -> SpeechTranscript {
+    guard status == 0 else {
+      let errText = String(decoding: stderr, as: UTF8.self)
+      throw AfterquillTranscriber.mapCLIError(stderr: errText, modelID: requestedModelID)
+    }
+    guard let obj = try? JSONSerialization.jsonObject(with: stdout) as? [String: Any],
+      let rawText = obj["text"] as? String
+    else {
+      throw SpeechError.invalidResponse
+    }
+    let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || AfterquillTranscriber.isNonSpeechPlaceholder(trimmed) {
+      throw SpeechError.noSpeech
+    }
+    let rawLang = (obj["detectedLanguage"] as? String) ?? (obj["language"] as? String)
+    let detected = rawLang.flatMap { code -> String? in
+      let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard !clean.isEmpty, clean != "auto", clean.count <= 16 else { return nil }
+      return clean
+    }
+    let workerMs = (obj["workerElapsedMs"] as? NSNumber)?.uint64Value
+      ?? (obj["elapsedMs"] as? NSNumber)?.uint64Value
+      ?? totalElapsedMs
+    let reasons = AfterquillTranscriber.assessUncertainty(
+      text: trimmed, detectedLanguage: detected, requestedLanguage: requestedLanguage
+    )
+    return SpeechTranscript(
+      text: trimmed,
+      modelID: requestedModelID,
+      requestedLanguage: requestedLanguage,
+      detectedLanguage: detected,
+      workerElapsedMs: workerMs,
+      totalElapsedMs: totalElapsedMs,
+      isUncertain: !reasons.isEmpty,
+      uncertaintyReasons: reasons
+    )
+  }
+}
+
 // MARK: - Model Catalog & Management
 
 protocol SpeechModelManaging: Sendable {
@@ -1395,7 +2230,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   }
 
   func listModels() async throws -> SpeechCatalogSnapshot {
-    if let readinessProblem = runtimePaths.validate(requireSandbox: false) {
+    if let readinessProblem = runtimePaths.validateAfterquill(requireSandbox: false) {
       throw mapReadinessError(readinessProblem)
     }
     try ensureDataDirectory()
@@ -1429,7 +2264,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     guard AfterquillTranscriber.isSafeModelID(id) else {
       throw SpeechError.downloadNotAllowed
     }
-    if let readinessProblem = runtimePaths.validate(requireSandbox: false) {
+    if let readinessProblem = runtimePaths.validateAfterquill(requireSandbox: false) {
       throw mapReadinessError(readinessProblem)
     }
     // Verify the requested ID is a curated speech model before invoking the downloader.
@@ -1456,7 +2291,6 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       environment: env,
       timeout: .seconds(1800),
       onStderrLine: { line in
-        // Afterquill reports progress lines (state, MB downloaded, filename) on stderr.
         onProgress(line)
       }
     )
@@ -1468,7 +2302,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   }
 
   func importModel(from fileURL: URL, displayName: String? = nil) async throws {
-    if let readinessProblem = runtimePaths.validate(requireSandbox: false) {
+    if let readinessProblem = runtimePaths.validateAfterquill(requireSandbox: false) {
       throw mapReadinessError(readinessProblem)
     }
     guard fileURL.isFileURL else {
@@ -1518,7 +2352,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     guard AfterquillTranscriber.isSafeModelID(id) else {
       throw SpeechError.modelUnavailable(id)
     }
-    if let readinessProblem = runtimePaths.validate(requireSandbox: false) {
+    if let readinessProblem = runtimePaths.validateAfterquill(requireSandbox: false) {
       throw mapReadinessError(readinessProblem)
     }
     try ensureDataDirectory()
@@ -1548,7 +2382,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     guard AfterquillTranscriber.isSafeModelID(id) else {
       throw SpeechError.modelUnavailable(id)
     }
-    if let readinessProblem = runtimePaths.validate(requireSandbox: false) {
+    if let readinessProblem = runtimePaths.validateAfterquill(requireSandbox: false) {
       throw mapReadinessError(readinessProblem)
     }
     try ensureDataDirectory()
@@ -1585,14 +2419,12 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       ?? (root["catalog"] as? [String: Any])
     let catalogEntries = (catalogPayload?["models"] as? [[String: Any]]) ?? []
 
-    var installedByID: [String: [String: Any]] = [:]
     var installedModels: [SpeechModelDescriptor] = []
     for item in installedRaw {
       guard (item["kind"] as? String) == "speech",
         let id = item["id"] as? String,
         AfterquillTranscriber.isSafeModelID(id)
       else { continue }
-      installedByID[id] = item
       let files = (item["files"] as? [[String: Any]]) ?? []
       let totalSize = files.reduce(UInt64(0)) { sum, file in
         sum + ((file["sizeBytes"] as? NSNumber)?.uint64Value ?? 0)
@@ -1638,11 +2470,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       let license = entry["license"] as? [String: Any]
       let provenance = entry["provenance"] as? [String: Any]
       let files = (entry["files"] as? [[String: Any]]) ?? []
-      let installed = installedByID[id]
-      let installedFiles = (installed?["files"] as? [[String: Any]]) ?? []
-      let totalSize = installedFiles.reduce(UInt64(0)) { sum, file in
-        sum + ((file["sizeBytes"] as? NSNumber)?.uint64Value ?? 0)
-      }
+      let installed = installedModels.first { $0.id == id }
       catalogModels.append(
         SpeechModelDescriptor(
           id: id,
@@ -1658,17 +2486,16 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
           statusNote: entry["statusNote"] as? String,
           isDefault: (entry["isDefault"] as? Bool) ?? (id == LocalSpeechService.defaultModelID),
           isInstalled: installed != nil,
-          installedAtUnix: (installed?["installedAtUnix"] as? NSNumber)?.uint64Value,
-          verifiedAtUnix: (installed?["verifiedAtUnix"] as? NSNumber)?.uint64Value,
-          totalSizeBytes: installed != nil ? totalSize : nil,
-          fileSHA256: (files.first?["sha256"] as? String) ?? (installedFiles.first?["blobSha256"] as? String),
+          installedAtUnix: installed?.installedAtUnix,
+          verifiedAtUnix: installed?.verifiedAtUnix,
+          totalSizeBytes: installed?.totalSizeBytes,
+          fileSHA256: (files.first?["sha256"] as? String) ?? installed?.fileSHA256,
           isCompatible: compatible,
           isVerified: installed != nil
         )
       )
     }
 
-    // Backfill language/license/status metadata on installed curated models from catalog entries.
     let catalogByID = Dictionary(uniqueKeysWithValues: catalogModels.map { ($0.id, $0) })
     installedModels = installedModels.map { model in
       guard let entry = catalogByID[model.id] else { return model }
@@ -1752,8 +2579,13 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   static let languageKey = "windwake.speech.language"
 
   private(set) var readiness: SpeechReadiness
+  private(set) var runtimeCapabilities: SpeechRuntimeCapabilities
   private(set) var catalogModels: [SpeechModelDescriptor] = []
   private(set) var installedModels: [SpeechModelDescriptor] = []
+  private(set) var discoveredModels: [DiscoveredSpeechModel] = []
+  private(set) var unsupportedModels: [UnsupportedSpeechCandidate] = []
+  private(set) var authorizedFolders: [AuthorizedModelFolder] = []
+  private(set) var discoveryWarnings: [String] = []
   private(set) var selectedModelID: String?
   private(set) var language: String
   private(set) var migrationNotice: String?
@@ -1764,8 +2596,13 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   private(set) var lastError: String?
 
   var isReady: Bool { readiness.isReady }
+  /// Compatible, locally available, AND runnable with the currently bundled runtimes.
   var compatibleInstalledModels: [SpeechModelDescriptor] {
-    installedModels.filter { $0.isCompatible && $0.isInstalled }
+    installedModels.filter { $0.isRunnable }
+  }
+  /// Discovered models that are valid on disk but missing their matching standalone runtime.
+  var runtimeMissingModels: [SpeechModelDescriptor] {
+    installedModels.filter { $0.isCompatible && $0.isInstalled && !$0.runtimeAvailable }
   }
   var selectedModel: SpeechModelDescriptor? {
     guard let selectedModelID else { return nil }
@@ -1776,10 +2613,18 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   @ObservationIgnored let dataDirectory: URL
   @ObservationIgnored private let defaults: UserDefaults
   @ObservationIgnored private let transcriber: any SpeechTranscribing
+  @ObservationIgnored private let usesCustomTranscriber: Bool
   @ObservationIgnored private let modelManager: any SpeechModelManaging
   @ObservationIgnored private let requireSandbox: Bool
+  @ObservationIgnored private let usesCustomModelManager: Bool
+  @ObservationIgnored private let explicitKnownCacheRoots: [SpeechCacheRoot]?
+  @ObservationIgnored private let folderStore: SpeechFolderAuthorizationStore
+  @ObservationIgnored private let scanner: SpeechModelScanner
+  @ObservationIgnored private let minDiscoveredModelBytes: UInt64
+  @ObservationIgnored private var managedModelIDs = Set<String>()
+  @ObservationIgnored private var discoveredByID: [String: DiscoveredSpeechModel] = [:]
+  @ObservationIgnored private var curatedMatchToDiscovered: [String: DiscoveredSpeechModel] = [:]
   @ObservationIgnored private var hasRefreshed = false
-  @ObservationIgnored private var usesCustomModelManager: Bool
   @ObservationIgnored private var refreshGeneration = 0
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
   @ObservationIgnored private var installTask: Task<Void, Never>?
@@ -1791,13 +2636,21 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     userDefaults: UserDefaults = .standard,
     transcriber: (any SpeechTranscribing)? = nil,
     modelManager: (any SpeechModelManaging)? = nil,
-    requireSandbox: Bool = true
+    requireSandbox: Bool = true,
+    knownCacheRoots: [SpeechCacheRoot]? = nil,
+    folderStore: SpeechFolderAuthorizationStore? = nil,
+    minDiscoveredModelBytes: UInt64 = SpeechModelFormatValidator.defaultMinModelBytes
   ) {
     self.runtimePaths = runtimePaths
     self.dataDirectory = dataDirectory
     self.defaults = userDefaults
     self.requireSandbox = requireSandbox
+    self.usesCustomTranscriber = transcriber != nil
     self.usesCustomModelManager = modelManager != nil
+    self.explicitKnownCacheRoots = knownCacheRoots
+    self.folderStore = folderStore ?? SpeechFolderAuthorizationStore(defaults: userDefaults)
+    self.scanner = SpeechModelScanner()
+    self.minDiscoveredModelBytes = minDiscoveredModelBytes
     self.transcriber =
       transcriber
       ?? AfterquillTranscriber(
@@ -1811,6 +2664,8 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
         runtimePaths: runtimePaths,
         dataDirectory: dataDirectory
       )
+    self.runtimeCapabilities = runtimePaths.capabilities(requireSandbox: requireSandbox)
+    self.authorizedFolders = self.folderStore.loadFolders()
     self.migrationNotice = SpeechPreferencesMigration.run(defaults: userDefaults)
     self.selectedModelID = userDefaults.string(forKey: SpeechPreferencesMigration.selectedModelKey)
     self.language = AfterquillTranscriber.sanitizeLanguage(
@@ -1843,23 +2698,55 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     isRefreshing = true
     lastError = nil
 
-    if let runtimeProblem = runtimePaths.validate(requireSandbox: requireSandbox) {
-      readiness = runtimeProblem
-      catalogModels = []
-      installedModels = []
-      isRefreshing = false
-      return
-    }
+    let runtimeProblem = runtimePaths.validate(requireSandbox: requireSandbox)
+    let caps = runtimePaths.capabilities(requireSandbox: requireSandbox)
+    runtimeCapabilities = caps
+    authorizedFolders = folderStore.loadFolders()
 
+    let roots = explicitKnownCacheRoots
+      ?? (usesCustomModelManager ? [] : SpeechModelScanner.knownCacheRoots(dataDirectory: dataDirectory))
+    let foldersSnapshot = authorizedFolders
+    let scanner = self.scanner
+    let minBytes = minDiscoveredModelBytes
     let manager = modelManager
+    let shouldQueryManager = usesCustomModelManager || caps.hewnHelperAvailable
+    let runtimesOK = (runtimeProblem == nil)
+
     let task = Task { @MainActor [weak self] in
       do {
-        let snapshot = try await manager.listModels()
+        var catalogSnapshot: SpeechCatalogSnapshot?
+        var managerError: Error?
+        if runtimesOK && shouldQueryManager {
+          do {
+            catalogSnapshot = try await manager.listModels()
+          } catch is CancellationError {
+            throw CancellationError()
+          } catch {
+            managerError = error
+          }
+        }
+        guard !Task.isCancelled else { return }
+
+        // Build curated registry from dynamic catalog when available + pinned defaults.
+        let curatedRegistry = Self.buildCuratedRegistry(from: catalogSnapshot)
+        let discovery = await Task.detached(priority: .utility) {
+          scanner.scan(
+            knownRoots: roots,
+            authorizedFolders: foldersSnapshot,
+            curatedModels: curatedRegistry,
+            minModelBytes: minBytes
+          )
+        }.value
+
         guard let self, self.refreshGeneration == gen, !Task.isCancelled else { return }
         self.hasRefreshed = true
-        self.catalogModels = snapshot.catalogModels
-        self.installedModels = snapshot.installedModels
-        self.reconcileSelectionAndReadiness()
+        self.applyRefreshResults(
+          runtimeProblem: runtimeProblem,
+          capabilities: caps,
+          catalogSnapshot: catalogSnapshot,
+          managerError: managerError,
+          discovery: discovery
+        )
         self.isRefreshing = false
       } catch is CancellationError {
         guard let self, self.refreshGeneration == gen else { return }
@@ -1875,16 +2762,79 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     await task.value
   }
 
+  /// Grants Windwake permission to scan a user-selected folder for compatible Whisper/Parakeet models.
+  @discardableResult
+  func addAuthorizedFolder(_ url: URL) async -> String? {
+    lastError = nil
+    switch folderStore.addFolder(url) {
+    case .success(let folder):
+      authorizedFolders = folderStore.loadFolders()
+      await refresh()
+      return "Added folder “\(folder.displayName)”."
+    case .failure(let issue):
+      lastError = issue.reason
+      return nil
+    }
+  }
+
+  /// Revokes a saved folder bookmark without deleting any user files on disk.
+  func removeAuthorizedFolder(id: String) async {
+    lastError = nil
+    folderStore.removeFolder(id: id)
+    authorizedFolders = folderStore.loadFolders()
+    await refresh()
+  }
+
+  /// Returns whether downloading `id` is permitted and actually needed (prevents duplicate downloads).
+  func canDownloadModel(_ id: String) -> Bool {
+    guard let entry = catalogModels.first(where: { $0.id == id }) else { return false }
+    if entry.isInstalled || entry.reusesExistingModel { return false }
+    if curatedMatchToDiscovered[id] != nil { return false }
+    return entry.source == .curated && entry.isCompatible && runtimeCapabilities.hewnHelperAvailable
+  }
+
+  /// Filters catalog + local + discovered models across name, ID, engine, format, language, license, and cache label.
+  func searchModels(query: String, in list: [SpeechModelDescriptor]? = nil) -> [SpeechModelDescriptor] {
+    let source = list ?? combinedSearchPool()
+    let tokens = query
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+      .split(whereSeparator: \.isWhitespace)
+      .map(String.init)
+    guard !tokens.isEmpty else { return source }
+    return source.filter { model in
+      let haystack = [
+        model.id,
+        model.displayName,
+        model.engine.label,
+        model.formatLabel,
+        model.runtimeName,
+        model.licenseName,
+        model.source.label,
+        model.cacheLabel ?? "",
+        model.statusNote ?? "",
+        model.unavailableReason ?? "",
+        model.languages.joined(separator: " "),
+      ].joined(separator: " ").lowercased()
+      return tokens.allSatisfy { haystack.contains($0) }
+    }
+  }
+
   @discardableResult
   func selectModel(_ id: String) -> Bool {
-    guard compatibleInstalledModels.contains(where: { $0.id == id }) else {
+    if compatibleInstalledModels.contains(where: { $0.id == id }) {
+      selectedModelID = id
+      defaults.set(id, forKey: SpeechPreferencesMigration.selectedModelKey)
+      lastError = nil
+      reconcileSelectionAndReadiness()
+      return true
+    }
+    if let missingRuntime = installedModels.first(where: { $0.id == id && !$0.runtimeAvailable }) {
+      lastError = missingRuntime.unavailableReason
+        ?? "The required standalone speech runtime for “\(missingRuntime.displayName)” isn’t bundled in this Windwake build."
       return false
     }
-    selectedModelID = id
-    defaults.set(id, forKey: SpeechPreferencesMigration.selectedModelKey)
-    lastError = nil
-    reconcileSelectionAndReadiness()
-    return true
+    return false
   }
 
   func setLanguage(_ code: String) {
@@ -1895,6 +2845,27 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
 
   func installModel(_ id: String) async {
     guard installingModelID == nil else { return }
+    // Avoid duplicate downloads when a matching verified local file already exists.
+    if let existing = curatedMatchToDiscovered[id] {
+      let label = existing.origin.badgeLabel
+      lastError = nil
+      installProgressText = ""
+      if selectedModelID == nil {
+        _ = selectModel(id)
+      }
+      lastError = "Already available locally in \(label); reusing it instead of downloading a duplicate."
+      return
+    }
+    if let installed = installedModels.first(where: { $0.id == id && $0.isRunnable }) {
+      if selectedModelID == nil { _ = selectModel(installed.id) }
+      lastError = "“\(installed.displayName)” is already available locally; no download needed."
+      return
+    }
+    guard runtimeCapabilities.hewnHelperAvailable || usesCustomModelManager else {
+      lastError = "Curated catalog downloads require the bundled Windwake speech helper (hewn). Add an existing Whisper .bin or Parakeet model folder instead."
+      return
+    }
+
     installingModelID = id
     installProgressText = "Starting download…"
     lastError = nil
@@ -1912,7 +2883,6 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
         self.installingModelID = nil
         self.installProgressText = ""
         await self.refresh()
-        // Auto-select only when nothing is currently selected.
         if self.selectedModelID == nil {
           self.selectModel(id)
         }
@@ -1940,6 +2910,46 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
 
   func importModel(from url: URL, displayName: String? = nil) async {
     lastError = nil
+    let ext = url.pathExtension.lowercased()
+    if ext == "gguf" {
+      switch SpeechModelFormatValidator.inspectGGUF(at: url, minSizeBytes: minDiscoveredModelBytes) {
+      case .success(let info):
+        switch SpeechModelFormatValidator.classifyGGUF(info: info, filename: url.lastPathComponent) {
+        case .success:
+          let parent = url.deletingLastPathComponent()
+          _ = await addAuthorizedFolder(parent)
+        case .failure(let issue):
+          lastError = issue.reason
+        }
+      case .failure(let issue):
+        lastError = issue.reason
+      }
+      return
+    }
+    if ext == "bin" {
+      if case .failure(let issue) = SpeechModelFormatValidator.validateWhisperGGMLBin(
+        at: url, minSizeBytes: minDiscoveredModelBytes
+      ) {
+        lastError = issue.reason
+        return
+      }
+      // Avoid duplicating an existing Whisper file if `hewn` isn't bundled or if the file matches a known local/curated model.
+      if !runtimeCapabilities.hewnHelperAvailable && !usesCustomModelManager {
+        _ = await addAuthorizedFolder(url.deletingLastPathComponent())
+        return
+      }
+      if let sha = try? SpeechSHA256.hashFile(at: url) {
+        if let existing = installedModels.first(where: { $0.fileSHA256?.lowercased() == sha }) {
+          if selectedModelID == nil { _ = selectModel(existing.id) }
+          lastError = "This model file is already available as “\(existing.displayName)”; skipped duplicate import."
+          return
+        }
+      }
+    } else if let issue = SpeechModelFormatValidator.classifyUnsupportedExtension(for: url) {
+      lastError = issue.reason
+      return
+    }
+
     do {
       try await modelManager.importModel(from: url, displayName: displayName)
       await refresh()
@@ -1953,6 +2963,67 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   @discardableResult
   func verifyModel(_ id: String) async -> String? {
     lastError = nil
+    if let discovered = discoveredByID[id] ?? curatedMatchToDiscovered[id],
+      !managedModelIDs.contains(id)
+    {
+      let minBytes = minDiscoveredModelBytes
+      let folderStore = self.folderStore
+      let result: Result<String, Error> = await Task.detached(priority: .utility) {
+        let verifyBlock: () -> Result<String, Error> = {
+          switch discovered.format {
+          case .whisperGGMLBin:
+            switch SpeechModelFormatValidator.validateWhisperGGMLBin(at: discovered.locationURL, minSizeBytes: minBytes) {
+            case .success(let info):
+              let sha = (try? SpeechSHA256.hashFile(at: info.resolvedURL)) ?? ""
+              if let expected = discovered.fileSHA256?.lowercased(), !expected.isEmpty, sha != expected {
+                return .failure(SpeechError.modelUnavailable(id))
+              }
+              return .success("Verified \(discovered.displayName) (\(sha.prefix(12))…)")
+            case .failure(let issue):
+              return .failure(SpeechError.invalidModel(issue.reason))
+            }
+          case .parakeetCoreML:
+            switch SpeechModelFormatValidator.validateParakeetCoreMLDirectory(at: discovered.locationURL) {
+            case .success(let info):
+              return .success("Verified \(discovered.displayName) (\(info.variantLabel))")
+            case .failure(let issue):
+              return .failure(SpeechError.invalidModel(issue.reason))
+            }
+          case .parakeetONNX:
+            switch SpeechModelFormatValidator.validateParakeetONNXDirectory(at: discovered.locationURL) {
+            case .success(let info):
+              return .success("Verified \(discovered.displayName) (ONNX \(info.precisionLabel))")
+            case .failure(let issue):
+              return .failure(SpeechError.invalidModel(issue.reason))
+            }
+          case .parakeetGGUF:
+            switch SpeechModelFormatValidator.inspectGGUF(at: discovered.locationURL, minSizeBytes: minBytes) {
+            case .success(let info):
+              switch SpeechModelFormatValidator.classifyGGUF(info: info, filename: discovered.locationURL.lastPathComponent) {
+              case .success:
+                return .success("Verified \(discovered.displayName) (GGUF v\(info.version))")
+              case .failure(let issue):
+                return .failure(SpeechError.invalidModel(issue.reason))
+              }
+            case .failure(let issue):
+              return .failure(SpeechError.invalidModel(issue.reason))
+            }
+          }
+        }
+        if let folderID = discovered.folderAuthorizationID {
+          return folderStore.withAccess(folderID: folderID) { _ in verifyBlock() }
+            ?? .failure(SpeechError.modelUnavailable(id))
+        }
+        return verifyBlock()
+      }.value
+      switch result {
+      case .success(let summary): return summary
+      case .failure(let err):
+        lastError = err.localizedDescription
+        return nil
+      }
+    }
+
     do {
       let summary = try await modelManager.verifyModel(id: id)
       await refresh()
@@ -1965,6 +3036,10 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
 
   func removeModel(_ id: String) async {
     lastError = nil
+    if !managedModelIDs.contains(id), (discoveredByID[id] != nil || curatedMatchToDiscovered[id] != nil) {
+      lastError = "External cache and folder models aren’t deleted by Windwake. Remove the folder permission in Authorized Folders if you don’t want it listed."
+      return
+    }
     do {
       try await modelManager.removeModel(id: id)
       await refresh()
@@ -1995,6 +3070,13 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       reconcileSelectionAndReadiness()
       throw error(for: readiness)
     }
+
+    if let descriptor = installedModels.first(where: { $0.id == modelID }), !descriptor.runtimeAvailable {
+      throw SpeechError.runtimeUnavailable(
+        descriptor.unavailableReason
+          ?? "The required standalone speech runtime for “\(descriptor.displayName)” isn’t bundled in this Windwake build."
+      )
+    }
     if overrideModelID == nil, !compatibleInstalledModels.contains(where: { $0.id == modelID }) {
       readiness = .selectedModelMissing(modelID)
       throw SpeechError.modelUnavailable(modelID)
@@ -2004,10 +3086,59 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     }
 
     let lang = AfterquillTranscriber.sanitizeLanguage(overrideLanguage ?? language)
-    let runner = transcriber
+    let resolvedDiscovered = discoveredByID[modelID]
+      ?? (!managedModelIDs.contains(modelID) ? curatedMatchToDiscovered[modelID] : nil)
+    let folderID = resolvedDiscovered?.folderAuthorizationID
+    let runner: any SpeechTranscribing
+    if usesCustomTranscriber && (resolvedDiscovered == nil || resolvedDiscovered?.engine == .whisper && managedModelIDs.contains(modelID)) {
+      runner = transcriber
+    } else if let discovered = resolvedDiscovered {
+      switch discovered.format {
+      case .whisperGGMLBin:
+        runner = WhisperDirectTranscriber(
+          runtimePaths: runtimePaths,
+          modelURL: discovered.locationURL,
+          modelID: modelID,
+          requireSandbox: requireSandbox,
+          minModelBytes: minDiscoveredModelBytes
+        )
+      case .parakeetCoreML, .parakeetONNX, .parakeetGGUF:
+        guard runtimeCapabilities.isAvailable(for: discovered.runtime) else {
+          throw SpeechError.runtimeUnavailable(discovered.runtime.missingRuntimeExplanation)
+        }
+        runner = ParakeetTranscriber(
+          runtimePaths: runtimePaths,
+          model: discovered,
+          requireSandbox: requireSandbox,
+          minModelBytes: minDiscoveredModelBytes
+        )
+      }
+    } else if !runtimeCapabilities.hewnHelperAvailable && runtimeCapabilities.whisperCLIAvailable,
+      let managedDiscovered = discoveredByID[modelID]
+    {
+      runner = WhisperDirectTranscriber(
+        runtimePaths: runtimePaths,
+        modelURL: managedDiscovered.locationURL,
+        modelID: modelID,
+        requireSandbox: requireSandbox,
+        minModelBytes: minDiscoveredModelBytes
+      )
+    } else {
+      runner = transcriber
+    }
+
+    let store = folderStore
     isTranscribing = true
     let task = Task.detached(priority: .userInitiated) {
-      try await runner.transcribe(wavURL: wavURL, modelID: modelID, language: lang, timeout: timeout)
+      if let folderID {
+        guard let folderURL = store.resolveAccessURL(folderID: folderID) else {
+          throw SpeechError.modelUnavailable(modelID)
+        }
+        let needsAccess = folderURL.windwakeStartSecurityScope()
+        defer { if needsAccess { folderURL.windwakeStopSecurityScope() } }
+        return try await runner.transcribe(wavURL: wavURL, modelID: modelID, language: lang, timeout: timeout)
+      }
+      return try await runner.transcribe(wavURL: wavURL, modelID: modelID, language: lang, timeout: timeout)
     }
     activeTranscriptionTask = task
     defer {
@@ -2038,6 +3169,299 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     lastError = nil
   }
 
+  // MARK: - Merge & Reconciliation
+
+  private func applyRefreshResults(
+    runtimeProblem: SpeechReadiness?,
+    capabilities: SpeechRuntimeCapabilities,
+    catalogSnapshot: SpeechCatalogSnapshot?,
+    managerError: Error?,
+    discovery: SpeechDiscoveryResult
+  ) {
+    discoveredModels = discovery.compatibleModels
+    unsupportedModels = discovery.unsupportedCandidates
+    discoveryWarnings = discovery.warnings
+
+    var managed = catalogSnapshot?.installedModels ?? []
+    managedModelIDs = Set(managed.map(\.id))
+
+    var newDiscoveredByID: [String: DiscoveredSpeechModel] = [:]
+    var newCuratedMatch: [String: DiscoveredSpeechModel] = [:]
+    var externalDescriptors: [SpeechModelDescriptor] = []
+
+    for model in discovery.compatibleModels {
+      if model.origin == .managedStore {
+        // When `hewn` is absent (or standalone whisper-cli mode), surface managed blobs directly.
+        if catalogSnapshot == nil && !managedModelIDs.contains(model.id) {
+          let runtimeOK = capabilities.isAvailable(for: model.runtime)
+          newDiscoveredByID[model.id] = model
+          managed.append(descriptor(from: model, runtimeAvailable: runtimeOK))
+        } else if newDiscoveredByID[model.id] == nil {
+          newDiscoveredByID[model.id] = model
+        }
+        continue
+      }
+
+      if let curatedID = model.matchedCuratedID {
+        if newCuratedMatch[curatedID] == nil {
+          newCuratedMatch[curatedID] = model
+        }
+        // Skip adding a duplicate row if Windwake already manages this exact model ID.
+        if managedModelIDs.contains(curatedID) {
+          continue
+        }
+      }
+      newDiscoveredByID[model.id] = model
+      let runtimeOK = capabilities.isAvailable(for: model.runtime)
+      externalDescriptors.append(descriptor(from: model, runtimeAvailable: runtimeOK))
+    }
+
+    discoveredByID = newDiscoveredByID
+    curatedMatchToDiscovered = newCuratedMatch
+
+    // Enrich curated catalog models: mark already-discovered verified Whisper matches so duplicate downloads are prevented.
+    let baseCatalog = catalogSnapshot?.catalogModels ?? (capabilities.whisperCLIAvailable ? Self.fallbackCatalogDescriptors() : [])
+    catalogModels = baseCatalog.map { entry in
+      if entry.isInstalled {
+        let runtimeOK = capabilities.whisperCLIAvailable
+        return SpeechModelDescriptor(
+          id: entry.id, displayName: entry.displayName, modelVersion: entry.modelVersion,
+          source: entry.source, languages: entry.languages,
+          downloadSizeBytes: entry.downloadSizeBytes,
+          requiredStorageBytes: entry.requiredStorageBytes,
+          licenseName: entry.licenseName, licenseURL: entry.licenseURL, sourceURL: entry.sourceURL,
+          statusNote: entry.statusNote, isDefault: entry.isDefault, isInstalled: true,
+          installedAtUnix: entry.installedAtUnix, verifiedAtUnix: entry.verifiedAtUnix,
+          totalSizeBytes: entry.totalSizeBytes, fileSHA256: entry.fileSHA256,
+          isCompatible: entry.isCompatible, isVerified: entry.isVerified,
+          engine: .whisper, formatLabel: SpeechModelFormat.whisperGGMLBin.label,
+          runtimeName: SpeechRuntimeKind.whisperCLI.binaryName,
+          runtimeAvailable: runtimeOK,
+          localPath: entry.localPath, cacheLabel: entry.cacheLabel,
+          reusesExistingModel: false,
+          unavailableReason: runtimeOK ? nil : SpeechRuntimeKind.whisperCLI.missingRuntimeExplanation,
+          matchedCuratedID: entry.id
+        )
+      }
+      if let reused = newCuratedMatch[entry.id] {
+        let runtimeOK = capabilities.isAvailable(for: reused.runtime)
+        return SpeechModelDescriptor(
+          id: entry.id, displayName: entry.displayName, modelVersion: entry.modelVersion,
+          source: .curated, languages: entry.languages,
+          downloadSizeBytes: entry.downloadSizeBytes,
+          requiredStorageBytes: entry.requiredStorageBytes,
+          licenseName: entry.licenseName, licenseURL: entry.licenseURL, sourceURL: entry.sourceURL,
+          statusNote: "Available locally in \(reused.origin.badgeLabel) — reused without downloading again.",
+          isDefault: entry.isDefault, isInstalled: true,
+          installedAtUnix: nil, verifiedAtUnix: nil,
+          totalSizeBytes: reused.sizeBytes, fileSHA256: reused.fileSHA256 ?? entry.fileSHA256,
+          isCompatible: true, isVerified: true,
+          engine: .whisper, formatLabel: reused.format.label,
+          runtimeName: reused.runtime.binaryName,
+          runtimeAvailable: runtimeOK,
+          localPath: reused.locationURL.path(percentEncoded: false),
+          cacheLabel: reused.origin.badgeLabel,
+          reusesExistingModel: true,
+          unavailableReason: runtimeOK ? nil : reused.runtime.missingRuntimeExplanation,
+          matchedCuratedID: entry.id
+        )
+      }
+      return SpeechModelDescriptor(
+        id: entry.id, displayName: entry.displayName, modelVersion: entry.modelVersion,
+        source: entry.source, languages: entry.languages,
+        downloadSizeBytes: entry.downloadSizeBytes,
+        requiredStorageBytes: entry.requiredStorageBytes,
+        licenseName: entry.licenseName, licenseURL: entry.licenseURL, sourceURL: entry.sourceURL,
+        statusNote: capabilities.hewnHelperAvailable
+          ? entry.statusNote
+          : "Catalog downloads require the bundled hewn helper; place or authorize an existing local .bin file to reuse it directly.",
+        isDefault: entry.isDefault, isInstalled: false,
+        installedAtUnix: nil, verifiedAtUnix: nil,
+        totalSizeBytes: nil, fileSHA256: entry.fileSHA256,
+        isCompatible: entry.isCompatible, isVerified: false,
+        engine: .whisper, formatLabel: SpeechModelFormat.whisperGGMLBin.label,
+        runtimeName: SpeechRuntimeKind.whisperCLI.binaryName,
+        runtimeAvailable: capabilities.whisperCLIAvailable,
+        localPath: nil, cacheLabel: nil, reusesExistingModel: false,
+        unavailableReason: capabilities.whisperCLIAvailable ? nil : SpeechRuntimeKind.whisperCLI.missingRuntimeExplanation,
+        matchedCuratedID: entry.id
+      )
+    }
+
+    // Reused curated matches are surfaced once under their curated ID inside installedModels too.
+    var mergedInstalled: [SpeechModelDescriptor] = managed.map { model in
+      let runtimeOK = capabilities.whisperCLIAvailable
+      return SpeechModelDescriptor(
+        id: model.id, displayName: model.displayName, modelVersion: model.modelVersion,
+        source: model.source, languages: model.languages,
+        downloadSizeBytes: model.downloadSizeBytes,
+        requiredStorageBytes: model.requiredStorageBytes,
+        licenseName: model.licenseName, licenseURL: model.licenseURL, sourceURL: model.sourceURL,
+        statusNote: model.statusNote, isDefault: model.isDefault, isInstalled: model.isInstalled,
+        installedAtUnix: model.installedAtUnix, verifiedAtUnix: model.verifiedAtUnix,
+        totalSizeBytes: model.totalSizeBytes, fileSHA256: model.fileSHA256,
+        isCompatible: model.isCompatible, isVerified: model.isVerified,
+        engine: model.engine, formatLabel: model.formatLabel,
+        runtimeName: model.runtimeName, runtimeAvailable: runtimeOK,
+        localPath: newDiscoveredByID[model.id]?.locationURL.path(percentEncoded: false) ?? model.localPath,
+        cacheLabel: model.source == .imported ? "Imported" : "Managed",
+        reusesExistingModel: false,
+        unavailableReason: runtimeOK ? nil : SpeechRuntimeKind.whisperCLI.missingRuntimeExplanation,
+        matchedCuratedID: model.matchedCuratedID
+      )
+    }
+    for (curatedID, reused) in newCuratedMatch where !managedModelIDs.contains(curatedID) {
+      let runtimeOK = capabilities.isAvailable(for: reused.runtime)
+      let catalogEntry = catalogModels.first { $0.id == curatedID }
+      mergedInstalled.append(
+        SpeechModelDescriptor(
+          id: curatedID,
+          displayName: catalogEntry?.displayName ?? reused.displayName,
+          modelVersion: catalogEntry?.modelVersion ?? curatedID,
+          source: .discovered,
+          languages: catalogEntry?.languages ?? reused.languages,
+          downloadSizeBytes: reused.sizeBytes,
+          requiredStorageBytes: reused.sizeBytes,
+          licenseName: catalogEntry?.licenseName ?? reused.licenseName,
+          licenseURL: catalogEntry?.licenseURL,
+          sourceURL: catalogEntry?.sourceURL,
+          statusNote: "Available locally in \(reused.origin.badgeLabel) — reused without downloading again.",
+          isDefault: catalogEntry?.isDefault ?? (curatedID == Self.defaultModelID),
+          isInstalled: true,
+          installedAtUnix: nil,
+          verifiedAtUnix: nil,
+          totalSizeBytes: reused.sizeBytes,
+          fileSHA256: reused.fileSHA256,
+          isCompatible: true,
+          isVerified: true,
+          engine: reused.engine,
+          formatLabel: reused.format.label,
+          runtimeName: reused.runtime.binaryName,
+          runtimeAvailable: runtimeOK,
+          localPath: reused.locationURL.path(percentEncoded: false),
+          cacheLabel: reused.origin.badgeLabel,
+          reusesExistingModel: true,
+          unavailableReason: runtimeOK ? nil : reused.runtime.missingRuntimeExplanation,
+          matchedCuratedID: curatedID
+        )
+      )
+    }
+    for ext in externalDescriptors where ext.matchedCuratedID == nil {
+      mergedInstalled.append(ext)
+    }
+
+    installedModels = mergedInstalled
+
+    if let runtimeProblem {
+      readiness = runtimeProblem
+      return
+    }
+    if let managerError, installedModels.isEmpty {
+      lastError = managerError.localizedDescription
+      readiness = .missingHelper(managerError.localizedDescription)
+      return
+    }
+    if let managerError {
+      discoveryWarnings.append("Managed catalog helper unavailable: \(managerError.localizedDescription)")
+    }
+    reconcileSelectionAndReadiness()
+  }
+
+  private func descriptor(from model: DiscoveredSpeechModel, runtimeAvailable: Bool) -> SpeechModelDescriptor {
+    SpeechModelDescriptor(
+      id: model.id,
+      displayName: model.displayName,
+      modelVersion: model.format.label,
+      source: .discovered,
+      languages: model.languages,
+      downloadSizeBytes: 0,
+      requiredStorageBytes: model.sizeBytes,
+      licenseName: model.licenseName,
+      licenseURL: nil,
+      sourceURL: nil,
+      statusNote: runtimeAvailable ? model.statusNote : model.runtime.missingRuntimeExplanation,
+      isDefault: model.matchedCuratedID == Self.defaultModelID,
+      isInstalled: true,
+      installedAtUnix: nil,
+      verifiedAtUnix: nil,
+      totalSizeBytes: model.sizeBytes,
+      fileSHA256: model.fileSHA256,
+      isCompatible: true,
+      isVerified: model.isVerified,
+      engine: model.engine,
+      formatLabel: model.format.label,
+      runtimeName: model.runtime.binaryName,
+      runtimeAvailable: runtimeAvailable,
+      localPath: model.locationURL.path(percentEncoded: false),
+      cacheLabel: model.origin.badgeLabel,
+      reusesExistingModel: model.origin != .managedStore,
+      unavailableReason: runtimeAvailable ? nil : model.runtime.missingRuntimeExplanation,
+      matchedCuratedID: model.matchedCuratedID
+    )
+  }
+
+  private func combinedSearchPool() -> [SpeechModelDescriptor] {
+    var seen = Set<String>()
+    var out: [SpeechModelDescriptor] = []
+    for item in installedModels where seen.insert(item.id).inserted {
+      out.append(item)
+    }
+    for item in catalogModels where seen.insert(item.id).inserted {
+      out.append(item)
+    }
+    return out
+  }
+
+  private static func buildCuratedRegistry(from snapshot: SpeechCatalogSnapshot?) -> [KnownCuratedSpeechModel] {
+    var byID = Dictionary(uniqueKeysWithValues: KnownCuratedSpeechModel.defaults.map { ($0.id, $0) })
+    if let snapshot {
+      for model in snapshot.catalogModels {
+        if let sha = model.fileSHA256?.lowercased(), sha.count == 64, model.downloadSizeBytes > 0 {
+          byID[model.id] = KnownCuratedSpeechModel(
+            id: model.id,
+            displayName: model.displayName,
+            sizeBytes: model.downloadSizeBytes,
+            sha256: sha,
+            languages: model.languages,
+            licenseName: model.licenseName
+          )
+        }
+      }
+    }
+    return Array(byID.values)
+  }
+
+  private static func fallbackCatalogDescriptors() -> [SpeechModelDescriptor] {
+    KnownCuratedSpeechModel.defaults.map { entry in
+      SpeechModelDescriptor(
+        id: entry.id,
+        displayName: entry.displayName,
+        modelVersion: entry.id,
+        source: .curated,
+        languages: entry.languages,
+        downloadSizeBytes: entry.sizeBytes,
+        requiredStorageBytes: entry.sizeBytes,
+        licenseName: entry.licenseName,
+        licenseURL: nil,
+        sourceURL: nil,
+        statusNote: "Reused automatically if found locally.",
+        isDefault: entry.id == LocalSpeechService.defaultModelID,
+        isInstalled: false,
+        installedAtUnix: nil,
+        verifiedAtUnix: nil,
+        totalSizeBytes: nil,
+        fileSHA256: entry.sha256,
+        isCompatible: true,
+        isVerified: false,
+        engine: .whisper,
+        formatLabel: SpeechModelFormat.whisperGGMLBin.label,
+        runtimeName: SpeechRuntimeKind.whisperCLI.binaryName,
+        runtimeAvailable: true,
+        matchedCuratedID: entry.id
+      )
+    }
+  }
+
   private func resolvedActiveModelID() -> String? {
     let compatible = compatibleInstalledModels
     if let selectedModelID {
@@ -2056,11 +3480,17 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     }
     let compatible = compatibleInstalledModels
     guard !compatible.isEmpty else {
-      readiness = .noModelInstalled
+      if let selectedModelID,
+        let pending = installedModels.first(where: { $0.id == selectedModelID && !$0.runtimeAvailable })
+      {
+        readiness = .selectedModelMissing(pending.id)
+      } else {
+        readiness = .noModelInstalled
+      }
       return
     }
     if let selectedModelID, !compatible.contains(where: { $0.id == selectedModelID }) {
-      // Never silently switch away from a previously selected model that disappeared.
+      // Never silently switch away from a previously selected model that disappeared or lacks a runtime.
       readiness = .selectedModelMissing(selectedModelID)
       return
     }

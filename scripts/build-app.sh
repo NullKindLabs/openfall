@@ -152,7 +152,7 @@ if [[ -n "${WINDWAKE_SPEECH_DIR:-}" ]]; then
 	rm -rf "$speech_dst"
 	cp -R "$speech_src" "$speech_dst"
 	resigned_bins=()
-	for helper_bin in hewn whisper-cli hewn-whisper-helper; do
+	for helper_bin in hewn whisper-cli hewn-whisper-helper sherpa-onnx-offline parakeet-cli parakeet-coreml-cli; do
 		helper_path="$speech_dst/$helper_bin"
 		[[ -f "$helper_path" ]] || continue
 		if ! speech_bin_matches_identity "$helper_path" "$identity"; then

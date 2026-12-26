@@ -143,11 +143,13 @@ def test_static_invariants() -> None:
     check(not (ROOT / "Sources/Openfall/HexTranscriber.swift").exists(), "HexTranscriber.swift removed")
     owned = [
         ROOT / "Sources/Openfall/LocalSpeech.swift",
+        ROOT / "Sources/Openfall/SpeechModelDiscovery.swift",
         ROOT / "Sources/Openfall/SpeechSettingsView.swift",
         ROOT / "Sources/Openfall/MicListener.swift",
         ROOT / "Sources/Openfall/VoiceSession.swift",
         ROOT / "scripts/build-speech-helper.sh",
         ROOT / "scripts/verify-speech-bundle.sh",
+        ROOT / "scripts/check-speech-bundle-smoke.sh",
         ROOT / "scripts/check-voice.sh",
         ROOT / "scripts/check-voice-session.sh",
         ROOT / "Tests/SpeechTests/WindwakeSpeechTests.swift",
@@ -156,19 +158,23 @@ def test_static_invariants() -> None:
         check(path.exists(), f"owned file exists: {path.relative_to(ROOT)}")
 
     local_speech = (ROOT / "Sources/Openfall/LocalSpeech.swift").read_text(encoding="utf-8")
+    discovery = (ROOT / "Sources/Openfall/SpeechModelDiscovery.swift").read_text(encoding="utf-8")
     mic = (ROOT / "Sources/Openfall/MicListener.swift").read_text(encoding="utf-8")
     voice = (ROOT / "Sources/Openfall/VoiceSession.swift").read_text(encoding="utf-8")
     view = (ROOT / "Sources/Openfall/SpeechSettingsView.swift").read_text(encoding="utf-8")
     check_voice = (ROOT / "scripts/check-voice.sh").read_text(encoding="utf-8")
     check_session = (ROOT / "scripts/check-voice-session.sh").read_text(encoding="utf-8")
+    check_smoke = (ROOT / "scripts/check-speech-bundle-smoke.sh").read_text(encoding="utf-8")
 
     for name, text in [
         ("LocalSpeech.swift", local_speech),
+        ("SpeechModelDiscovery.swift", discovery),
         ("MicListener.swift", mic),
         ("VoiceSession.swift", voice),
         ("SpeechSettingsView.swift", view),
         ("check-voice.sh", check_voice),
         ("check-voice-session.sh", check_session),
+        ("check-speech-bundle-smoke.sh", check_smoke),
     ]:
         # Strip comments so doc notes mentioning retired paths don't false-positive.
         if name.endswith(".swift"):
@@ -445,9 +451,65 @@ def test_verify_bundle_matrix(tmp: Path) -> None:
     make_mock_bundle(b, {"weightsBundled": True})
     cases.append(("weightsBundled true rejected", b))
 
+    b = tmp / "bundle-mlmodelc"
+    make_mock_bundle(b)
+    (b / "Encoder.mlmodelc").mkdir()
+    cases.append(("bundled .mlmodelc rejected", b))
+
+    b = tmp / "bundle-mlpackage"
+    make_mock_bundle(b)
+    (b / "model.mlpackage").mkdir()
+    cases.append(("bundled .mlpackage rejected", b))
+
+    b = tmp / "bundle-nemo"
+    make_mock_bundle(b)
+    (b / "parakeet.nemo").write_bytes(b"fake")
+    cases.append(("bundled .nemo rejected", b))
+
+    b = tmp / "bundle-pk-symlink"
+    make_mock_bundle(b)
+    (b / "sherpa-onnx-offline").symlink_to(b / "whisper-cli")
+    cases.append(("symlinked sherpa-onnx-offline rejected", b))
+
     for label, bundle in cases:
         r = run_verify(bundle)
         check(r.returncode != 0, f"verify-speech-bundle rejects {label}", r.stdout)
+
+    # Standalone whisper-cli-only bundle (without hewn) passes.
+    solo = tmp / "bundle-solo-whisper"
+    solo.mkdir()
+    (solo / "whisper-cli").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(solo / "whisper-cli", 0o755)
+    (solo / "LICENSES.txt").write_text("MIT\n", encoding="utf-8")
+    os.chmod(solo / "LICENSES.txt", 0o644)
+    solo_manifest = {
+        "schemaVersion": 1,
+        "product": "Windwake",
+        "transcriptionOnly": True,
+        "weightsBundled": False,
+        "standaloneWhisperOnly": True,
+        "platform": "linux",
+        "arch": "x86_64",
+        "whisperCpp": {"commit": EXPECTED_WH_COMMIT, "tarballSha256": EXPECTED_WH_SHA},
+        "binaries": {"whisper-cli": {"sha256": sha256_file(solo / "whisper-cli")}},
+    }
+    (solo / "manifest.json").write_text(json.dumps(solo_manifest, indent=2) + "\n", encoding="utf-8")
+    os.chmod(solo / "manifest.json", 0o644)
+    r_solo = run_verify(solo, ["--expected-arch", "x86_64"])
+    check(r_solo.returncode == 0, "verify-speech-bundle accepts standalone whisper-cli bundle", r_solo.stderr)
+
+    # Valid bundle with optional Parakeet runtime binaries passes.
+    pk_good = tmp / "bundle-pk-good"
+    make_mock_bundle(pk_good)
+    pk_manifest = json.loads((pk_good / "manifest.json").read_text(encoding="utf-8"))
+    for opt in ("sherpa-onnx-offline", "parakeet-cli", "parakeet-coreml-cli"):
+        p = pk_good / opt
+        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(p, 0o755)
+        pk_manifest["binaries"][opt] = {"sha256": sha256_file(p)}
+    (pk_good / "manifest.json").write_text(json.dumps(pk_manifest, indent=2) + "\n", encoding="utf-8")
+    r_pk = run_verify(pk_good, ["--expected-arch", "x86_64"])
+    check(r_pk.returncode == 0, "verify-speech-bundle accepts bundle with verified Parakeet runtimes", r_pk.stderr)
 
 
 def test_process_group_cancel_and_env(tmp: Path) -> None:

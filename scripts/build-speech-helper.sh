@@ -14,6 +14,8 @@
 #   scripts/build-speech-helper.sh [--out DIR] [--build-dir DIR] [--sign IDENTITY]
 #                                  [--platform auto|macos|linux] [--macos-min 26.0]
 #                                  [--jobs N] [--verify-only]
+#                                  [--parakeet-onnx-bin PATH] [--parakeet-gguf-bin PATH]
+#                                  [--parakeet-coreml-bin PATH] [--parakeet-license-file PATH]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -36,6 +38,10 @@ PLATFORM="auto"
 MACOS_MIN="26.0"
 JOBS=""
 VERIFY_ONLY=0
+PARAKEET_ONNX_BIN=""
+PARAKEET_GGUF_BIN=""
+PARAKEET_COREML_BIN=""
+PARAKEET_LICENSE_FILE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -45,9 +51,13 @@ while [[ $# -gt 0 ]]; do
     --platform) PLATFORM="$2"; shift 2 ;;
     --macos-min) MACOS_MIN="$2"; shift 2 ;;
     --jobs) JOBS="$2"; shift 2 ;;
+    --parakeet-onnx-bin) PARAKEET_ONNX_BIN="$2"; shift 2 ;;
+    --parakeet-gguf-bin) PARAKEET_GGUF_BIN="$2"; shift 2 ;;
+    --parakeet-coreml-bin) PARAKEET_COREML_BIN="$2"; shift 2 ;;
+    --parakeet-license-file) PARAKEET_LICENSE_FILE="$2"; shift 2 ;;
     --verify-only) VERIFY_ONLY=1; shift ;;
     -h|--help)
-      sed -n '2,18p' "$0"
+      sed -n '2,20p' "$0"
       exit 0
       ;;
     *)
@@ -215,11 +225,28 @@ cp "$WHISPER_BUILD/bin/whisper-cli" "$STAGE/whisper-cli"
 cp "$WHISPER_BUILD/bin/hewn-whisper-helper" "$STAGE/hewn-whisper-helper"
 chmod 0755 "$STAGE/hewn" "$STAGE/whisper-cli" "$STAGE/hewn-whisper-helper"
 
+stage_optional_bin() {
+  local src="$1" name="$2"
+  [[ -n "$src" ]] || return 0
+  if [[ ! -f "$src" || -L "$src" || ! -s "$src" || ! -x "$src" ]]; then
+    echo "error: optional Parakeet runtime '$name' must be a regular, non-symlink, non-empty executable: $src" >&2
+    exit 1
+  fi
+  cp "$src" "$STAGE/$name"
+  chmod 0755 "$STAGE/$name"
+}
+
+stage_optional_bin "$PARAKEET_ONNX_BIN" "sherpa-onnx-offline"
+stage_optional_bin "$PARAKEET_GGUF_BIN" "parakeet-cli"
+stage_optional_bin "$PARAKEET_COREML_BIN" "parakeet-coreml-cli"
+
 if [[ "$PLATFORM" == "macos" ]]; then
   echo "== Signing speech binaries with identity '$SIGN_IDENTITY'"
-  codesign --force --sign "$SIGN_IDENTITY" "$STAGE/whisper-cli"
-  codesign --force --sign "$SIGN_IDENTITY" "$STAGE/hewn-whisper-helper"
-  codesign --force --sign "$SIGN_IDENTITY" "$STAGE/hewn"
+  for bin_name in whisper-cli hewn-whisper-helper hewn sherpa-onnx-offline parakeet-cli parakeet-coreml-cli; do
+    if [[ -f "$STAGE/$bin_name" ]]; then
+      codesign --force --sign "$SIGN_IDENTITY" "$STAGE/$bin_name"
+    fi
+  done
 fi
 
 {
@@ -243,12 +270,23 @@ fi
     echo "--- whisper.cpp LICENSE ---"
     cat "$SRC/whisper/LICENSE"
   fi
+  if [[ -n "$PARAKEET_LICENSE_FILE" && -f "$PARAKEET_LICENSE_FILE" ]]; then
+    echo
+    echo "--- Standalone Parakeet runtime LICENSE ---"
+    cat "$PARAKEET_LICENSE_FILE"
+  fi
 } > "$STAGE/LICENSES.txt"
 chmod 0644 "$STAGE/LICENSES.txt"
 
 HEWN_SHA="$(sha256_file "$STAGE/hewn")"
 WHISPER_SHA="$(sha256_file "$STAGE/whisper-cli")"
 HELPER_SHA="$(sha256_file "$STAGE/hewn-whisper-helper")"
+PK_ONNX_SHA=""
+PK_GGUF_SHA=""
+PK_COREML_SHA=""
+[[ -f "$STAGE/sherpa-onnx-offline" ]] && PK_ONNX_SHA="$(sha256_file "$STAGE/sherpa-onnx-offline")"
+[[ -f "$STAGE/parakeet-cli" ]] && PK_GGUF_SHA="$(sha256_file "$STAGE/parakeet-cli")"
+[[ -f "$STAGE/parakeet-coreml-cli" ]] && PK_COREML_SHA="$(sha256_file "$STAGE/parakeet-coreml-cli")"
 EXPECTED_ARCH="$ARCH"
 if [[ "$EXPECTED_ARCH" == "aarch64" ]]; then EXPECTED_ARCH="arm64"; fi
 
@@ -256,7 +294,8 @@ python3 - "$STAGE/manifest.json" \
   "$AFTERQUILL_REPO" "$AFTERQUILL_TAG" "$AFTERQUILL_COMMIT" "$AFTERQUILL_TAR_SHA" \
   "$WHISPER_REPO" "$WHISPER_TAG" "$WHISPER_COMMIT" "$WHISPER_TAR_SHA" \
   "$PLATFORM" "$EXPECTED_ARCH" "$MACOS_MIN" \
-  "$HEWN_SHA" "$WHISPER_SHA" "$HELPER_SHA" <<'PY'
+  "$HEWN_SHA" "$WHISPER_SHA" "$HELPER_SHA" \
+  "$PK_ONNX_SHA" "$PK_GGUF_SHA" "$PK_COREML_SHA" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -267,7 +306,20 @@ from pathlib import Path
     wh_repo, wh_tag, wh_commit, wh_sha,
     platform, arch, macos_min,
     hewn_sha, whisper_sha, helper_sha,
+    pk_onnx_sha, pk_gguf_sha, pk_coreml_sha,
 ) = sys.argv[1:]
+
+binaries = {
+    "hewn": {"sha256": hewn_sha},
+    "whisper-cli": {"sha256": whisper_sha},
+    "hewn-whisper-helper": {"sha256": helper_sha},
+}
+if pk_onnx_sha:
+    binaries["sherpa-onnx-offline"] = {"sha256": pk_onnx_sha}
+if pk_gguf_sha:
+    binaries["parakeet-cli"] = {"sha256": pk_gguf_sha}
+if pk_coreml_sha:
+    binaries["parakeet-coreml-cli"] = {"sha256": pk_coreml_sha}
 
 manifest = {
     "schemaVersion": 1,
@@ -277,6 +329,13 @@ manifest = {
     "platform": platform,
     "arch": arch,
     "macosMinVersion": macos_min if platform == "macos" else None,
+    "runtimes": {
+        "whisperCli": True,
+        "hewnHelper": True,
+        "parakeetONNX": bool(pk_onnx_sha),
+        "parakeetGGUF": bool(pk_gguf_sha),
+        "parakeetCoreML": bool(pk_coreml_sha),
+    },
     "afterquill": {
         "repo": aq_repo,
         "tag": aq_tag,
@@ -297,11 +356,7 @@ manifest = {
         "ggmlBackendDL": False,
         "ggmlMetal": platform == "macos",
     },
-    "binaries": {
-        "hewn": {"sha256": hewn_sha},
-        "whisper-cli": {"sha256": whisper_sha},
-        "hewn-whisper-helper": {"sha256": helper_sha},
-    },
+    "binaries": binaries,
     "curatedSpeechModels": [
         {
             "id": "whisper-small-q5_1",

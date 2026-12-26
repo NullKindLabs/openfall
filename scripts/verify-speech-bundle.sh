@@ -2,8 +2,8 @@
 # Verify a staged Windwake local speech bundle directory (`Contents/Resources/speech`).
 #
 # Checks:
-#   - Required files exist as regular non-symlink files: hewn, whisper-cli, LICENSES.txt, manifest.json
-#   - Optional hewn-whisper-helper, if present, passes identical checks
+#   - Required files exist as regular non-symlink files: whisper-cli, LICENSES.txt, manifest.json (and hewn unless standaloneWhisperOnly: true)
+#   - Optional hewn-whisper-helper, sherpa-onnx-offline, parakeet-cli, parakeet-coreml-cli, if present, pass identical checks
 #   - Executables are non-empty, executable, and not group/other-writable
 #   - No model weights or llama-completion / llama-cli binaries are bundled
 #   - manifest.json pins match expected Afterquill/whisper.cpp commits and binary SHA-256 checksums
@@ -56,7 +56,7 @@ while IFS= read -r -d '' entry; do
     llama-completion|llama-cli|llama-server)
       fail "non-transcription worker '$name' must not be bundled"
       ;;
-    *.bin|*.gguf|*.ggml|*.safetensors|*.pt|*.pth|*.onnx)
+    *.bin|*.gguf|*.ggml|*.safetensors|*.pt|*.pth|*.onnx|*.mlmodelc|*.mlpackage|*.nemo)
       fail "model weight '$name' must not be bundled"
       ;;
   esac
@@ -107,11 +107,6 @@ manifest_path = bundle / "manifest.json"
 licenses_path = bundle / "LICENSES.txt"
 check_regular(manifest_path, executable=False)
 check_regular(licenses_path, executable=False)
-check_regular(bundle / "hewn", executable=True)
-check_regular(bundle / "whisper-cli", executable=True)
-optional_helper = bundle / "hewn-whisper-helper"
-if optional_helper.exists():
-    check_regular(optional_helper, executable=True)
 
 try:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -127,9 +122,23 @@ if manifest.get("transcriptionOnly") is not True:
 if manifest.get("weightsBundled") is not False:
     fail("manifest.json must declare weightsBundled: false")
 
-aq = manifest.get("afterquill") or {}
-if aq.get("commit") != exp_aq_commit or aq.get("tarballSha256") != exp_aq_sha:
-    fail("manifest.json Afterquill commit or tarball SHA-256 does not match pinned values")
+standalone_whisper_only = manifest.get("standaloneWhisperOnly") is True
+check_regular(bundle / "whisper-cli", executable=True)
+if not standalone_whisper_only:
+    check_regular(bundle / "hewn", executable=True)
+
+optional_names = ("hewn-whisper-helper", "sherpa-onnx-offline", "parakeet-cli", "parakeet-coreml-cli")
+present_optionals = []
+for opt in optional_names:
+    opt_path = bundle / opt
+    if opt_path.exists():
+        check_regular(opt_path, executable=True)
+        present_optionals.append(opt)
+
+if not standalone_whisper_only:
+    aq = manifest.get("afterquill") or {}
+    if aq.get("commit") != exp_aq_commit or aq.get("tarballSha256") != exp_aq_sha:
+        fail("manifest.json Afterquill commit or tarball SHA-256 does not match pinned values")
 
 wh = manifest.get("whisperCpp") or {}
 if wh.get("commit") != exp_wh_commit or wh.get("tarballSha256") != exp_wh_sha:
@@ -139,7 +148,11 @@ if exp_arch and manifest.get("arch") != exp_arch:
     fail(f"manifest arch '{manifest.get('arch')}' does not match expected '{exp_arch}'")
 
 binaries = manifest.get("binaries") or {}
-for name in ("hewn", "whisper-cli"):
+if not isinstance(binaries, dict):
+    fail("manifest.json binaries must be a JSON object")
+
+required_bins = ["whisper-cli"] if standalone_whisper_only else ["hewn", "whisper-cli"]
+for name in required_bins + [n for n in present_optionals if n != "hewn"]:
     entry = binaries.get(name)
     if not isinstance(entry, dict) or not entry.get("sha256"):
         fail(f"manifest.json missing sha256 for '{name}'")
@@ -147,19 +160,19 @@ for name in ("hewn", "whisper-cli"):
     if actual != entry["sha256"]:
         fail(f"SHA-256 mismatch for {name}: expected {entry['sha256']}, got {actual}")
 
-if optional_helper.exists():
-    entry = binaries.get("hewn-whisper-helper")
-    if not isinstance(entry, dict) or not entry.get("sha256"):
-        fail("manifest.json missing sha256 for 'hewn-whisper-helper'")
-    actual = sha256_of(optional_helper)
-    if actual != entry["sha256"]:
-        fail(f"SHA-256 mismatch for hewn-whisper-helper: expected {entry['sha256']}, got {actual}")
+# Reject missing binaries that manifest claims are bundled.
+for declared in list(binaries.keys()):
+    p = bundle / declared
+    if not p.exists():
+        fail(f"manifest.json declares '{declared}' but file is missing")
 PY
 
-bins=("$BUNDLE_DIR/hewn" "$BUNDLE_DIR/whisper-cli")
-if [[ -f "$BUNDLE_DIR/hewn-whisper-helper" ]]; then
-  bins+=("$BUNDLE_DIR/hewn-whisper-helper")
-fi
+bins=()
+for candidate in hewn whisper-cli hewn-whisper-helper sherpa-onnx-offline parakeet-cli parakeet-coreml-cli; do
+  if [[ -f "$BUNDLE_DIR/$candidate" ]]; then
+    bins+=("$BUNDLE_DIR/$candidate")
+  fi
+done
 
 os_name="$(uname -s)"
 if (( ! SKIP_RELOCATION )); then

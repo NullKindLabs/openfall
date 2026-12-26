@@ -3,6 +3,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 bash -n "$root/scripts/build-speech-helper.sh"
 bash -n "$root/scripts/verify-speech-bundle.sh"
+bash -n "$root/scripts/check-speech-bundle-smoke.sh"
 bash -n "$root/scripts/check-voice.sh"
 bash -n "$root/scripts/check-voice-session.sh"
 bash -n "$root/scripts/check-voice-offline.sh"
