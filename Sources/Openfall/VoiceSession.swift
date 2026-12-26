@@ -2,6 +2,37 @@ import AVFoundation
 import Foundation
 import Observation
 
+extension MicrophonePermissionState {
+  static func from(_ status: AVAuthorizationStatus) -> MicrophonePermissionState {
+    switch status {
+    case .authorized: .authorized
+    case .notDetermined: .notDetermined
+    case .denied: .denied
+    case .restricted: .restricted
+    @unknown default: .denied
+    }
+  }
+}
+
+extension SpeechReadinessSnapshot {
+  static func from(_ readiness: SpeechReadiness, selectedModelName: String?) -> SpeechReadinessSnapshot {
+    switch readiness {
+    case .ready(let count, let modelID):
+      .ready(installedCount: count, activeModelID: modelID, modelDisplayName: selectedModelName)
+    case .missingHelper(let reason):
+      .missingHelper(reason)
+    case .missingWorker(let reason):
+      .missingWorker(reason)
+    case .sandboxUnavailable(let reason):
+      .sandboxUnavailable(reason)
+    case .noModelInstalled:
+      .noModelInstalled
+    case .selectedModelMissing(let id):
+      .selectedModelMissing(id)
+    }
+  }
+}
+
 @MainActor
 @Observable
 final class VoiceSession {

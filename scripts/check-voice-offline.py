@@ -285,6 +285,23 @@ def test_static_invariants() -> None:
         voice_wires_local_speech,
         "VoiceSession.swift calls LocalSpeechService transcription",
     )
+    # Standalone swiftc source list in check-voice-session.sh must include StatusPresentation.swift
+    # and define the status adapter extensions used by VoiceSession.swift within that closure.
+    check(
+        "Sources/Openfall/StatusPresentation.swift" in check_session
+        and "Sources/Openfall/VoiceSession.swift" in check_session
+        and "Sources/Openfall/LocalSpeech.swift" in check_session
+        and "Sources/Openfall/SpeechModelDiscovery.swift" in check_session,
+        "check-voice-session.sh includes StatusPresentation.swift and all VoiceSession dependencies",
+    )
+    check(
+        "extension MicrophonePermissionState" in voice_code
+        and "extension SpeechReadinessSnapshot" in voice_code
+        and "extension MicrophonePermissionState" not in strip_swift_comments(mic)
+        and "extension SpeechReadinessSnapshot" not in strip_swift_comments((ROOT / "Sources/Openfall/TaskPhase.swift").read_text(encoding="utf-8")),
+        "VoiceSession.swift owns standalone status adapter extensions without duplicates",
+    )
+
     check("struct SpeechSettingsSection" in view and "struct SpeechModelPicker" in view, "SpeechSettingsView exports settings section and compact picker")
     check("OPENCODE_API_KEY" not in local_speech and "OPENAI_API_KEY" not in local_speech, "LocalSpeech.swift does not reference AI provider keys")
 

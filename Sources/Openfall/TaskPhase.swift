@@ -76,25 +76,6 @@ enum ActivitySource: Equatable, Sendable {
   }
 }
 
-extension SpeechReadinessSnapshot {
-  static func from(_ readiness: SpeechReadiness, selectedModelName: String?) -> SpeechReadinessSnapshot {
-    switch readiness {
-    case .ready(let count, let modelID):
-      .ready(installedCount: count, activeModelID: modelID, modelDisplayName: selectedModelName)
-    case .missingHelper(let reason):
-      .missingHelper(reason)
-    case .missingWorker(let reason):
-      .missingWorker(reason)
-    case .sandboxUnavailable(let reason):
-      .sandboxUnavailable(reason)
-    case .noModelInstalled:
-      .noModelInstalled
-    case .selectedModelMissing(let id):
-      .selectedModelMissing(id)
-    }
-  }
-}
-
 /// Structured view of an `AgentLoop.State.confirming(step:reason:)` prompt.
 /// Derived strictly from the real policy/step text without fabricating fields.
 struct ApprovalDetails: Equatable, Sendable {

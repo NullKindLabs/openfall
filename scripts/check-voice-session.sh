@@ -45,7 +45,10 @@ swift_sources=(
   "$root/Sources/Openfall/LocalSpeech.swift"
 )
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  swift_sources+=("$root/Sources/Openfall/VoiceSession.swift")
+  swift_sources+=(
+    "$root/Sources/Openfall/StatusPresentation.swift"
+    "$root/Sources/Openfall/VoiceSession.swift"
+  )
 fi
 swiftc -D DEBUG -swift-version 6 -o "$bin" "${swift_sources[@]}"
 

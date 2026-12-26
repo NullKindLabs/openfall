@@ -2,18 +2,6 @@
 import Foundation
 import OpenfallCore
 
-extension MicrophonePermissionState {
-  static func from(_ status: AVAuthorizationStatus) -> MicrophonePermissionState {
-    switch status {
-    case .authorized: .authorized
-    case .notDetermined: .notDetermined
-    case .denied: .denied
-    case .restricted: .restricted
-    @unknown default: .denied
-    }
-  }
-}
-
 /// Microphone to phrases. Audio stays in memory until a phrase ends; the phrase is written to a
 /// private (0700 dir / 0600 file) temporary WAV for the local Afterquill transcriber and deleted
 /// on every exit path.
