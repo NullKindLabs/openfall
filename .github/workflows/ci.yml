@@ -19,20 +19,38 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Check out repository
+      - name: Check out exact PR head
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+
+      - name: Verify exact checked-out commit
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          echo "checked out commit: $actual"
+          echo "expected commit:    $EXPECTED_SHA"
+          test -n "$EXPECTED_SHA"
+          test "$actual" = "$EXPECTED_SHA"
 
       - name: Check shell script syntax
         run: |
           set -euo pipefail
-          bash -n scripts/build-app.sh scripts/build-dmg.sh scripts/check-privacy.sh scripts/check-readiness.sh scripts/check-layout.sh scripts/check-packaging-offline.sh
+          bash -n scripts/build-app.sh scripts/build-dmg.sh scripts/check-privacy.sh scripts/check-readiness.sh scripts/check-layout.sh scripts/check-packaging-offline.sh scripts/check-capture-offline.sh scripts/check-v005-ui.sh
           for script in scripts/build-speech-helper.sh scripts/verify-speech-bundle.sh scripts/check-speech-bundle-smoke.sh scripts/check-voice*.sh; do
             if [ -f "$script" ]; then
               bash -n "$script"
             fi
           done
+
+      - name: Audit v0.0.5 regression suite wiring and standalone swiftc source lists
+        run: python3 scripts/ci/audit-v005-ci.py
+
+      - name: Self-test CI artifact verification helper
+        run: python3 scripts/ci/verify-build-artifacts.py --self-test
 
       - name: Run offline privacy audit
         run: ./scripts/check-privacy.sh
@@ -43,6 +61,9 @@ jobs:
           ./scripts/check-voice-offline.sh
           ./scripts/check-speech-bundle-smoke.sh --self-test
 
+      - name: Run offline capture and consent regression checks
+        run: ./scripts/check-capture-offline.sh
+
       - name: Run offline packaging regression checks
         run: ./scripts/check-packaging-offline.sh
 
@@ -52,11 +73,24 @@ jobs:
     # and macOS 26 SDK needed by Windwake; fail if a runner lacks Apple silicon.
     runs-on: macos-26
     timeout-minutes: 40
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      VERSION: 0.0.5-testing
     steps:
-      - name: Check out repository
+      - name: Check out exact PR head
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+
+      - name: Verify exact checked-out commit
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          echo "checked out commit: $actual"
+          echo "expected commit:    $EXPECTED_SHA"
+          test -n "$EXPECTED_SHA"
+          test "$actual" = "$EXPECTED_SHA"
 
       - name: Verify Apple silicon runner and show toolchain versions
         run: |
@@ -73,14 +107,20 @@ jobs:
       - name: Run offline privacy audit
         run: ./scripts/check-privacy.sh
 
-      - name: Run offline Swift checks
+      - name: Run offline capture and consent regression checks
+        run: ./scripts/check-capture-offline.sh
+
+      - name: Run offline Swift checks (including v0.0.5 consent, agent, transport and capture suites)
         run: |
           set -euo pipefail
           unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY || true
           swift run OpenfallChecks
 
-      - name: Run offline voice session checks
+      - name: Run offline voice session checks (including v0.0.5 incremental and fallback suites)
         run: ./scripts/check-voice-session.sh
+
+      - name: Run v0.0.5 status and offline UI contract checks
+        run: ./scripts/check-v005-ui.sh
 
       - name: Restore cached Afterquill and Parakeet speech bundle
         id: speech-cache
@@ -98,13 +138,36 @@ jobs:
 
       - name: Build release app, DMG and SHA256SUMS.txt (build only)
         env:
-          VERSION: 0.0.1-ci
           DIST_DIR: ${{ github.workspace }}/dist
           WINDWAKE_SPEECH_DIR: ${{ github.workspace }}/.build/speech-bundle
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           ./scripts/build-app.sh
           ./scripts/check-speech-bundle-smoke.sh --bundle .build/Windwake.app/Contents/Resources/speech --expected-arch arm64 --require-parakeet
           ./scripts/build-dmg.sh
-          (cd dist && test -f "Windwake-${VERSION}-arm64.dmg" && shasum -a 256 -c SHA256SUMS.txt)
-          ls -lh dist
+
+      - name: Verify DMG, SHA256SUMS.txt and write build metadata
+        env:
+          DIST_DIR: ${{ github.workspace }}/dist
+        run: |
+          set -euo pipefail
+          test -f "dist/Windwake-${VERSION}-arm64.dmg"
+          test -f dist/SHA256SUMS.txt
+          [ "$(wc -l < dist/SHA256SUMS.txt | tr -d ' ')" = "1" ]
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt && hdiutil verify "Windwake-${VERSION}-arm64.dmg")
+          python3 scripts/ci/verify-build-artifacts.py \
+            --dist "$DIST_DIR" \
+            --version "$VERSION" \
+            --commit "$EXPECTED_SHA"
+
+      - name: Upload v0.0.5 testing DMG, SHA256SUMS.txt and build metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: windwake-v005-testing-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            dist/Windwake-0.0.5-testing-arm64.dmg
+            dist/SHA256SUMS.txt
+            dist/BUILD-METADATA.json
+          if-no-files-found: error
+          retention-days: 14
