@@ -51,6 +51,114 @@ import SwiftUI
   private(set) var chatGPTStatus: String?
   private(set) var chatGPTError: String?
 
+  // MARK: Keychain Recovery State
+
+  struct KeychainRecoveryNotice: Identifiable, Equatable, Sendable {
+    enum Target: Equatable, Sendable {
+      case openCode
+      case chatGPT(profileID: String?)
+    }
+
+    let target: Target
+    let accountLabel: String?
+    let message: String
+    let requiresExplicitRecovery: Bool
+
+    var id: String {
+      switch target {
+      case .openCode:
+        return "opencode-keychain"
+      case .chatGPT(let profileID):
+        return "chatgpt-keychain-\(profileID ?? "sign-in")"
+      }
+    }
+  }
+
+  private enum OpenCodeKeychainRetry {
+    case load
+    case save
+    case delete
+  }
+
+  private enum ChatGPTKeychainRetry {
+    case refreshCatalog(profileID: String)
+    case testConnection(profileID: String)
+    case deleteTokens(profile: SIWCProfile, removed: Bool)
+    case signIn(profileID: String)
+  }
+
+  private struct ChatGPTKeychainState {
+    let error: KeychainAccessError
+    let retry: ChatGPTKeychainRetry
+    let accountLabel: String?
+  }
+
+  @ObservationIgnored private let chatGPTKeychainStore: ChatGPTKeychainStore?
+  private(set) var openCodeKeychainError: KeychainAccessError?
+  @ObservationIgnored private var openCodeKeychainRetry: OpenCodeKeychainRetry?
+  private var chatGPTKeychainStates: [String: ChatGPTKeychainState] = [:]
+  private(set) var chatGPTSignInKeychainMessage: String?
+
+  var openCodeKeychainNotice: KeychainRecoveryNotice? {
+    guard let error = openCodeKeychainError else { return nil }
+    return KeychainRecoveryNotice(
+      target: .openCode,
+      accountLabel: "OpenCode key",
+      message: error.safeMessage,
+      requiresExplicitRecovery: error.requiresExplicitRecovery || OpenCodeKeyStore.needsRecovery
+    )
+  }
+
+  var chatGPTKeychainNotices: [KeychainRecoveryNotice] {
+    var notices: [KeychainRecoveryNotice] = []
+    let activeID = activeChatGPTProfile?.id
+    if let activeID, let state = chatGPTKeychainStates[activeID] {
+      notices.append(makeChatGPTKeychainNotice(profileID: activeID, state: state))
+    }
+    var otherNotices: [KeychainRecoveryNotice] = []
+    for (profileID, state) in chatGPTKeychainStates where profileID != activeID {
+      otherNotices.append(makeChatGPTKeychainNotice(profileID: profileID, state: state))
+    }
+    otherNotices.sort { $0.id < $1.id }
+    notices.append(contentsOf: otherNotices)
+    if let message = chatGPTSignInKeychainMessage {
+      notices.append(
+        KeychainRecoveryNotice(
+          target: .chatGPT(profileID: nil),
+          accountLabel: nil,
+          message: message,
+          requiresExplicitRecovery: true
+        ))
+    }
+    return notices
+  }
+
+  var activeKeychainNotices: [KeychainRecoveryNotice] {
+    switch provider {
+    case .go, .console:
+      return openCodeKeychainNotice.map { [$0] } ?? []
+    case .chatGPT:
+      return chatGPTKeychainNotices
+    }
+  }
+
+  func chatGPTKeychainError(for profileID: String) -> KeychainAccessError? {
+    chatGPTKeychainStates[profileID]?.error
+  }
+
+  private func makeChatGPTKeychainNotice(
+    profileID: String,
+    state: ChatGPTKeychainState
+  ) -> KeychainRecoveryNotice {
+    KeychainRecoveryNotice(
+      target: .chatGPT(profileID: profileID),
+      accountLabel: state.accountLabel,
+      message: state.error.safeMessage,
+      requiresExplicitRecovery: state.error.requiresExplicitRecovery
+        || (chatGPTKeychainStore?.requiresKeychainRecovery(profileID: profileID) ?? false)
+    )
+  }
+
   var activeChatGPTProfile: SIWCProfile? {
     if let activeChatGPTProfileID,
       let found = chatGPTProfiles.first(where: { $0.id == activeChatGPTProfileID })
@@ -132,6 +240,7 @@ import SwiftUI
     self.preferences = preferences
     self.transport = transport
     self.isTestHost = isTestHost
+    self.chatGPTKeychainStore = credentialStore as? ChatGPTKeychainStore
     self.catalogLoader = ModelCatalogLoader(transport: transport, storage: catalogStorage)
     let resolvedPendingStore = pendingRegistrationStore ?? preferences.makePendingRegistrationStore()
     self.tokenManager = SIWCTokenManager(
@@ -162,8 +271,7 @@ import SwiftUI
     } else {
       key = ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? ""
     }
-    savedKey = OpenCodeKeyStore.load()
-    if key.isEmpty, let savedKey { key = savedKey }
+    loadSavedOpenCodeKey()
     syncActiveAccountState()
     if !isTestHost {
       refreshCatalog(force: false)
@@ -228,6 +336,9 @@ import SwiftUI
     switch provider {
     case .go, .console:
       if key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let error = openCodeKeychainError {
+          return error.safeMessage
+        }
         return "Add your OpenCode key in Settings → AI to run this request."
       }
     case .chatGPT:
@@ -236,6 +347,9 @@ import SwiftUI
       }
       if !profile.planUsageEnabled {
         return "Enable ChatGPT plan usage in Settings → AI to run this request."
+      }
+      if let error = chatGPTKeychainStates[profile.id]?.error {
+        return error.safeMessage
       }
     }
     if let missingPreviousModelID {
@@ -260,12 +374,20 @@ import SwiftUI
       }
     case .chatGPT:
       let manager = tokenManager
+      let keychainStore = chatGPTKeychainStore
       guard let profile = chatGPTProfiles.first(where: { $0.accountRef == selection.account }) else {
         return { throw SIWCError.disconnected }
       }
       return {
-        let token = try await manager.validAccessToken(for: profile)
-        return .oauthAccessToken(token)
+        do {
+          let token = try await manager.validAccessToken(for: profile)
+          return .oauthAccessToken(token)
+        } catch {
+          if let keychainError = keychainStore?.lastKeychainError(profileID: profile.id) {
+            throw keychainError
+          }
+          throw error
+        }
       }
     }
   }
@@ -275,28 +397,110 @@ import SwiftUI
   func saveKey() {
     key = key.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !key.isEmpty else { return }
-    if OpenCodeKeyStore.save(key) {
+    switch OpenCodeKeyStore.saveResult(key) {
+    case .success:
       savedKey = key
-    } else {
-      connection = (false, "The Keychain did not accept the key.")
+      clearOpenCodeKeychainFailure()
+    case .failed(let error):
+      recordOpenCodeKeychainFailure(error, retry: .save)
+      connection = (false, error.safeMessage)
     }
   }
 
   /// Removes the OpenCode key from Keychain; stays in memory until Windwake quits (matches v0.0.2).
   func forgetKey() {
-    OpenCodeKeyStore.remove()
-    savedKey = nil
+    removeSavedOpenCodeKey()
   }
 
   func clearOpenCodeSessionKey() {
     let affected = activeAccount
     cancelInFlightProviderWork(for: affected)
     if provider.isOpenCode { onDisconnectAccount?(affected) }
-    OpenCodeKeyStore.remove()
-    savedKey = nil
     key = ""
-    connection = nil
     testResult = nil
+    switch OpenCodeKeyStore.removeResult() {
+    case .success:
+      savedKey = nil
+      clearOpenCodeKeychainFailure()
+      connection = nil
+    case .failed(let error):
+      recordOpenCodeKeychainFailure(error, retry: .delete)
+      connection = (false, error.safeMessage)
+    }
+  }
+
+  func retryOpenCodeKeychainAccess() {
+    let retry = openCodeKeychainRetry
+    let previousError = openCodeKeychainError
+    OpenCodeKeyStore.recover()
+    openCodeKeychainError = nil
+    openCodeKeychainRetry = nil
+    if let previousError, connection?.isGood == false, connection?.text == previousError.safeMessage {
+      connection = nil
+    }
+    guard let retry else { return }
+    switch retry {
+    case .load:
+      loadSavedOpenCodeKey()
+    case .save:
+      saveKey()
+    case .delete:
+      removeSavedOpenCodeKey()
+    }
+  }
+
+  func retryKeychainAccess(_ notice: KeychainRecoveryNotice) {
+    switch notice.target {
+    case .openCode:
+      retryOpenCodeKeychainAccess()
+    case .chatGPT(let profileID):
+      retryChatGPTKeychainAccess(profileID: profileID)
+    }
+  }
+
+  private func loadSavedOpenCodeKey() {
+    switch OpenCodeKeyStore.loadResult() {
+    case .found(let value):
+      savedKey = value
+      clearOpenCodeKeychainFailure()
+      if key.isEmpty { key = value }
+    case .notFound:
+      savedKey = nil
+      clearOpenCodeKeychainFailure()
+    case .failed(let error):
+      savedKey = nil
+      recordOpenCodeKeychainFailure(error, retry: .load)
+      connection = (false, error.safeMessage)
+    }
+  }
+
+  private func removeSavedOpenCodeKey() {
+    switch OpenCodeKeyStore.removeResult() {
+    case .success:
+      savedKey = nil
+      clearOpenCodeKeychainFailure()
+    case .failed(let error):
+      recordOpenCodeKeychainFailure(error, retry: .delete)
+      connection = (false, error.safeMessage)
+    }
+  }
+
+  private func recordOpenCodeKeychainFailure(
+    _ error: KeychainAccessError,
+    retry: OpenCodeKeychainRetry
+  ) {
+    openCodeKeychainError = error
+    openCodeKeychainRetry = retry
+  }
+
+  private func clearOpenCodeKeychainFailure() {
+    if let error = openCodeKeychainError,
+      connection?.isGood == false, connection?.text == error.safeMessage
+    {
+      connection = nil
+    }
+    openCodeKeychainError = nil
+    openCodeKeychainRetry = nil
   }
 
   // MARK: Model Selection & Catalog Discovery
@@ -346,6 +550,12 @@ import SwiftUI
     }
   }
 
+  private enum ChatGPTCredentialFetch: Sendable {
+    case credential(ProviderCredential)
+    case keychain(KeychainAccessError)
+    case unavailable
+  }
+
   func refreshCatalog(force: Bool = true) {
     let account = activeAccount
     catalogTask?.cancel()
@@ -360,27 +570,48 @@ import SwiftUI
     }
 
     isLoadingCatalog = true
-    let credentialFetch: @Sendable () async -> ProviderCredential?
+    let credentialFetch: @Sendable () async -> ChatGPTCredentialFetch
     switch provider {
     case .go, .console:
       let currentKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-      credentialFetch = { currentKey.isEmpty ? nil : .apiKey(currentKey) }
+      credentialFetch = { currentKey.isEmpty ? .unavailable : .credential(.apiKey(currentKey)) }
     case .chatGPT:
       let manager = tokenManager
+      let keychainStore = chatGPTKeychainStore
       guard let profile = activeChatGPTProfile, profile.canUsePlan else {
         isLoadingCatalog = false
         return
       }
       credentialFetch = {
-        guard let token = try? await manager.validAccessToken(for: profile) else { return nil }
-        return .oauthAccessToken(token)
+        do {
+          let token = try await manager.validAccessToken(for: profile)
+          return .credential(.oauthAccessToken(token))
+        } catch {
+          if let keychainError = keychainStore?.lastKeychainError(profileID: profile.id) {
+            return .keychain(keychainError)
+          }
+          return .unavailable
+        }
       }
     }
 
+    let chatGPTProfileID = provider == .chatGPT ? activeChatGPTProfile?.id : nil
+    let chatGPTProfileLabel = provider == .chatGPT ? activeChatGPTProfile?.accountRef.displayLabel : nil
     let loader = catalogLoader
     catalogTask = Task { [weak self] in
-      let credential = await credentialFetch()
+      let fetched = await credentialFetch()
       guard !Task.isCancelled else { return }
+      let credential: ProviderCredential?
+      var keychainError: KeychainAccessError?
+      switch fetched {
+      case .credential(let value):
+        credential = value
+      case .keychain(let error):
+        credential = nil
+        keychainError = error
+      case .unavailable:
+        credential = nil
+      }
       let result = await loader.load(
         account: account,
         credential: credential,
@@ -393,9 +624,24 @@ import SwiftUI
       if let snapshot = result.snapshot {
         self.catalog = snapshot
       }
-      self.catalogError = result.error
-      if case .unauthorized(.chatGPT) = result.error {
-        self.chatGPTError = result.error?.localizedDescription
+      if let keychainError, let chatGPTProfileID {
+        self.recordChatGPTKeychainFailure(
+          keychainError,
+          profileID: chatGPTProfileID,
+          accountLabel: chatGPTProfileLabel,
+          retry: .refreshCatalog(profileID: chatGPTProfileID)
+        )
+        self.chatGPTError = nil
+        self.catalogError = nil
+      } else {
+        if let chatGPTProfileID {
+          self.clearChatGPTKeychainFailure(
+            profileID: chatGPTProfileID, preservingPendingDeletion: true)
+        }
+        self.catalogError = result.error
+        if case .unauthorized(.chatGPT) = result.error {
+          self.chatGPTError = result.error?.localizedDescription
+        }
       }
       self.resolveSelectedModel(with: self.catalog)
     }
@@ -543,22 +789,25 @@ import SwiftUI
       syncActiveAccountState()
     }
     chatGPTError = nil
+    clearChatGPTKeychainFailure(profileID: target.id)
     chatGPTStatus = "Signed out locally. Revoking session…"
-
     let manager = tokenManager
     let loader = catalogLoader
+    let keychainStore = chatGPTKeychainStore
+    let cleanupProfile = signedOut
     Task { [weak self] in
+      await manager.invalidateCachedAccessToken(for: target.id)
       await loader.clear(for: account)
-      let revoked = await manager.disconnect(profile: target)
+      let revoked = await manager.disconnect(profile: cleanupProfile)
+      let keychainError = keychainStore?.lastKeychainError(profileID: cleanupProfile.id)
       guard let self else { return }
-      switch revoked {
-      case true:
-        self.chatGPTStatus = "Signed out and revoked. Account mapping retained for sign-in."
-      case false:
-        self.chatGPTStatus = "Signed out locally. Remote revocation could not be confirmed."
-      case nil:
-        self.chatGPTStatus = "Signed out locally."
-      }
+      self.applyChatGPTCleanupOutcome(
+        profile: cleanupProfile,
+        accountLabel: target.accountRef.displayLabel,
+        removed: false,
+        revoked: revoked,
+        keychainError: keychainError
+      )
     }
   }
 
@@ -585,21 +834,174 @@ import SwiftUI
       syncActiveAccountState()
     }
     chatGPTError = nil
+    clearChatGPTKeychainFailure(profileID: target.id)
     chatGPTStatus = "Removed locally. Revoking session…"
-
     let manager = tokenManager
     let loader = catalogLoader
+    let keychainStore = chatGPTKeychainStore
+    let cleanupProfile = target.signedOutCopy()
     Task { [weak self] in
+      await manager.invalidateCachedAccessToken(for: target.id)
       await loader.clear(for: account)
-      let revoked = await manager.disconnect(profile: target)
+      let revoked = await manager.disconnect(profile: cleanupProfile)
+      let keychainError = keychainStore?.lastKeychainError(profileID: cleanupProfile.id)
       guard let self else { return }
+      self.applyChatGPTCleanupOutcome(
+        profile: cleanupProfile,
+        accountLabel: target.accountRef.displayLabel,
+        removed: true,
+        revoked: revoked,
+        keychainError: keychainError
+      )
+    }
+  }
+
+  private func finishChatGPTAccountCleanup(profile: SIWCProfile, removed: Bool) {
+    let manager = tokenManager
+    let loader = catalogLoader
+    let keychainStore = chatGPTKeychainStore
+    let account = profile.accountRef
+    let accountLabel = profile.accountRef.displayLabel
+    Task { [weak self] in
+      await manager.invalidateCachedAccessToken(for: profile.id)
+      await loader.clear(for: account)
+      let revoked = await manager.disconnect(profile: profile)
+      let keychainError = keychainStore?.lastKeychainError(profileID: profile.id)
+      guard let self else { return }
+      self.applyChatGPTCleanupOutcome(
+        profile: profile,
+        accountLabel: accountLabel,
+        removed: removed,
+        revoked: revoked,
+        keychainError: keychainError
+      )
+    }
+  }
+
+  private func applyChatGPTCleanupOutcome(
+    profile: SIWCProfile,
+    accountLabel: String?,
+    removed: Bool,
+    revoked: Bool?,
+    keychainError: KeychainAccessError?
+  ) {
+    if let keychainError {
+      recordChatGPTKeychainFailure(
+        keychainError,
+        profileID: profile.id,
+        accountLabel: accountLabel,
+        retry: .deleteTokens(profile: profile, removed: removed)
+      )
+      chatGPTError = nil
+      chatGPTStatus = chatGPTCleanupStatus(
+        revoked: revoked, removed: removed, keychainError: true)
+    } else {
+      clearChatGPTKeychainFailure(profileID: profile.id)
+      chatGPTStatus = chatGPTCleanupStatus(
+        revoked: revoked, removed: removed, keychainError: false)
+    }
+  }
+
+  private func chatGPTCleanupStatus(
+    revoked: Bool?,
+    removed: Bool,
+    keychainError: Bool
+  ) -> String {
+    if keychainError {
+      if removed {
+        switch revoked {
+        case true:
+          return "Removed and revoked remotely. Saved credentials remain in Keychain; choose Retry Keychain Access to remove them."
+        case false:
+          return "Removed locally. Remote revocation could not be confirmed, and saved credentials remain in Keychain; choose Retry Keychain Access."
+        case nil:
+          return "Removed locally. Saved credentials remain in Keychain; choose Retry Keychain Access to remove them."
+        }
+      }
       switch revoked {
       case true:
-        self.chatGPTStatus = "Removed and revoked."
+        return "Signed out and revoked. Local credentials remain in Keychain; choose Retry Keychain Access to remove them."
       case false:
-        self.chatGPTStatus = "Removed locally. Remote revocation could not be confirmed."
+        return "Signed out locally. Remote revocation could not be confirmed, and local credentials remain in Keychain; choose Retry Keychain Access."
       case nil:
-        self.chatGPTStatus = "Removed locally."
+        return "Signed out locally. Local credentials remain in Keychain; choose Retry Keychain Access to remove them."
+      }
+    }
+    if removed {
+      switch revoked {
+      case true: return "Removed and revoked."
+      case false: return "Removed locally. Remote revocation could not be confirmed."
+      case nil: return "Removed locally."
+      }
+    }
+    switch revoked {
+    case true: return "Signed out and revoked. Account mapping retained for sign-in."
+    case false: return "Signed out locally. Remote revocation could not be confirmed."
+    case nil: return "Signed out locally."
+    }
+  }
+
+  private func recordChatGPTKeychainFailure(
+    _ error: KeychainAccessError,
+    profileID: String,
+    accountLabel: String?,
+    retry: ChatGPTKeychainRetry
+  ) {
+    chatGPTKeychainStates[profileID] = ChatGPTKeychainState(
+      error: error,
+      retry: retry,
+      accountLabel: accountLabel
+    )
+  }
+
+  private func clearChatGPTKeychainFailure(
+    profileID: String,
+    preservingPendingDeletion: Bool = false
+  ) {
+    if preservingPendingDeletion,
+      let state = chatGPTKeychainStates[profileID],
+      case .deleteTokens = state.retry
+    {
+      return
+    }
+    chatGPTKeychainStates.removeValue(forKey: profileID)
+  }
+
+  func retryChatGPTKeychainAccess(profileID: String?) {
+    guard let keychainStore = chatGPTKeychainStore else {
+      if let profileID {
+        chatGPTKeychainStates.removeValue(forKey: profileID)
+      } else {
+        chatGPTSignInKeychainMessage = nil
+      }
+      return
+    }
+    guard let profileID else {
+      keychainStore.recoverAllKeychainAccess()
+      chatGPTSignInKeychainMessage = nil
+      chatGPTError = nil
+      chatGPTStatus = "Keychain access reset. Choose Continue with ChatGPT to try again."
+      return
+    }
+    let pending = chatGPTKeychainStates.removeValue(forKey: profileID)
+    keychainStore.recoverKeychainAccess(profileID: profileID)
+    guard let pending else { return }
+    switch pending.retry {
+    case .refreshCatalog(let pendingProfileID):
+      if provider == .chatGPT, activeChatGPTProfile?.id == pendingProfileID {
+        refreshCatalog(force: true)
+      }
+    case .testConnection(let pendingProfileID):
+      if provider == .chatGPT, activeChatGPTProfile?.id == pendingProfileID {
+        testConnection()
+      }
+    case .deleteTokens(let profile, let removed):
+      finishChatGPTAccountCleanup(profile: profile, removed: removed)
+    case .signIn(let pendingProfileID):
+      if chatGPTProfiles.contains(where: { $0.id == pendingProfileID }) {
+        reconnectChatGPT(profileID: pendingProfileID)
+      } else {
+        connectChatGPT()
       }
     }
   }
@@ -618,6 +1020,7 @@ import SwiftUI
       profile?.clientID
       ?? (savedPending?.hostID == hostID ? savedPending?.clientID : nil)
     let manager = tokenManager
+    let keychainStore = chatGPTKeychainStore
     let transport = self.transport
 
     signInTask = Task { [weak self] in
@@ -652,6 +1055,9 @@ import SwiftUI
         let hint: String?
         if let profile, profile.isSignedIn {
           hint = await manager.idTokenHint(for: profile.id)
+          if let keychainError = keychainStore?.lastKeychainError(profileID: profile.id) {
+            throw keychainError
+          }
         } else {
           hint = nil
         }
@@ -696,11 +1102,21 @@ import SwiftUI
         )
         try Task.checkCancellation()
 
+        // completeSignIn already invalidates and primes the signed-in profile ID.
+        // Drop a previous account cache only when the signed-in profile ID changed.
+        if let previousProfileID = profile?.id, previousProfileID != newProfile.id {
+          await manager.invalidateCachedAccessToken(for: previousProfileID)
+        }
         let remainingPending = await manager.pendingRegistration(for: hostID)
         await MainActor.run { [weak self] in
           guard let self, self.signInGeneration == generation else { return }
           self.pendingChatGPTRegistration = remainingPending
           self.upsertProfile(newProfile)
+          self.clearChatGPTKeychainFailure(profileID: newProfile.id)
+          if let previousProfileID = profile?.id {
+            self.clearChatGPTKeychainFailure(profileID: previousProfileID)
+          }
+          self.chatGPTSignInKeychainMessage = nil
           if newProfile.planUsageEnabled {
             self.chatGPTStatus = "Signed in as \(newProfile.accountRef.displayLabel)."
           } else {
@@ -725,11 +1141,48 @@ import SwiftUI
       } catch {
         let remainingPending = await manager.pendingRegistration(for: hostID)
         let safeMessage = SecretRedactor.redact(error.localizedDescription)
+        let isKeychainSaveFailure: Bool
+        if let siwcError = error as? SIWCError,
+          case .tokenExchangeFailed(let reason) = siwcError,
+          reason.localizedCaseInsensitiveContains("Keychain")
+        {
+          isKeychainSaveFailure = true
+        } else {
+          isKeychainSaveFailure = false
+        }
+        let typedKeychainError: KeychainAccessError?
+        if let direct = error as? KeychainAccessError {
+          typedKeychainError = direct
+        } else if isKeychainSaveFailure, let profile {
+          typedKeychainError = keychainStore?.lastKeychainError(profileID: profile.id)
+        } else {
+          typedKeychainError = nil
+        }
         await MainActor.run { [weak self] in
           guard let self, self.signInGeneration == generation else { return }
           self.pendingChatGPTRegistration = remainingPending
-          self.chatGPTError = safeMessage
-          self.chatGPTStatus = nil
+          if let profile, let typedKeychainError {
+            self.recordChatGPTKeychainFailure(
+              typedKeychainError,
+              profileID: profile.id,
+              accountLabel: profile.accountRef.displayLabel,
+              retry: .signIn(profileID: profile.id)
+            )
+            self.chatGPTError = nil
+            self.chatGPTStatus = nil
+          } else if isKeychainSaveFailure {
+            self.chatGPTSignInKeychainMessage =
+              "ChatGPT could not save credentials to Keychain. Choose Retry Keychain Access, then continue signing in."
+            self.chatGPTError = nil
+            self.chatGPTStatus = nil
+          } else if let typedKeychainError {
+            self.chatGPTSignInKeychainMessage = typedKeychainError.safeMessage
+            self.chatGPTError = nil
+            self.chatGPTStatus = nil
+          } else {
+            self.chatGPTError = safeMessage
+            self.chatGPTStatus = nil
+          }
         }
       }
     }
@@ -800,6 +1253,10 @@ import SwiftUI
         else { return }
         self.testResult = result
         self.connection = (result.authenticated && result.formatCompatible, result.summary)
+        if selection.account.provider == .chatGPT {
+          self.clearChatGPTKeychainFailure(
+            profileID: selection.account.accountID, preservingPendingDeletion: true)
+        }
         if let tokens = result.tokens { self.onTokensUsed?(tokens) }
       } catch is CancellationError {
         return
@@ -807,6 +1264,17 @@ import SwiftUI
         guard let self, self.testGeneration == generation,
           self.activeAccount == selection.account
         else { return }
+        if let keychainError = error as? KeychainAccessError {
+          self.recordChatGPTKeychainFailure(
+            keychainError,
+            profileID: selection.account.accountID,
+            accountLabel: selection.account.displayLabel,
+            retry: .testConnection(profileID: selection.account.accountID)
+          )
+          self.connection = (false, keychainError.safeMessage)
+          self.testResult = nil
+          return
+        }
         let safe = SecretRedactor.redact(error.localizedDescription)
         self.connection = (false, safe)
         self.testResult = nil
