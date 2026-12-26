@@ -3,6 +3,11 @@ import Foundation
 func expect(_ condition: Bool, file: StaticString = #file, line: UInt = #line) {
   if !condition { fatalError("Expectation failed", file: file, line: line) }
 }
+func expect(
+  _ condition: Bool, _ message: String, file: StaticString = #file, line: UInt = #line
+) {
+  if !condition { fatalError("Expectation failed: \(message)", file: file, line: line) }
+}
 func expect<E: Error>(
   throws type: E.Type, file: StaticString = #file, line: UInt = #line,
   _ operation: () throws -> Void
@@ -78,6 +83,10 @@ try InstalledAppTests().keepsInstalledAppsOutOfLaunchBatches()
 try await AgentTests().all()
 try await TransportTests().all()
 try await SpeedTests().all()
+try VoiceTurnBufferTests().all()
+SpokenNameReconcilerTests().all()
+try VoiceDirectiveIntentTests().all()
+try await ConversationRegressionTests().all()
 BarTests().cutsPhrases()
 BarTests().hearsTheName()
 BarTests().routesRequests()
@@ -92,4 +101,4 @@ try await ChatGPTTests().all()
 try await PrivacyTests().all()
 try await ScreenCaptureTests().all()
 try VisualConsentSessionTests().all()
-print("Passed 70 offline test groups, agent loop tests, transport tests, provider/ChatGPT tests, privacy tests, screen capture tests, and session visual consent tests")
+print("Passed 70 offline test groups, agent loop tests, transport tests, provider/ChatGPT tests, privacy tests, screen capture tests, session visual consent tests, and voice conversation regression tests")
