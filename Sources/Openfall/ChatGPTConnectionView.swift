@@ -112,7 +112,7 @@ struct ChatGPTConnectionView: View {
   }
 
   private func connectedCard(_ profile: SIWCProfile) -> some View {
-    let hasKeychainIssue = providers.chatGPTKeychainError(for: profile.id) != nil
+    let hasKeychainIssue = providers.hasChatGPTKeychainIssue(for: profile.id)
     return VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .top, spacing: 8) {
         Image(

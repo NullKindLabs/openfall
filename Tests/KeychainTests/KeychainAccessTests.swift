@@ -42,6 +42,7 @@ struct KeychainAccessTests {
     testConcurrentFailedReadsShareFailureAndBlock()
     testDifferentItemsAreSerialized()
     testInvalidStoredDataDoesNotBlockOrDelete()
+    testPendingCleanupPreferenceDataRoundTrips()
     print("KeychainAccessTests: \(passed) assertions passed")
   }
 
@@ -741,5 +742,28 @@ struct KeychainAccessTests {
     checkEqual(backend.counts.read, 2, "decode failure did not create a prompt gate")
     coordinator.recover(item)
     checkEqual(coordinator.lastError(for: item), nil, "explicit recovery clears recorded decode failure")
+  }
+
+  private static func testPendingCleanupPreferenceDataRoundTrips() {
+    let suite = "OpenfallKeychainTests.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suite) else {
+      fatalError("FAIL could not create isolated defaults suite")
+    }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let preferences = ProviderPreferences(defaults: defaults)
+    check(preferences.pendingChatGPTCleanupData == nil, "pending cleanup data starts absent")
+
+    let payload = Data("non-secret-cleanup-tombstone-fixture".utf8)
+    preferences.pendingChatGPTCleanupData = payload
+    checkEqual(
+      preferences.pendingChatGPTCleanupData,
+      payload,
+      "pending cleanup tombstone round-trips in UserDefaults")
+    let key = "siwc.pendingChatGPTCleanup.v1"
+    check(defaults.data(forKey: key) == payload, "tombstone uses the versioned non-secret key")
+    check(!String(decoding: payload, as: UTF8.self).contains("accessToken"), "tombstone fixture has no tokens")
+
+    preferences.pendingChatGPTCleanupData = nil
+    check(preferences.pendingChatGPTCleanupData == nil, "clearing tombstone removes stored data")
   }
 }

@@ -87,10 +87,35 @@ import SwiftUI
     case signIn(profileID: String)
   }
 
+  private struct PendingChatGPTCleanup: Codable, Equatable, Sendable {
+    let profile: SIWCProfile
+    let removed: Bool
+    let credentialFingerprint: String?
+  }
+
   private struct ChatGPTKeychainState {
-    let error: KeychainAccessError
+    let error: KeychainAccessError?
+    let message: String
+    let requiresExplicitRecovery: Bool
     let retry: ChatGPTKeychainRetry
     let accountLabel: String?
+
+    init(error: KeychainAccessError, accountLabel: String?, retry: ChatGPTKeychainRetry) {
+      self.error = error
+      self.message = error.safeMessage
+      self.requiresExplicitRecovery = error.requiresExplicitRecovery
+      self.retry = retry
+      self.accountLabel = accountLabel
+    }
+
+    init(pendingCleanup profile: SIWCProfile, removed: Bool) {
+      self.error = nil
+      self.message =
+        "Keychain cleanup did not finish. Saved credentials may remain in Keychain; choose Retry Keychain Access to remove them."
+      self.requiresExplicitRecovery = true
+      self.retry = .deleteTokens(profile: profile, removed: removed)
+      self.accountLabel = profile.accountRef.displayLabel
+    }
   }
 
   @ObservationIgnored private let chatGPTKeychainStore: ChatGPTKeychainStore?
@@ -98,6 +123,11 @@ import SwiftUI
   @ObservationIgnored private var openCodeKeychainRetry: OpenCodeKeychainRetry?
   private var chatGPTKeychainStates: [String: ChatGPTKeychainState] = [:]
   private(set) var chatGPTSignInKeychainMessage: String?
+
+  /// Durable non-secret cleanup intents plus the in-memory generation used to ignore stale
+  /// cleanup completions after a newer cleanup or sign-in begins for the same profile.
+  @ObservationIgnored private var pendingChatGPTCleanups: [String: PendingChatGPTCleanup] = [:]
+  @ObservationIgnored private var cleanupGenerations: [String: UInt64] = [:]
 
   var openCodeKeychainNotice: KeychainRecoveryNotice? {
     guard let error = openCodeKeychainError else { return nil }
@@ -142,8 +172,8 @@ import SwiftUI
     }
   }
 
-  func chatGPTKeychainError(for profileID: String) -> KeychainAccessError? {
-    chatGPTKeychainStates[profileID]?.error
+  func hasChatGPTKeychainIssue(for profileID: String) -> Bool {
+    chatGPTKeychainStates[profileID] != nil
   }
 
   private func makeChatGPTKeychainNotice(
@@ -153,8 +183,9 @@ import SwiftUI
     KeychainRecoveryNotice(
       target: .chatGPT(profileID: profileID),
       accountLabel: state.accountLabel,
-      message: state.error.safeMessage,
-      requiresExplicitRecovery: state.error.requiresExplicitRecovery
+      message: state.message,
+      requiresExplicitRecovery: state.requiresExplicitRecovery
+        || pendingChatGPTCleanups[profileID] != nil
         || (chatGPTKeychainStore?.requiresKeychainRecovery(profileID: profileID) ?? false)
     )
   }
@@ -256,6 +287,7 @@ import SwiftUI
     if self.activeChatGPTProfileID == nil {
       self.activeChatGPTProfileID = self.chatGPTProfiles.first?.id
     }
+    restorePendingChatGPTCleanups()
     syncActiveAccountState()
   }
 
@@ -348,8 +380,8 @@ import SwiftUI
       if !profile.planUsageEnabled {
         return "Enable ChatGPT plan usage in Settings → AI to run this request."
       }
-      if let error = chatGPTKeychainStates[profile.id]?.error {
-        return error.safeMessage
+      if let state = chatGPTKeychainStates[profile.id] {
+        return state.message
       }
     }
     if let missingPreviousModelID {
@@ -378,12 +410,22 @@ import SwiftUI
       guard let profile = chatGPTProfiles.first(where: { $0.accountRef == selection.account }) else {
         return { throw SIWCError.disconnected }
       }
-      return {
+      let profileID = profile.id
+      let accountLabel = profile.accountRef.displayLabel
+      return { [weak self] in
         do {
           let token = try await manager.validAccessToken(for: profile)
           return .oauthAccessToken(token)
         } catch {
-          if let keychainError = keychainStore?.lastKeychainError(profileID: profile.id) {
+          if let keychainError = keychainStore?.lastKeychainError(profileID: profileID) {
+            await MainActor.run {
+              self?.recordChatGPTKeychainFailure(
+                keychainError,
+                profileID: profileID,
+                accountLabel: accountLabel,
+                retry: .refreshCatalog(profileID: profileID)
+              )
+            }
             throw keychainError
           }
           throw error
@@ -636,7 +678,8 @@ import SwiftUI
       } else {
         if let chatGPTProfileID {
           self.clearChatGPTKeychainFailure(
-            profileID: chatGPTProfileID, preservingPendingDeletion: true)
+            profileID: chatGPTProfileID,
+            matching: { if case .refreshCatalog = $0 { return true } else { return false } })
         }
         self.catalogError = result.error
         if case .unauthorized(.chatGPT) = result.error {
@@ -789,26 +832,9 @@ import SwiftUI
       syncActiveAccountState()
     }
     chatGPTError = nil
-    clearChatGPTKeychainFailure(profileID: target.id)
+    chatGPTKeychainStates.removeValue(forKey: target.id)
     chatGPTStatus = "Signed out locally. Revoking session…"
-    let manager = tokenManager
-    let loader = catalogLoader
-    let keychainStore = chatGPTKeychainStore
-    let cleanupProfile = signedOut
-    Task { [weak self] in
-      await manager.invalidateCachedAccessToken(for: target.id)
-      await loader.clear(for: account)
-      let revoked = await manager.disconnect(profile: cleanupProfile)
-      let keychainError = keychainStore?.lastKeychainError(profileID: cleanupProfile.id)
-      guard let self else { return }
-      self.applyChatGPTCleanupOutcome(
-        profile: cleanupProfile,
-        accountLabel: target.accountRef.displayLabel,
-        removed: false,
-        revoked: revoked,
-        keychainError: keychainError
-      )
-    }
+    startChatGPTCleanup(profile: target, cleanupProfile: signedOut, removed: false)
   }
 
   /// Signs out, revokes remotely, and removes the saved account entry from the local account picker.
@@ -834,71 +860,121 @@ import SwiftUI
       syncActiveAccountState()
     }
     chatGPTError = nil
-    clearChatGPTKeychainFailure(profileID: target.id)
+    chatGPTKeychainStates.removeValue(forKey: target.id)
     chatGPTStatus = "Removed locally. Revoking session…"
-    let manager = tokenManager
-    let loader = catalogLoader
-    let keychainStore = chatGPTKeychainStore
-    let cleanupProfile = target.signedOutCopy()
-    Task { [weak self] in
-      await manager.invalidateCachedAccessToken(for: target.id)
-      await loader.clear(for: account)
-      let revoked = await manager.disconnect(profile: cleanupProfile)
-      let keychainError = keychainStore?.lastKeychainError(profileID: cleanupProfile.id)
-      guard let self else { return }
-      self.applyChatGPTCleanupOutcome(
-        profile: cleanupProfile,
-        accountLabel: target.accountRef.displayLabel,
-        removed: true,
-        revoked: revoked,
-        keychainError: keychainError
-      )
+    startChatGPTCleanup(
+      profile: target,
+      cleanupProfile: target.signedOutCopy(),
+      removed: true)
+  }
+
+  private func startChatGPTCleanup(
+    profile target: SIWCProfile,
+    cleanupProfile: SIWCProfile,
+    removed: Bool
+  ) {
+    let profileID = target.id
+    let expectedFingerprint: String?
+    if target.isSignedIn {
+      // A fresh explicit sign-out/remove targets whatever is currently signed in, not an
+      // older failed cleanup tombstone.
+      if pendingChatGPTCleanups.removeValue(forKey: profileID) != nil {
+        persistPendingChatGPTCleanups()
+      }
+      expectedFingerprint = nil
+    } else {
+      expectedFingerprint = pendingChatGPTCleanups[profileID]?.credentialFingerprint
     }
+    rememberPendingChatGPTCleanup(
+      profile: cleanupProfile,
+      removed: removed,
+      credentialFingerprint: expectedFingerprint)
+    let generation = advanceCleanupGeneration(for: profileID)
+    launchChatGPTCleanup(
+      profile: cleanupProfile,
+      removed: removed,
+      expectedFingerprint: expectedFingerprint,
+      generation: generation)
   }
 
   private func finishChatGPTAccountCleanup(profile: SIWCProfile, removed: Bool) {
+    let profileID = profile.id
+    if let current = chatGPTProfiles.first(where: { $0.id == profileID }), current.isSignedIn {
+      // This intent predates a newer signed-in session; never delete the newer credentials.
+      advanceCleanupGeneration(for: profileID)
+      forgetPendingChatGPTCleanup(profileID: profileID)
+      clearChatGPTKeychainFailureForCleanup(profileID: profileID)
+      return
+    }
+    let expectedFingerprint = pendingChatGPTCleanups[profileID]?.credentialFingerprint
+    rememberPendingChatGPTCleanup(
+      profile: profile.signedOutCopy(),
+      removed: removed,
+      credentialFingerprint: expectedFingerprint)
+    let generation = advanceCleanupGeneration(for: profileID)
+    launchChatGPTCleanup(
+      profile: profile,
+      removed: removed,
+      expectedFingerprint: expectedFingerprint,
+      generation: generation)
+  }
+
+  private func launchChatGPTCleanup(
+    profile: SIWCProfile,
+    removed: Bool,
+    expectedFingerprint: String?,
+    generation: UInt64
+  ) {
+    let profileID = profile.id
+    let account = profile.accountRef
     let manager = tokenManager
     let loader = catalogLoader
     let keychainStore = chatGPTKeychainStore
-    let account = profile.accountRef
-    let accountLabel = profile.accountRef.displayLabel
     Task { [weak self] in
-      await manager.invalidateCachedAccessToken(for: profile.id)
+      await manager.invalidateCachedAccessToken(for: profileID)
       await loader.clear(for: account)
-      let revoked = await manager.disconnect(profile: profile)
-      let keychainError = keychainStore?.lastKeychainError(profileID: profile.id)
-      guard let self else { return }
-      self.applyChatGPTCleanupOutcome(
-        profile: profile,
-        accountLabel: accountLabel,
-        removed: removed,
-        revoked: revoked,
-        keychainError: keychainError
-      )
-    }
-  }
+      guard let self, self.cleanupGenerations[profileID] == generation else { return }
 
-  private func applyChatGPTCleanupOutcome(
-    profile: SIWCProfile,
-    accountLabel: String?,
-    removed: Bool,
-    revoked: Bool?,
-    keychainError: KeychainAccessError?
-  ) {
-    if let keychainError {
-      recordChatGPTKeychainFailure(
-        keychainError,
-        profileID: profile.id,
-        accountLabel: accountLabel,
-        retry: .deleteTokens(profile: profile, removed: removed)
-      )
-      chatGPTError = nil
-      chatGPTStatus = chatGPTCleanupStatus(
-        revoked: revoked, removed: removed, keychainError: true)
-    } else {
-      clearChatGPTKeychainFailure(profileID: profile.id)
-      chatGPTStatus = chatGPTCleanupStatus(
-        revoked: revoked, removed: removed, keychainError: false)
+      // Local cleanup and outcome are sampled before any remote revocation wait so a Keychain
+      // failure immediately surfaces a Retry action and cannot be overwritten by network delay.
+      let operation = await manager.prepareDisconnect(
+        profile: profile,
+        expectedCredentialFingerprint: expectedFingerprint)
+      let localKeychainError = keychainStore?.lastKeychainError(profileID: profileID)
+
+      if operation.protectedNewerCredentials {
+        guard self.cleanupGenerations[profileID] == generation else { return }
+        self.forgetPendingChatGPTCleanup(profileID: profileID)
+        self.clearChatGPTKeychainFailureForCleanup(profileID: profileID)
+        return
+      }
+
+      if self.cleanupGenerations[profileID] == generation {
+        if let localKeychainError {
+          self.rememberPendingChatGPTCleanup(
+            profile: profile,
+            removed: removed,
+            credentialFingerprint: operation.credentialFingerprint)
+          self.recordChatGPTKeychainFailure(
+            localKeychainError,
+            profileID: profileID,
+            accountLabel: profile.accountRef.displayLabel,
+            retry: .deleteTokens(profile: profile, removed: removed))
+          self.chatGPTError = nil
+          self.chatGPTStatus = self.chatGPTCleanupStatus(
+            revoked: nil, removed: removed, keychainError: true)
+        } else {
+          self.forgetPendingChatGPTCleanup(profileID: profileID)
+          self.clearChatGPTKeychainFailureForCleanup(profileID: profileID)
+        }
+      }
+
+      let revoked = await manager.revoke(operation)
+      guard self.cleanupGenerations[profileID] == generation else { return }
+      self.chatGPTStatus = self.chatGPTCleanupStatus(
+        revoked: revoked,
+        removed: removed,
+        keychainError: localKeychainError != nil)
     }
   }
 
@@ -947,24 +1023,111 @@ import SwiftUI
     accountLabel: String?,
     retry: ChatGPTKeychainRetry
   ) {
+    if let pending = pendingChatGPTCleanups[profileID] {
+      if case .deleteTokens = retry {
+        chatGPTKeychainStates[profileID] = ChatGPTKeychainState(
+          error: error,
+          accountLabel: accountLabel,
+          retry: retry)
+      } else if chatGPTKeychainStates[profileID] == nil {
+        // A durable cleanup intent must remain the primary recovery action until resolved;
+        // otherwise it could be silently replaced and the local secret left behind.
+        chatGPTKeychainStates[profileID] = ChatGPTKeychainState(
+          pendingCleanup: pending.profile,
+          removed: pending.removed)
+      }
+      return
+    }
     chatGPTKeychainStates[profileID] = ChatGPTKeychainState(
       error: error,
-      retry: retry,
-      accountLabel: accountLabel
-    )
+      accountLabel: accountLabel,
+      retry: retry)
   }
 
   private func clearChatGPTKeychainFailure(
     profileID: String,
-    preservingPendingDeletion: Bool = false
+    matching predicate: ((ChatGPTKeychainRetry) -> Bool)? = nil
   ) {
-    if preservingPendingDeletion,
-      let state = chatGPTKeychainStates[profileID],
-      case .deleteTokens = state.retry
-    {
-      return
+    // A durable cleanup tombstone owns this profile's recovery state until cleanup succeeds,
+    // a newer sign-in replaces the credentials, or the user completes cleanup explicitly.
+    if pendingChatGPTCleanups[profileID] != nil { return }
+    if let predicate {
+      guard let state = chatGPTKeychainStates[profileID], predicate(state.retry) else { return }
     }
     chatGPTKeychainStates.removeValue(forKey: profileID)
+  }
+
+  private func clearChatGPTKeychainFailureForCleanup(profileID: String) {
+    guard pendingChatGPTCleanups[profileID] == nil,
+      let state = chatGPTKeychainStates[profileID],
+      case .deleteTokens = state.retry
+    else { return }
+    chatGPTKeychainStates.removeValue(forKey: profileID)
+  }
+
+  private func advanceCleanupGeneration(for profileID: String) -> UInt64 {
+    let next = cleanupGenerations[profileID, default: 0] &+ 1
+    cleanupGenerations[profileID] = next
+    return next
+  }
+
+  private func restorePendingChatGPTCleanups() {
+    guard let data = preferences.pendingChatGPTCleanupData,
+      let decoded = try? JSONDecoder().decode([PendingChatGPTCleanup].self, from: data)
+    else { return }
+    var loaded: [String: PendingChatGPTCleanup] = [:]
+    for item in decoded {
+      let profile = item.profile
+      guard !profile.id.isEmpty,
+        SIWCConfiguration.isValidIssuedClientID(profile.clientID)
+      else { continue }
+      // If account metadata says a newer sign-in completed before relaunch, keep those
+      // credentials and drop the old delete intent instead of removing new tokens.
+      if let current = chatGPTProfiles.first(where: { $0.id == profile.id }), current.isSignedIn {
+        continue
+      }
+      loaded[profile.id] = PendingChatGPTCleanup(
+        profile: profile.signedOutCopy(),
+        removed: item.removed,
+        credentialFingerprint: item.credentialFingerprint)
+    }
+    pendingChatGPTCleanups = loaded
+    if loaded.count != decoded.count {
+      persistPendingChatGPTCleanups()
+    }
+    for pending in loaded.values where chatGPTKeychainStates[pending.profile.id] == nil {
+      chatGPTKeychainStates[pending.profile.id] = ChatGPTKeychainState(
+        pendingCleanup: pending.profile,
+        removed: pending.removed)
+    }
+  }
+
+  private func rememberPendingChatGPTCleanup(
+    profile: SIWCProfile,
+    removed: Bool,
+    credentialFingerprint: String?
+  ) {
+    let existing = pendingChatGPTCleanups[profile.id]
+    pendingChatGPTCleanups[profile.id] = PendingChatGPTCleanup(
+      profile: profile.isSignedIn ? profile.signedOutCopy() : profile,
+      removed: removed,
+      credentialFingerprint: credentialFingerprint ?? existing?.credentialFingerprint)
+    persistPendingChatGPTCleanups()
+  }
+
+  private func forgetPendingChatGPTCleanup(profileID: String) {
+    if pendingChatGPTCleanups.removeValue(forKey: profileID) != nil {
+      persistPendingChatGPTCleanups()
+    }
+  }
+
+  private func persistPendingChatGPTCleanups() {
+    guard !pendingChatGPTCleanups.isEmpty else {
+      preferences.pendingChatGPTCleanupData = nil
+      return
+    }
+    let sorted = pendingChatGPTCleanups.values.sorted { $0.profile.id < $1.profile.id }
+    preferences.pendingChatGPTCleanupData = try? JSONEncoder().encode(Array(sorted))
   }
 
   func retryChatGPTKeychainAccess(profileID: String?) {
@@ -1008,6 +1171,15 @@ import SwiftUI
 
   private func startChatGPTSignIn(reconnecting profile: SIWCProfile?, promptConsent: Bool) {
     cancelChatGPTSignIn()
+    if let profile {
+      advanceCleanupGeneration(for: profile.id)
+    } else {
+      // A new-account sign-in does not know its derived profile ID yet; fence any active
+      // cleanup task so a delayed delete can never touch credentials saved by this sign-in.
+      for profileID in pendingChatGPTCleanups.keys {
+        advanceCleanupGeneration(for: profileID)
+      }
+    }
     signInGeneration &+= 1
     let generation = signInGeneration
     chatGPTError = nil
@@ -1112,8 +1284,10 @@ import SwiftUI
           guard let self, self.signInGeneration == generation else { return }
           self.pendingChatGPTRegistration = remainingPending
           self.upsertProfile(newProfile)
+          self.advanceCleanupGeneration(for: newProfile.id)
+          self.forgetPendingChatGPTCleanup(profileID: newProfile.id)
           self.clearChatGPTKeychainFailure(profileID: newProfile.id)
-          if let previousProfileID = profile?.id {
+          if let previousProfileID = profile?.id, previousProfileID != newProfile.id {
             self.clearChatGPTKeychainFailure(profileID: previousProfileID)
           }
           self.chatGPTSignInKeychainMessage = nil
@@ -1255,7 +1429,8 @@ import SwiftUI
         self.connection = (result.authenticated && result.formatCompatible, result.summary)
         if selection.account.provider == .chatGPT {
           self.clearChatGPTKeychainFailure(
-            profileID: selection.account.accountID, preservingPendingDeletion: true)
+            profileID: selection.account.accountID,
+            matching: { if case .testConnection = $0 { return true } else { return false } })
         }
         if let tokens = result.tokens { self.onTokensUsed?(tokens) }
       } catch is CancellationError {

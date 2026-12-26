@@ -720,6 +720,7 @@ final class ProviderPreferences {
     static let chatGPTProfiles = "siwc.profiles.v1"
     static let activeChatGPTProfileID = "siwc.activeProfileID.v1"
     static let pendingRegistration = "siwc.pendingRegistration.v1"
+    static let pendingChatGPTCleanup = "siwc.pendingChatGPTCleanup.v1"
     static let hasMigratedLegacyModel = "provider.migratedLegacyModel.v1"
   }
 
@@ -798,6 +799,19 @@ final class ProviderPreferences {
 
   func makePendingRegistrationStore() -> any SIWCPendingRegistrationStore {
     UserDefaultsPendingRegistrationStore(defaults: defaults, key: Keys.pendingRegistration)
+  }
+
+  /// Opaque non-secret JSON for durable ChatGPT Keychain cleanup tombstones owned by
+  /// ProviderController. Credentials, tokens, and Keychain error payloads are never stored here.
+  var pendingChatGPTCleanupData: Data? {
+    get { defaults.data(forKey: Keys.pendingChatGPTCleanup) }
+    set {
+      if let newValue {
+        defaults.set(newValue, forKey: Keys.pendingChatGPTCleanup)
+      } else {
+        defaults.removeObject(forKey: Keys.pendingChatGPTCleanup)
+      }
+    }
   }
 
   func modelChoice(for account: ProviderAccountRef) -> SavedModelChoice? {

@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 #if canImport(FoundationNetworking)
   import FoundationNetworking
@@ -12,6 +13,54 @@ struct FakeSignatureVerifier: IDTokenSignatureVerifier {
     if !shouldPass {
       throw SIWCError.invalidIDToken("Invalid signature.")
     }
+  }
+}
+
+actor SignatureGate {
+  private var started = false
+  private var released = false
+  private var startWaiters: [CheckedContinuation<Void, Never>] = []
+  private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+  func markStarted() {
+    guard !started else { return }
+    started = true
+    let waiters = startWaiters
+    startWaiters.removeAll()
+    for waiter in waiters { waiter.resume() }
+  }
+
+  func waitUntilStarted() async {
+    if started { return }
+    await withCheckedContinuation { startWaiters.append($0) }
+  }
+
+  func waitForRelease() async {
+    if released { return }
+    await withCheckedContinuation { releaseWaiters.append($0) }
+  }
+
+  func release() {
+    guard !released else { return }
+    released = true
+    let waiters = releaseWaiters
+    releaseWaiters.removeAll()
+    for waiter in waiters { waiter.resume() }
+  }
+}
+
+final class GatedSignatureVerifier: IDTokenSignatureVerifier, @unchecked Sendable {
+  let gate: SignatureGate
+
+  init(gate: SignatureGate) {
+    self.gate = gate
+  }
+
+  func verify(
+    signedData: Data, signature: Data, algorithm: String, keyID: String?, jwksURL: URL?
+  ) async throws {
+    await gate.markStarted()
+    await gate.waitForRelease()
   }
 }
 
@@ -948,15 +997,17 @@ struct ChatGPTTests {
     }
     expect(badRefreshStore.loadTokens(profileID: profileA.id)?.accessToken == "keep-me")
 
-    // Unexpired token respects earliest_refresh_at inside refreshLeeway window.
-    let earliestStore = InMemorySIWCCredentialStore()
+    // Unexpired token respects earliest_refresh_at inside refreshLeeway and stays cached,
+    // even if a later Keychain read would fail or the underlying store is unavailable.
+    let earliestStore = CountingSIWCCredentialStore()
     earliestStore.saveTokens(
       SIWCTokenBundle(
         accessToken: "still-valid", refreshToken: "rt-early", idToken: nil,
         expiresAt: now.addingTimeInterval(30), scope: scopeStr,
         tokenType: "Bearer", earliestRefreshAt: now.addingTimeInterval(15)),
       profileID: profileB.id)
-    let earliestTransport = FakeHTTPTransport(responses: [])
+    earliestStore.resetCounts()
+    let earliestTransport = FakeHTTPTransport(responses: [.failure(SIWCError.disconnected)])
     let earliestManager = SIWCTokenManager(
       transport: earliestTransport,
       credentialStore: earliestStore,
@@ -964,8 +1015,24 @@ struct ChatGPTTests {
       signatureVerifier: FakeSignatureVerifier(shouldPass: true),
       revocationRetryDelays: []
     )
-    expect(try await earliestManager.validAccessToken(for: profileB, now: now) == "still-valid")
+    for _ in 0..<3 {
+      expect(try await earliestManager.validAccessToken(for: profileB, now: now) == "still-valid")
+    }
+    expect(earliestStore.loadCount == 1)
     expect((await earliestTransport.requests).isEmpty)
+    // Cache remains usable during the earliest-refresh window without reading Keychain again,
+    // while an explicit invalidation still forces a fresh store read (and fails closed).
+    earliestStore.removeTokens(profileID: profileB.id)
+    expect(try await earliestManager.validAccessToken(for: profileB, now: now) == "still-valid")
+    expect(earliestStore.loadCount == 1)
+    await earliestManager.invalidateCachedAccessToken(for: profileB.id)
+    do {
+      _ = try await earliestManager.validAccessToken(for: profileB, now: now)
+      fatalError("Expected disconnected after cache invalidation and store removal")
+    } catch let error as SIWCError {
+      expect(error == .disconnected)
+    }
+    expect(earliestStore.loadCount == 2)
 
     // Terminal refresh error clears tokens; temporary 503 preserves tokens.
     let termStore = InMemorySIWCCredentialStore()
@@ -2117,6 +2184,135 @@ struct ChatGPTTests {
     expect(safeWorld.performed.isEmpty)
   }
 
+  func cancelsAuthorizationCodeExchangeBeforePersistence() async throws {
+    let now = Date(timeIntervalSince1970: 1_800_002_000)
+    let hostID = ProviderFixtures.testHostID
+    let store = CountingSIWCCredentialStore()
+    let pending = RecordingPendingRegistrationStore()
+    let idToken = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_cancel", subject: "sub-cancel", nonce: "nonce-cancel", now: now)
+    let body = try ProviderFixtures.tokenResponseJSON(
+      accessToken: "at-cancel", refreshToken: "rt-cancel", idToken: idToken)
+    let gate = SignatureGate()
+    let manager = SIWCTokenManager(
+      transport: FakeHTTPTransport(responses: [.json(body)]),
+      credentialStore: store,
+      pendingRegistrationStore: pending,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: GatedSignatureVerifier(gate: gate),
+      revocationRetryDelays: []
+    )
+    let task = Task {
+      try await manager.exchangeAuthorizationCode(
+        code: "code-cancel",
+        redirectURI: ProviderFixtures.testRedirectURI,
+        codeVerifier: "verifier-cancel",
+        expectedNonce: "nonce-cancel",
+        hostID: hostID,
+        issuedClientID: "oaiapp_cancel",
+        now: now
+      )
+    }
+    await gate.waitUntilStarted()
+    task.cancel()
+    await gate.release()
+    do {
+      _ = try await task.value
+      fatalError("Expected cancellation before token persistence")
+    } catch is CancellationError {
+      // Expected.
+    }
+    expect(store.saveCount == 0)
+    let cancelledProfileID = SIWCProfile.makeProfileID(
+      issuer: SIWCConfiguration.issuer, clientID: "oaiapp_cancel", subject: "sub-cancel")
+    expect(store.currentTokens(profileID: cancelledProfileID) == nil)
+    expect(pending.loadPendingRegistration(hostID: hostID)?.clientID == "oaiapp_cancel")
+    expect(store.loadCount == 0)
+  }
+
+  func separatesLocalCleanupFromRevocationAndProtectsNewerCredentials() async throws {
+    let now = Date(timeIntervalSince1970: 1_800_003_000)
+    let scopeStr = SIWCConfiguration.requiredScopes.joined(separator: " ")
+    let profile = SIWCProfile(
+      id: SIWCProfile.makeProfileID(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_clean", subject: "sub-clean"),
+      subject: "sub-clean",
+      clientID: "oaiapp_clean",
+      hostID: ProviderFixtures.testHostID,
+      displayName: "Cleanup",
+      email: "cleanup@example.com",
+      planType: "plus",
+      grantedScopes: SIWCConfiguration.requiredScopes
+    )
+    let store = CountingSIWCCredentialStore()
+    store.saveTokens(
+      SIWCTokenBundle(
+        accessToken: "old-access", refreshToken: "old-refresh", idToken: "old-id",
+        expiresAt: now.addingTimeInterval(3600), scope: scopeStr),
+      profileID: profile.id)
+    store.resetCounts()
+    let transport = FakeHTTPTransport(responses: [.json("", statusCode: 200)])
+    let manager = SIWCTokenManager(
+      transport: transport,
+      credentialStore: store,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+
+    // A cleanup with a stale expected fingerprint must leave current credentials untouched.
+    let mismatch = await manager.prepareDisconnect(
+      profile: profile, expectedCredentialFingerprint: "stale-fingerprint")
+    expect(mismatch.protectedNewerCredentials)
+    expect(store.currentTokens(profileID: profile.id)?.accessToken == "old-access")
+    expect((await transport.requests).isEmpty)
+    let oldFingerprint = mismatch.credentialFingerprint
+    expect(oldFingerprint != nil)
+    expect(await manager.revoke(mismatch) == nil)
+    expect((await transport.requests).isEmpty)
+
+    // Replace with a newer session, then prove a delayed cleanup cannot delete it.
+    expect(
+      store.saveTokens(
+        SIWCTokenBundle(
+          accessToken: "new-access", refreshToken: "new-refresh", idToken: "new-id",
+          expiresAt: now.addingTimeInterval(3600), scope: scopeStr),
+        profileID: profile.id))
+    let stale = await manager.prepareDisconnect(
+      profile: profile, expectedCredentialFingerprint: oldFingerprint)
+    expect(stale.protectedNewerCredentials)
+    expect(store.currentTokens(profileID: profile.id)?.accessToken == "new-access")
+    expect(store.currentTokens(profileID: profile.id)?.refreshToken == "new-refresh")
+    expect(store.removeCount == 0)
+    expect((await transport.requests).isEmpty)
+    let newFingerprint = stale.credentialFingerprint
+    expect(newFingerprint != nil && newFingerprint != oldFingerprint)
+
+    // Local cleanup finishes immediately and does not start remote revocation by itself.
+    let current = await manager.prepareDisconnect(
+      profile: profile, expectedCredentialFingerprint: newFingerprint)
+    expect(!current.protectedNewerCredentials)
+    expect(store.currentTokens(profileID: profile.id) == nil)
+    expect(store.removeCount == 1)
+    expect((await transport.requests).isEmpty)
+
+    // A newer session saved while the old remote revocation is waiting must survive it,
+    // and revocation must send only the old prepared refresh token.
+    expect(
+      store.saveTokens(
+        SIWCTokenBundle(
+          accessToken: "latest-access", refreshToken: "latest-refresh", idToken: "latest-id",
+          expiresAt: now.addingTimeInterval(3600), scope: scopeStr),
+        profileID: profile.id))
+    let revoked = await manager.revoke(current)
+    expect(revoked == true)
+    expect(store.currentTokens(profileID: profile.id)?.accessToken == "latest-access")
+    expect(store.currentTokens(profileID: profile.id)?.refreshToken == "latest-refresh")
+    let sent = await transport.requests
+    expect(sent.count == 1)
+    expect(formDict(sent[0])["token"] == "new-refresh")
+  }
+
   func all() async throws {
     verifiesPKCEAndSHA256Vectors()
     try buildsWindwakeAuthorizationURLsAndValidatesStrictCallbacks()
@@ -2126,6 +2322,8 @@ struct ChatGPTTests {
     try await handlesRefreshContentionRotationRevocationRetryAndDisconnectFence()
     try await cachesAccessTokensWithCountingStoreAndCoalescesRefreshRotationAndExpiry()
     try await invalidatesCachedTokensForExplicitChangesReloginStaleResultsAndSignOut()
+    try await cancelsAuthorizationCodeExchangeBeforePersistence()
+    try await separatesLocalCleanupFromRevocationAndProtectsNewerCredentials()
     try await mapsUnsupportedPlanInvalidClientDeniedScopesAndLimits()
     try await responsesRequestOmitsChatCompletionsFieldsAndHandlesSSE()
     try await decodesSSEBytesAcrossCRLFArbitraryChunksAndUnicode()

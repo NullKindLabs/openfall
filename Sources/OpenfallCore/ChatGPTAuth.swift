@@ -1108,6 +1108,16 @@ public struct SIWCSessionResult: Equatable, Sendable {
   }
 }
 
+/// Local result of preparing a sign-out. The refresh token stays inside the token manager;
+/// callers may inspect the non-secret credential fingerprint and whether newer credentials
+/// were protected before deciding to await remote revocation.
+public struct SIWCDisconnectOperation: Sendable {
+  fileprivate let refreshToken: String?
+  fileprivate let clientID: String
+  public let credentialFingerprint: String?
+  public let protectedNewerCredentials: Bool
+}
+
 /// Pure OAuth request/callback builders for OpenAI Sign in with ChatGPT (open-source contract).
 public enum SIWCOAuthFlow {
   public static func buildAuthorizationURL(
@@ -1420,12 +1430,23 @@ public actor SIWCTokenManager {
     }
   }
 
-  /// In-memory cache entry: only the access token, its expiry, and the account binding.
-  /// Refresh tokens and ID tokens are never kept in this cache; they remain in the credential store.
+  /// In-memory cache entry: only the access token, its expiry, refresh-backoff boundary,
+  /// and the account binding. Refresh tokens and ID tokens are never kept in this cache;
+  /// they remain in the credential store.
   private struct CachedAccessToken: Sendable {
     let accessToken: String
     let expiresAt: Date
+    let earliestRefreshAt: Date?
     let binding: AccountBinding
+
+    func isUsable(now: Date, refreshLeeway: TimeInterval) -> Bool {
+      if expiresAt.timeIntervalSince(now) > refreshLeeway {
+        return true
+      }
+      guard let earliestRefreshAt else { return false }
+      // Still valid and the server told us not to refresh before earliestRefreshAt.
+      return earliestRefreshAt > now && expiresAt > now
+    }
   }
 
   private struct InFlightAccessToken {
@@ -1697,8 +1718,19 @@ public actor SIWCTokenManager {
     {
       throw SIWCError.disconnected
     }
+    try Task.checkCancellation()
     guard credentialStore.saveTokens(bundle, profileID: profile.id) else {
       throw SIWCError.tokenExchangeFailed("Could not save credentials in Keychain.")
+    }
+    if Task.isCancelled {
+      // Never publish a canceled first-time sign-in whose profile mapping was not written.
+      // Existing profiles retain their mapping; roll back only an unmapped new credential set.
+      _ = invalidateTokenState(profileID: profile.id)
+      cachedAccessTokens.removeValue(forKey: profile.id)
+      if expectedProfile == nil {
+        credentialStore.removeTokens(profileID: profile.id)
+      }
+      throw CancellationError()
     }
     if expectedProfile == nil {
       pendingRegistrationStore?.clearPendingRegistration(hostID: hostID, clientID: issuedClientID)
@@ -1710,6 +1742,7 @@ public actor SIWCTokenManager {
       cachedAccessTokens[profile.id] = CachedAccessToken(
         accessToken: bundle.accessToken,
         expiresAt: bundle.expiresAt,
+        earliestRefreshAt: bundle.earliestRefreshAt,
         binding: AccountBinding(profile)
       )
     }
@@ -1770,7 +1803,7 @@ public actor SIWCTokenManager {
 
     if let cached = cachedAccessTokens[profile.id] {
       if cached.binding == binding {
-        if cached.expiresAt.timeIntervalSince(now) > refreshLeeway {
+        if cached.isUsable(now: now, refreshLeeway: refreshLeeway) {
           return cached.accessToken
         }
       } else {
@@ -1803,6 +1836,7 @@ public actor SIWCTokenManager {
       cachedAccessTokens[profile.id] = CachedAccessToken(
         accessToken: stored.accessToken,
         expiresAt: stored.expiresAt,
+        earliestRefreshAt: stored.earliestRefreshAt,
         binding: binding
       )
       return stored.accessToken
@@ -1811,6 +1845,7 @@ public actor SIWCTokenManager {
       cachedAccessTokens[profile.id] = CachedAccessToken(
         accessToken: stored.accessToken,
         expiresAt: stored.expiresAt,
+        earliestRefreshAt: earliest,
         binding: binding
       )
       return stored.accessToken
@@ -2045,6 +2080,7 @@ public actor SIWCTokenManager {
       return CachedAccessToken(
         accessToken: rotated.accessToken,
         expiresAt: rotated.expiresAt,
+        earliestRefreshAt: rotated.earliestRefreshAt,
         binding: binding
       )
     }
@@ -2080,23 +2116,76 @@ public actor SIWCTokenManager {
     cachedAccessTokens[profileID] = CachedAccessToken(
       accessToken: bundle.accessToken,
       expiresAt: bundle.expiresAt,
+      earliestRefreshAt: bundle.earliestRefreshAt,
       binding: binding
     )
     return true
   }
 
-  /// Cancels in-flight refreshes, removes local tokens immediately, and attempts remote revocation
-  /// with bounded backoff retries on network failures or 5xx responses.
-  public func disconnect(profile: SIWCProfile) async -> Bool? {
-    _ = invalidateTokenState(profileID: profile.id)
+  /// Non-secret digest of the credential bundle a cleanup operation targets. The digest lets a
+  /// later retry prove it is about to remove the same saved session, never newer credentials.
+  private static func credentialFingerprint(for bundle: SIWCTokenBundle) -> String {
+    let parts = [
+      bundle.accessToken,
+      bundle.refreshToken ?? "",
+      bundle.idToken ?? "",
+      bundle.scope ?? "",
+    ]
+    let encoded = parts.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
+    return PKCE.sha256Hex("openfall-chatgpt-credential-v1|" + encoded)
+  }
 
+  /// Performs only the local, cancellable half of sign-out: fences in-flight refreshes, loads the
+  /// saved bundle (when needed for revocation), removes local tokens, and clears the cache.
+  /// Remote revocation is a separate `revoke(_:)` call so callers observe Keychain cleanup
+  /// results before waiting on the network.
+  ///
+  /// When `expectedCredentialFingerprint` is supplied and the stored bundle no longer matches,
+  /// newer credentials are left untouched and `protectedNewerCredentials` is true.
+  public func prepareDisconnect(
+    profile: SIWCProfile,
+    expectedCredentialFingerprint: String? = nil
+  ) -> SIWCDisconnectOperation {
     let stored = credentialStore.loadTokens(profileID: profile.id)
+    let fingerprint = stored.map(Self.credentialFingerprint(for:))
+    if let expectedCredentialFingerprint, let stored,
+      fingerprint != expectedCredentialFingerprint
+    {
+      return SIWCDisconnectOperation(
+        refreshToken: nil,
+        clientID: profile.clientID,
+        credentialFingerprint: fingerprint,
+        protectedNewerCredentials: true
+      )
+    }
+
+    _ = invalidateTokenState(profileID: profile.id)
     credentialStore.removeTokens(profileID: profile.id)
     cachedAccessTokens.removeValue(forKey: profile.id)
 
-    guard let refreshToken = stored?.refreshToken,
-      SIWCConfiguration.isValidOpaqueValue(refreshToken),
+    let refreshToken: String?
+    if let storedRefresh = stored?.refreshToken,
+      SIWCConfiguration.isValidOpaqueValue(storedRefresh),
       SIWCConfiguration.isValidIssuedClientID(profile.clientID)
+    {
+      refreshToken = storedRefresh
+    } else {
+      refreshToken = nil
+    }
+    return SIWCDisconnectOperation(
+      refreshToken: refreshToken,
+      clientID: profile.clientID,
+      credentialFingerprint: fingerprint,
+      protectedNewerCredentials: false
+    )
+  }
+
+  /// Attempts remote revocation for a prepared local disconnect. Never mutates local credentials.
+  public func revoke(_ operation: SIWCDisconnectOperation) async -> Bool? {
+    guard !operation.protectedNewerCredentials else { return nil }
+    guard let refreshToken = operation.refreshToken,
+      SIWCConfiguration.isValidOpaqueValue(refreshToken),
+      SIWCConfiguration.isValidIssuedClientID(operation.clientID)
     else { return nil }
     guard let validDiscovery = try? await resolveDiscovery(),
       let revocationURL = validDiscovery.revocation_endpoint,
@@ -2110,7 +2199,7 @@ public actor SIWCTokenManager {
     req.httpBody = SIWCOAuthFlow.formEncoded([
       ("token", refreshToken),
       ("token_type_hint", "refresh_token"),
-      ("client_id", profile.clientID),
+      ("client_id", operation.clientID),
     ])
 
     let totalAttempts = 1 + revocationRetryDelays.count
@@ -2127,6 +2216,13 @@ public actor SIWCTokenManager {
       }
     }
     return false
+  }
+
+  /// Cancels in-flight refreshes, removes local tokens immediately, and attempts remote revocation
+  /// with bounded backoff retries on network failures or 5xx responses.
+  public func disconnect(profile: SIWCProfile) async -> Bool? {
+    let operation = prepareDisconnect(profile: profile)
+    return await revoke(operation)
   }
 
   private static func mapTokenError(
