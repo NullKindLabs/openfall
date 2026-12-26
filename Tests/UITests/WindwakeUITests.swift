@@ -313,9 +313,35 @@ import Foundation
         check(localBlock.contains("executeLocalVoiceControl(")
           && !localBlock.contains("earlyDispatchSafeLocalAction"),
           "stable local commands execute once through the local control path")
+        check(!localBlock.contains("hasPendingVoiceTurnOrSpelling")
+          && !localBlock.contains("isBareNameWithoutCommand"),
+          "pending-turn and bare-name guards never block local stop/pause/resume/dismiss controls")
       } else {
         check(false, "stable local command branch stays inspectable")
       }
+      if let appendRange = stable.range(of: "case .appendClause:"),
+        let correctionRange = stable.range(
+          of: "case .correction:", range: appendRange.upperBound..<stable.endIndex)
+      {
+        let appendBlock = String(stable[appendRange.lowerBound..<correctionRange.lowerBound])
+        check(appendBlock.contains("let pendingTurnOrSpelling = hasPendingVoiceTurnOrSpelling")
+          && appendBlock.contains("let bareName = Self.isBareNameWithoutCommand(clause.text)")
+          && appendBlock.contains("let displayOnly = pendingTurnOrSpelling || bareName")
+          && appendBlock.contains("allowExecution: !displayOnly && acceptsVoiceSafeClauses")
+          && appendBlock.contains("safety: displayOnly ? .partialOnly : .safeClause"),
+          "active stable appendClause waits while a turn/spelling is pending and rejects bare names")
+        check(appendBlock.contains("&& !displayOnly")
+          && appendBlock.contains("Self.isCompleteExplicitlySafeClause(clause.text)"),
+          "idle early dispatch still executes explicit complete safe local commands only")
+      } else {
+        check(false, "stable appendClause guard branch stays inspectable")
+      }
+      check(stable.components(separatedBy: "let pendingTurnOrSpelling = hasPendingVoiceTurnOrSpelling").count == 3
+        && stable.components(separatedBy: "let bareName = Self.isBareNameWithoutCommand(clause.text)").count == 3,
+        "both active stable append and correction paths apply the pending/bare-name guard")
+      check(stable.contains("let pendingTurnOrSpelling = hasPendingVoiceTurnOrSpelling")
+        && quickBar.contains("!hasPendingVoiceTurnOrSpelling"),
+        "buffered 'Search for.' then stable 'Devansh.' cannot execute before final spelling")
       if let finalStart = stable.range(of: "if clause.isFinal {"),
         let finalEnd = stable.range(of: "continue", range: finalStart.upperBound..<stable.endIndex)
       {
@@ -329,6 +355,51 @@ import Foundation
       }
     } else {
       check(false, "QuickBar applies classified stable clauses")
+    }
+
+    if let start = quickBar.range(of: "func updatePartialTranscript("),
+      let end = quickBar.range(
+        of: "func clearPartialTranscript", range: start.upperBound..<quickBar.endIndex)
+    {
+      let partialBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(partialBlock.contains("!hasPendingVoiceTurnOrSpelling")
+        && partialBlock.contains("!Self.isBareNameWithoutCommand(trimmed)")
+        && partialBlock.contains("Self.isCompleteExplicitlySafeClause(trimmed)"),
+        "updatePartialTranscript blocks safe execution while a voice turn/spelling is pending or the clause is a bare name")
+    } else {
+      check(false, "QuickBar updatePartialTranscript guard stays inspectable")
+    }
+
+    if let start = quickBar.range(of: "private var hasPendingVoiceTurnOrSpelling: Bool"),
+      let end = quickBar.range(
+        of: "func setVoiceTestState", range: start.upperBound..<quickBar.endIndex)
+    {
+      let pendingBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(pendingBlock.contains("!voiceTurnBuffer.isEmpty")
+        && pendingBlock.contains("pendingVoiceTurnID != nil")
+        && pendingBlock.contains("pendingSpellingTurnText != nil")
+        && pendingBlock.contains("pendingSpellingTurnID != nil"),
+        "pending-turn guard covers buffered turns and pending spelling")
+    } else {
+      check(false, "QuickBar pending-turn guard property stays inspectable")
+    }
+
+    if let start = quickBar.range(
+      of: "private static let explicitVoiceCommandWords: Set<String> = ["),
+      let end = quickBar.range(
+        of: "private static func isCompleteExplicitlySafeClause",
+        range: start.upperBound..<quickBar.endIndex)
+    {
+      let helpers = String(quickBar[start.lowerBound..<end.lowerBound])
+      for word in ["\"open\"", "\"search\"", "\"say\"", "\"write\"", "\"reload\"", "\"wait\"", "\"click\""] {
+        check(helpers.contains(word), "bare-name guard keeps explicit command word \(word)")
+      }
+      check(helpers.contains("words.count <= 2")
+        && helpers.contains("words.allSatisfy({ $0.count == 1 })")
+        && helpers.contains("token.first.map { $0.isUppercase } ?? false"),
+        "bare-name guard recognizes lone names, spelling fragments, and short proper names")
+    } else {
+      check(false, "QuickBar bare-name guard helpers stay inspectable")
     }
 
     if let start = quickBar.range(of: "private func processFinalSpoken("),
@@ -411,6 +482,27 @@ import Foundation
           "blocked spoken text shows its message without dispatching or queuing")
       } else {
         check(false, "blocked final branch stays inspectable")
+      }
+      if let appendStart = finalPath.range(of: "case .appendClause, .correction:"),
+        let bareRange = finalPath.range(
+          of: "if Self.isBareNameWithoutCommand(resolved) {",
+          range: appendStart.upperBound..<finalPath.endIndex),
+        let busyRange = finalPath.range(
+          of: "if busy {", range: bareRange.upperBound..<finalPath.endIndex),
+        let submitRange = finalPath.range(
+          of: "submitBusyInstruction(", range: busyRange.upperBound..<finalPath.endIndex),
+        let idleRange = finalPath.range(
+          of: "routeIdleFinalSpeech(", range: busyRange.upperBound..<finalPath.endIndex)
+      {
+        let bareBlock = String(finalPath[bareRange.lowerBound..<busyRange.lowerBound])
+        check(bareBlock.contains("setVoiceDraft(nameOutcome.text)")
+          && bareBlock.contains("VoiceDirectiveHoldReason.ambiguous.message"),
+          "standalone final bare name is held as a draft")
+        check(bareRange.lowerBound < submitRange.lowerBound
+          && bareRange.lowerBound < idleRange.lowerBound,
+          "bare names cannot steer an active task or start an idle request standalone")
+      } else {
+        check(false, "final bare-name guard stays inspectable")
       }
     } else {
       check(false, "QuickBar keeps the final speech turn pipeline inspectable")

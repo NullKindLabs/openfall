@@ -248,6 +248,13 @@ import SwiftUI
       && !isVisualConsentPending && !hasQuestion
   }
 
+  /// A buffered final turn or pending spelled name must finish before stable clauses execute;
+  /// otherwise a mid-turn stable fragment like "Devansh." would steer a task before the final turn.
+  private var hasPendingVoiceTurnOrSpelling: Bool {
+    !voiceTurnBuffer.isEmpty || pendingVoiceTurnID != nil
+      || pendingSpellingTurnText != nil || pendingSpellingTurnID != nil
+  }
+
   #if DEBUG
     /// Injects deterministic speech readiness and simulated microphone capture state in smoke tests.
     func setVoiceTestState(
@@ -1040,6 +1047,8 @@ import SwiftUI
       : safety
     let safeExecutionAllowed = resolvedSafety == .safeClause
       && allowExecution
+      && !hasPendingVoiceTurnOrSpelling
+      && !Self.isBareNameWithoutCommand(trimmed)
       && acceptsVoiceSafeClauses
       && !isVisualConsentPending
       && !hasQuestion
@@ -1129,15 +1138,22 @@ import SwiftUI
           clause.text, id: clause.id, safety: .partialOnly, allowExecution: false)
         message = reason.message
       case .appendClause:
+        let pendingTurnOrSpelling = hasPendingVoiceTurnOrSpelling
+        let bareName = Self.isBareNameWithoutCommand(clause.text)
+        let displayOnly = pendingTurnOrSpelling || bareName
         if isTaskActive {
           updatePartialTranscript(
-            clause.text, id: clause.id, safety: .safeClause,
-            allowExecution: acceptsVoiceSafeClauses)
+            clause.text, id: clause.id,
+            safety: displayOnly ? .partialOnly : .safeClause,
+            allowExecution: !displayOnly && acceptsVoiceSafeClauses)
         } else {
           let eligible = earlyCandidateClauseID == clause.id && acceptsVoiceSafeClauses
+            && !displayOnly
             && Self.isCompleteExplicitlySafeClause(clause.text)
           updatePartialTranscript(
-            clause.text, id: clause.id, safety: .safeClause, allowExecution: false)
+            clause.text, id: clause.id,
+            safety: displayOnly ? .partialOnly : .safeClause,
+            allowExecution: false)
           if eligible, earlyDispatchSafeLocalAction(text: clause.text, id: clause.id) {
             handledSafeClauseIDs.insert(clause.id)
             if !handledSafeClauses.contains(where: { $0.id == clause.id }) {
@@ -1150,10 +1166,14 @@ import SwiftUI
           }
         }
       case .correction:
+        let pendingTurnOrSpelling = hasPendingVoiceTurnOrSpelling
+        let bareName = Self.isBareNameWithoutCommand(clause.text)
+        let displayOnly = pendingTurnOrSpelling || bareName
         if isTaskActive {
           updatePartialTranscript(
-            clause.text, id: clause.id, safety: .safeClause,
-            allowExecution: acceptsVoiceSafeClauses)
+            clause.text, id: clause.id,
+            safety: displayOnly ? .partialOnly : .safeClause,
+            allowExecution: !displayOnly && acceptsVoiceSafeClauses)
         } else {
           updatePartialTranscript(
             clause.text, id: clause.id, safety: .partialOnly, allowExecution: false)
@@ -1339,6 +1359,47 @@ import SwiftUI
     case .risky, .uncertain, .incomplete: return true
     default: return false
     }
+  }
+
+  /// Command verbs and explicit correction/question words that make a short spoken clause an
+  /// actionable instruction instead of a bare name or dangling spelling fragment.
+  private static let explicitVoiceCommandWords: Set<String> = [
+    "actually", "add", "answer", "apply", "ask", "book", "browse", "buy", "call", "cancel",
+    "change", "check", "choose", "click", "close", "compare", "compose", "compute", "continue",
+    "copy", "correction", "create", "delete", "dismiss", "download", "drag", "edit", "email",
+    "enable", "explain", "export", "fill", "find", "fix", "focus", "follow", "give", "go",
+    "google", "hide", "how", "install", "instead", "keep", "launch", "list", "look", "make",
+    "maximize", "mean", "meant", "message", "minimize", "move", "navigate", "new", "note",
+    "open", "paste", "pause", "play", "post", "press", "print", "publish", "rather", "read",
+    "reload", "remind", "remember", "remove", "rename", "repeat", "replace", "reply", "reset",
+    "resume", "run", "save", "say", "schedule", "scratch", "scroll", "search", "select", "send",
+    "set", "share", "show", "shut", "start", "stop", "submit", "summarize", "switch", "take",
+    "tap", "tell", "translate", "turn", "type", "undo", "update", "upload", "use", "visit",
+    "wait", "what", "when", "where", "who", "why", "write",
+  ]
+
+  /// True for a lone name or spelling fragment with no explicit command verb ("Devansh.",
+  /// "D-E-V-A-N-S-H.", "Devansh Sharma"). Those wait for the final turn instead of steering.
+  private static func isBareNameWithoutCommand(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    let words = normalizedVoiceWords(trimmed)
+    guard !words.isEmpty else { return false }
+    if words.contains(where: { explicitVoiceCommandWords.contains($0) }) { return false }
+    if words.contains(where: { word in word.contains(where: { $0.isNumber }) }) { return false }
+    if words.count <= 2 { return true }
+    if words.allSatisfy({ $0.count == 1 }) { return true }
+    let letterTokens = trimmed.split {
+      !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’"
+    }
+    if letterTokens.count <= 3,
+      letterTokens.allSatisfy({ token in
+        token.first.map { $0.isUppercase } ?? false
+      })
+    {
+      return true
+    }
+    return false
   }
 
   /// Complete, explicitly safe text with no control characters, stop command, or approval phrase.
@@ -1999,6 +2060,11 @@ import SwiftUI
           setVoiceDraft(nameOutcome.text)
           message = "Check what I heard before running."
           mic.forget()
+          return
+        }
+        if Self.isBareNameWithoutCommand(resolved) {
+          setVoiceDraft(nameOutcome.text)
+          message = VoiceDirectiveHoldReason.ambiguous.message
           return
         }
         if busy {
