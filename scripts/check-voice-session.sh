@@ -38,6 +38,12 @@ if command -v say >/dev/null 2>&1; then
 fi
 
 before="$(shasum -a 256 "$silent" "$fixture" 2>/dev/null || sha256sum "$silent" "$fixture")"
+swift_flags=(-D DEBUG -swift-version 6)
+# Swift 6.1 Linux toolchains ship libswiftObservation.so with a hidden libswiftCore symbol
+# reference; allow unresolved shared-library symbols on Linux only so offline tests can link.
+if [[ "$(uname -s)" == "Linux" ]]; then
+  swift_flags+=(-Xlinker --allow-shlib-undefined)
+fi
 bin="$tmp/check-voice-session"
 swift_sources=(
   "$root/Tests/SpeechTests/WindwakeSpeechTests.swift"
@@ -48,12 +54,32 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   swift_sources+=(
     "$root/Sources/Openfall/StatusPresentation.swift"
     "$root/Sources/Openfall/VoiceSession.swift"
+    "$root/Sources/OpenfallCore/SpeechSegmenter.swift"
+    "$root/Tests/SpeechTests/VoiceIncrementalTestSupport.swift"
   )
 fi
-swiftc -D DEBUG -swift-version 6 -o "$bin" "${swift_sources[@]}"
+swiftc "${swift_flags[@]}" -o "$bin" "${swift_sources[@]}"
+
+incremental_bin="$tmp/check-voice-incremental"
+swiftc "${swift_flags[@]}" -o "$incremental_bin" \
+  "$root/Sources/OpenfallCore/SpeechSegmenter.swift" \
+  "$root/Tests/SpeechTests/VoiceIncrementalTestSupport.swift" \
+  "$root/Tests/SpeechTests/VoiceIncrementalTests.swift"
+
+fallback_bin="$tmp/check-voice-fallback"
+swiftc "${swift_flags[@]}" -o "$fallback_bin" \
+  "$root/Sources/Openfall/SpeechModelDiscovery.swift" \
+  "$root/Sources/Openfall/LocalSpeech.swift" \
+  "$root/Tests/SpeechTests/VoiceFallbackTests.swift"
 
 status=0
 "$bin" "$silent" "$fixture" || status=$?
+if (( status == 0 )); then
+  "$incremental_bin" || status=$?
+fi
+if (( status == 0 )); then
+  "$fallback_bin" || status=$?
+fi
 if [[ ! -f "$silent" || ! -f "$fixture" ]]; then
   echo "FAIL supplied fixture was removed" >&2
   exit 1

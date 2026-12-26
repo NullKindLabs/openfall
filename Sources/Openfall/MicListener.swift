@@ -1,10 +1,17 @@
 @preconcurrency import AVFoundation
 import Foundation
+import Observation
 import OpenfallCore
 
 /// Microphone to phrases. Audio stays in memory until a phrase ends; the phrase is written to a
-/// private (0700 dir / 0600 file) temporary WAV for the local Afterquill transcriber and deleted
-/// on every exit path.
+/// private (0700 dir / 0600 file) temporary WAV for the local transcriber and deleted on every exit
+/// path.
+///
+/// While speech continues the segmenter emits bounded rolling windows. Those windows are decoded
+/// incrementally (at most one partial decode in flight, newest pending window wins), fed to
+/// `SpeechIncrementalTracker`, and exposed through `partialDisplay` plus the callback hooks below.
+/// Stable clauses are only ever *suggestions*: callers must check `isSafeToAct` and the safety
+/// classification before acting.
 @MainActor @Observable final class MicListener {
   private(set) var isOn = false
   /// True only while `AVAudioEngine` is genuinely running and receiving microphone samples.
@@ -16,6 +23,13 @@ import OpenfallCore
   private(set) var isTranscribing = false
   private(set) var lastProblem: String?
 
+  /// Latest bounded live partial transcript for observation-driven UI. Display only; never act on it.
+  private(set) var partialDisplay: SpeechPartialDisplay?
+  /// Latest stable clause (mid-speech or finalized) for observation-driven UI.
+  private(set) var lastStableClause: SpeechStableClause?
+  /// True while a bounded rolling partial is being decoded locally.
+  private(set) var isPartialTranscribing = false
+
   /// Optional explicit model override; when nil, uses `speech.selectedModelID`.
   @ObservationIgnored var selectedModelID: String?
   @ObservationIgnored var language = "auto"
@@ -24,14 +38,50 @@ import OpenfallCore
   @ObservationIgnored var onProblem: ((String) -> Void)?
   /// Something was heard, but no words.
   @ObservationIgnored var onNothing: (() -> Void)?
+  /// Display-only bounded partial updates. Never execute commands from this callback.
+  @ObservationIgnored var onPartialDisplay: ((SpeechPartialDisplay) -> Void)?
+  /// Ordering-safe partial outcome (display + any stable clauses). Mirrors `QuickBar.applyPartialOutcome`.
+  @ObservationIgnored var onPartialOutcome: ((SpeechPartialOutcome) -> Void)?
+  /// Stable clauses detected mid-speech or while finalizing. Check `isSafeToAct` and `safety`.
+  @ObservationIgnored var onStableClause: ((SpeechStableClause) -> Void)?
+  /// Final utterance outcome with safety classification and partial/final dedup metadata.
+  @ObservationIgnored var onFinalOutcome: ((SpeechFinalOutcome) -> Void)?
+  /// Convenience view of `SpeechFinalOutcome.final` when non-nil.
+  @ObservationIgnored var onFinalUpdate: ((SpeechFinalUpdate) -> Void)?
+  /// Called when the provisional partial display is cleared, or started over for a new utterance.
+  @ObservationIgnored var onPartialDisplayCleared: ((UUID?) -> Void)?
   /// Off while only waiting for the name, where each phrase stands alone.
   @ObservationIgnored var joinsPhrases = false
   /// The quiet that ends a phrase. Short when later words are added anyway, longer when each phrase
   /// is acted on as it is.
-  @ObservationIgnored var pause = 0.8 { didSet { segmenter.pause = pause } }
+  @ObservationIgnored var pause = 0.8 {
+    didSet {
+      segmenter.pause = pause
+      reconfigureSegmenterTimings()
+    }
+  }
+  /// Patient-mode timing profile. When `pauseProfile` is nil, uses `.patient` for patient mode
+  /// and `.balanced` otherwise. `pause` remains the explicit end-of-phrase silence threshold.
+  @ObservationIgnored var isPatient = false {
+    didSet { reconfigureSegmenterTimings() }
+  }
+  /// Optional explicit custom pause profile; overrides `isPatient` profile selection.
+  @ObservationIgnored var pauseProfile: SpeechPauseProfile? {
+    didSet { reconfigureSegmenterTimings() }
+  }
+  /// Enables bounded rolling partial audio snapshots while speech continues. Enabled by default
+  /// here; `SpeechSegmenter` itself still defaults partials off for source compatibility.
+  @ObservationIgnored var partialConfig = SpeechPartialConfig() {
+    didSet { reconfigureSegmenterTimings() }
+  }
+  /// Output bounds and agreement thresholds for stable clause detection.
+  @ObservationIgnored var incrementalConfig = SpeechIncrementalConfig()
+  /// Timeout for each bounded partial decode. Final transcription uses the existing 180 s timeout.
+  @ObservationIgnored var partialTimeout: Duration = .seconds(20)
 
   @ObservationIgnored private let speech: LocalSpeechService
   @ObservationIgnored private let injectedTranscriber: (any SpeechTranscribing)?
+  @ObservationIgnored private let injectedPartialTranscriber: (any SpeechTranscribing)?
 
   /// Narrow read-only speech readiness snapshot so callers never need access to `speech`.
   var speechReadinessSnapshot: SpeechReadinessSnapshot {
@@ -42,8 +92,10 @@ import OpenfallCore
   var isSpeechRefreshing: Bool {
     speech.isRefreshing
   }
+
   @ObservationIgnored private var kept: [Float] = []
-  @ObservationIgnored private var waiting: [Float] = []
+  @ObservationIgnored private var keptText = ""
+  @ObservationIgnored private var waiting: [PendingPhrase] = []
   @ObservationIgnored private var generation = 0
   @ObservationIgnored private var transcriptionTask: Task<Void, Never>?
   @ObservationIgnored private var transcriptionToken = UUID()
@@ -53,12 +105,59 @@ import OpenfallCore
   @ObservationIgnored private var session = 0
   @ObservationIgnored private var changes: (any NSObjectProtocol)?
 
+  // Incremental speech state.
+  @ObservationIgnored private var liveTracker = SpeechIncrementalTracker()
+  @ObservationIgnored private var liveUtteranceID: UUID?
+  @ObservationIgnored private var pendingPartial: SpeechPartialAudio?
+  @ObservationIgnored private var partialWorkerTask: Task<Void, Never>?
+  @ObservationIgnored private var partialWorkerToken: UUID?
+  @ObservationIgnored private var partialEpoch = 0
+  @ObservationIgnored private var partialTasksToDrain: [Task<Void, Never>] = []
+  @ObservationIgnored private var transcriptionTasksToDrain: [Task<Void, Never>] = []
+  @ObservationIgnored private var finalPipelineActive = false
+
+  private struct PendingPhrase: Sendable {
+    let audio: [Float]
+    let utteranceID: UUID
+    let tracker: SpeechIncrementalTracker
+  }
+
+  private struct PartialDecodeResult: Sendable {
+    let transcript: SpeechTranscript
+    let elapsedMs: UInt64
+  }
+
   init(
     speech: LocalSpeechService? = nil,
-    transcriber: (any SpeechTranscribing)? = nil
+    transcriber: (any SpeechTranscribing)? = nil,
+    partialTranscriber: (any SpeechTranscribing)? = nil
   ) {
     self.speech = speech ?? .shared
     self.injectedTranscriber = transcriber
+    self.injectedPartialTranscriber = partialTranscriber
+    reconfigureSegmenterTimings()
+  }
+
+  /// Effective clause/grace timing profile currently used by the incremental tracker.
+  var activePauseProfile: SpeechPauseProfile {
+    pauseProfile ?? (isPatient ? .patient : .balanced)
+  }
+
+  /// Configures patient pauses in one call: optional profile override, patient mode, and optional
+  /// explicit end-of-phrase quiet. Updates the running segmenter/tracker immediately.
+  func configurePauses(
+    profile: SpeechPauseProfile? = nil,
+    isPatient: Bool? = nil,
+    pause explicitPause: Double? = nil
+  ) {
+    if let profile { self.pauseProfile = profile }
+    if let isPatient { self.isPatient = isPatient }
+    if let explicitPause {
+      self.pause = explicitPause
+    } else if profile != nil || isPatient != nil {
+      self.pause = activePauseProfile.activePause(isPatient: self.isPatient)
+    }
+    reconfigureSegmenterTimings()
   }
 
   func start() {
@@ -79,7 +178,12 @@ import OpenfallCore
     isCapturing = false
     session += 1
     let id = session
-    segmenter = SpeechSegmenter(pause: pause)
+    segmenter = makeSegmenter()
+    liveTracker = SpeechIncrementalTracker(config: incrementalConfig)
+    liveUtteranceID = nil
+    pendingPartial = nil
+    partialEpoch += 1
+    clearPartialDisplay()
     Task {
       let granted = await AVCaptureDevice.requestAccess(for: .audio)
       guard session == id, isOn else { return }
@@ -108,6 +212,7 @@ import OpenfallCore
     level = 0
     forget()
     close()
+    segmenter.reset()
   }
 
   private func close() {
@@ -120,6 +225,25 @@ import OpenfallCore
     engine = nil
     isCapturing = false
     isStartingAudio = false
+  }
+
+  private func makeSegmenter() -> SpeechSegmenter {
+    var config = partialConfig
+    if config.enabled {
+      let profile = activePauseProfile
+      config.clauseSilenceSeconds = min(2.0, max(config.clauseSilenceSeconds, profile.clausePause))
+    }
+    return SpeechSegmenter(pause: pause, partialConfig: config)
+  }
+
+  private func reconfigureSegmenterTimings() {
+    segmenter.pause = pause
+    var config = partialConfig
+    if config.enabled {
+      let profile = activePauseProfile
+      config.clauseSilenceSeconds = min(2.0, max(config.clauseSilenceSeconds, profile.clausePause))
+    }
+    segmenter.partialConfig = config
   }
 
   private func open(_ id: Int) throws {
@@ -194,7 +318,7 @@ import OpenfallCore
       nonisolated(unsafe) var isUsed = false
       nonisolated(unsafe) let input = buffer
       var error: NSError?
-      converter.convert(to: result, error: &error) { _, status in
+      _ = converter.convert(to: result, error: &error) { _, status in
         if isUsed {
           status.pointee = .noDataNow
           return nil
@@ -214,44 +338,251 @@ import OpenfallCore
     if abs(segmenter.level - level) > 0.02 { level = segmenter.level }
     if segmenter.isSpeaking != isSpeaking { isSpeaking = segmenter.isSpeaking }
     for event in events {
-      if case .ended(let phrase) = event { transcribe(phrase) }
+      switch event {
+      case .started:
+        handleSpeechStarted()
+      case .partial(let audio):
+        handlePartialAudio(audio)
+      case .ended(let phrase):
+        handleSpeechEnded(phrase)
+      case .dropped:
+        handleSpeechDropped()
+      }
     }
   }
+
+  // MARK: - Incremental Speech Handling
+
+  private func handleSpeechStarted() {
+    clearPartialDisplay()
+    let provisional = UUID()
+    liveUtteranceID = provisional
+    liveTracker.beginUtterance(id: provisional)
+  }
+
+  private func handlePartialAudio(_ audio: SpeechPartialAudio) {
+    if liveUtteranceID != audio.utteranceID {
+      liveUtteranceID = audio.utteranceID
+      liveTracker.beginUtterance(id: audio.utteranceID)
+    }
+    // Bounded queue: only the newest rolling window matters; stale in-flight work is discarded.
+    pendingPartial = audio
+    startPartialWorkerIfNeeded()
+  }
+
+  private func handleSpeechEnded(_ phrase: [Float]) {
+    let utteranceID = liveUtteranceID ?? UUID()
+    let trackerSnapshot = liveTracker
+    liveTracker.reset()
+    liveUtteranceID = nil
+    finalPipelineActive = true
+    cancelPartialPipeline()
+    waiting.append(PendingPhrase(audio: phrase, utteranceID: utteranceID, tracker: trackerSnapshot))
+    startFinalPipelineIfNeeded()
+  }
+
+  private func handleSpeechDropped() {
+    liveUtteranceID = nil
+    liveTracker.reset()
+    cancelPartialPipeline()
+    clearPartialDisplay()
+  }
+
+  private func cancelPartialPipeline() {
+    partialEpoch += 1
+    pendingPartial = nil
+    if let task = partialWorkerTask {
+      task.cancel()
+      partialTasksToDrain.append(task)
+      partialWorkerTask = nil
+      partialWorkerToken = nil
+      isPartialTranscribing = false
+    }
+  }
+
+  private func startPartialWorkerIfNeeded() {
+    guard !finalPipelineActive, partialWorkerTask == nil, let audio = pendingPartial else { return }
+    pendingPartial = nil
+    let token = UUID()
+    partialWorkerToken = token
+    let sessionID = session
+    let epoch = partialEpoch
+    isPartialTranscribing = true
+    let task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      let drains = self.partialTasksToDrain
+      self.partialTasksToDrain = []
+      for pendingDrain in drains { await pendingDrain.value }
+      await self.drainPartialQueue(initial: audio, sessionID: sessionID, epoch: epoch)
+      self.finishPartialWorker(token: token)
+    }
+    partialWorkerTask = task
+  }
+
+  private func finishPartialWorker(token: UUID) {
+    guard partialWorkerToken == token else { return }
+    partialWorkerToken = nil
+    partialWorkerTask = nil
+    isPartialTranscribing = false
+    startPartialWorkerIfNeeded()
+  }
+
+  private func drainPartialQueue(
+    initial: SpeechPartialAudio, sessionID: Int, epoch: Int
+  ) async {
+    var next: SpeechPartialAudio? = initial
+    while let audio = next {
+      guard session == sessionID, partialEpoch == epoch, !Task.isCancelled else { break }
+      guard liveUtteranceID == audio.utteranceID else { break }
+      let result = await transcribePartialAudio(audio, sessionID: sessionID, epoch: epoch)
+      guard session == sessionID, partialEpoch == epoch, !Task.isCancelled else { break }
+      if let result {
+        ingestPartialResult(result, for: audio)
+      }
+      guard session == sessionID, partialEpoch == epoch, !Task.isCancelled else { break }
+      next = pendingPartial
+      pendingPartial = nil
+    }
+  }
+
+  private func ingestPartialResult(
+    _ result: PartialDecodeResult, for audio: SpeechPartialAudio
+  ) {
+    guard liveUtteranceID == audio.utteranceID else { return }
+    let outcome = liveTracker.ingestPartial(
+      result.transcript.text,
+      utteranceID: audio.utteranceID,
+      revision: audio.revision,
+      isUncertain: result.transcript.isUncertain,
+      modelID: result.transcript.modelID,
+      usedFallback: result.transcript.usedFallback,
+      isBoundedWindow: audio.isBoundedWindow,
+      trailingSilenceSeconds: audio.trailingSilenceSeconds,
+      elapsedMs: result.elapsedMs,
+      pauseProfile: activePauseProfile
+    )
+    onPartialOutcome?(outcome)
+    guard !outcome.ignoredStale else { return }
+    if let display = outcome.display {
+      partialDisplay = display
+      onPartialDisplay?(display)
+    }
+    for clause in outcome.stableClauses {
+      lastStableClause = clause
+      onStableClause?(clause)
+    }
+  }
+
+  private func transcribePartialAudio(
+    _ audio: SpeechPartialAudio, sessionID: Int, epoch: Int
+  ) async -> PartialDecodeResult? {
+    guard session == sessionID, partialEpoch == epoch, !Task.isCancelled else { return nil }
+    let folder: URL
+    let file: URL
+    do {
+      folder = try SpeechTempFiles.createPrivateDirectory(prefix: "WindwakeVoicePartial")
+      let wavData = SpeechSegmenter.wav(audio.samples)
+      file = try SpeechTempFiles.writePrivateWAV(wavData, in: folder, name: "partial.wav")
+      try SpeechWAVValidator.validateFile(at: file)
+    } catch {
+      return nil
+    }
+    defer { SpeechTempFiles.removeIfPresent(folder) }
+
+    let started = ContinuousClock.now
+    do {
+      let transcript: SpeechTranscript
+      if let partialTranscriber = injectedPartialTranscriber ?? injectedTranscriber {
+        let modelID = selectedModelID ?? speech.selectedModelID ?? LocalSpeechService.defaultModelID
+        transcript = try await partialTranscriber.transcribe(
+          wavURL: file,
+          modelID: modelID,
+          language: language,
+          timeout: partialTimeout
+        )
+      } else {
+        transcript = try await speech.transcribePartial(
+          file,
+          language: language,
+          modelID: selectedModelID,
+          timeout: partialTimeout
+        )
+      }
+      guard !Task.isCancelled else { return nil }
+      let elapsedMs = UInt64(max(0, (ContinuousClock.now - started) / .milliseconds(1)))
+      return PartialDecodeResult(
+        transcript: transcript,
+        elapsedMs: transcript.totalElapsedMs ?? elapsedMs
+      )
+    } catch {
+      // Partial decodes are best-effort; the final phrase transcription remains authoritative.
+      return nil
+    }
+  }
+
+  private func clearPartialDisplay(utteranceID: UUID? = nil) {
+    let clearedID = partialDisplay?.utteranceID ?? utteranceID
+    guard partialDisplay != nil || utteranceID != nil else { return }
+    partialDisplay = nil
+    onPartialDisplayCleared?(clearedID)
+  }
+
+  // MARK: - Final Transcription
 
   /// Forgets what was said, cancels any in-flight transcription worker, and starts a fresh turn.
   func forget() {
     kept = []
+    keptText = ""
     waiting = []
     generation += 1
     transcriptionToken = UUID()
-    transcriptionTask?.cancel()
+    if let task = transcriptionTask {
+      task.cancel()
+      transcriptionTasksToDrain.append(task)
+    }
     transcriptionTask = nil
     isTranscribing = false
+    finalPipelineActive = false
+    liveUtteranceID = nil
+    liveTracker.reset(clearHistory: true)
+    cancelPartialPipeline()
+    clearPartialDisplay()
   }
 
-  /// Phrases build on each other until `forget`: after a pause the whole request is transcribed
-  /// again from its start, which is more reliable than joining the words of short pieces.
-  private func transcribe(_ phrase: [Float]) {
-    waiting += phrase
-    guard !isTranscribing else { return }
+  private func startFinalPipelineIfNeeded() {
+    guard transcriptionTask == nil, !waiting.isEmpty else { return }
+    finalPipelineActive = true
     isTranscribing = true
     let id = session
     let token = UUID()
     transcriptionToken = token
-    let task = Task { [weak self] in
+    let task = Task { @MainActor [weak self] in
       guard let self else { return }
       defer {
         if self.session == id, self.transcriptionToken == token {
           self.transcriptionTask = nil
           self.isTranscribing = false
+          self.finalPipelineActive = false
+          self.startPartialWorkerIfNeeded()
         }
       }
+      let pendingTranscriptions = self.transcriptionTasksToDrain
+      self.transcriptionTasksToDrain = []
+      for pending in pendingTranscriptions { await pending.value }
+      let pendingPartials = self.partialTasksToDrain
+      self.partialTasksToDrain = []
+      for pending in pendingPartials { await pending.value }
+
       while self.session == id, self.transcriptionToken == token, !Task.isCancelled,
         !self.waiting.isEmpty
       {
         let turn = self.generation
-        let audio = Array((self.kept + self.waiting).suffix(SpeechSegmenter.sampleRate * 60))
+        let batch = self.waiting
         self.waiting = []
+        let batchAudio = batch.flatMap(\.audio)
+        let audio = Array((self.kept + batchAudio).suffix(SpeechSegmenter.sampleRate * 60))
+        let lastPhrase = batch[batch.count - 1]
+        let keptTextBefore = self.keptText
         let outcome = await self.runTranscription(of: audio)
         guard self.session == id, self.transcriptionToken == token, !Task.isCancelled else {
           return
@@ -261,25 +592,72 @@ import OpenfallCore
         case .success(let transcript):
           let text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
           guard !text.isEmpty else {
+            self.clearPartialDisplay(utteranceID: lastPhrase.utteranceID)
             self.onNothing?()
             continue
           }
+          let finalText = self.trackerInputText(
+            transcriptText: text,
+            previouslyKeptText: self.joinsPhrases ? keptTextBefore : ""
+          )
+          var tracker = lastPhrase.tracker
+          let finalOutcome = tracker.ingestFinal(
+            finalText,
+            utteranceID: lastPhrase.utteranceID,
+            isUncertain: transcript.isUncertain,
+            modelID: transcript.modelID,
+            usedFallback: transcript.usedFallback,
+            elapsedMs: transcript.totalElapsedMs ?? transcript.workerElapsedMs ?? 0
+          )
+          self.liveTracker.absorbHistory(from: tracker)
+          self.emitFinalOutcome(finalOutcome, utteranceID: lastPhrase.utteranceID)
           self.kept = audio
+          self.keptText = text
           self.onTranscript?(transcript)
           // More was said meanwhile: only the whole of it counts.
           if self.waiting.isEmpty || !self.joinsPhrases { self.onText?(text) }
           // The name may just have opened the bar; then this phrase is the start of a request.
-          if !self.joinsPhrases { self.kept = [] }
+          if !self.joinsPhrases {
+            self.kept = []
+            self.keptText = ""
+          }
         case .noSpeech, .cancelled:
-          if case .noSpeech = outcome { self.onNothing?() }
+          if case .noSpeech = outcome {
+            self.clearPartialDisplay(utteranceID: lastPhrase.utteranceID)
+            self.onNothing?()
+          }
         case .failure(let message):
           let safe = FailureDiagnostics.sanitize(message)
+          self.clearPartialDisplay(utteranceID: lastPhrase.utteranceID)
           self.lastProblem = safe
           self.onProblem?(safe)
         }
       }
     }
     transcriptionTask = task
+  }
+
+  private func emitFinalOutcome(_ outcome: SpeechFinalOutcome, utteranceID: UUID) {
+    clearPartialDisplay(utteranceID: outcome.final?.utteranceID ?? utteranceID)
+    onFinalOutcome?(outcome)
+    if let final = outcome.final { onFinalUpdate?(final) }
+    for clause in outcome.stableClauses {
+      lastStableClause = clause
+      onStableClause?(clause)
+    }
+  }
+
+  /// When `joinsPhrases` keeps earlier audio, the decoder returns the whole accumulated request.
+  /// Feed the tracker only the new tail so partial clauses from the current phrase dedup correctly.
+  private func trackerInputText(transcriptText: String, previouslyKeptText: String) -> String {
+    guard !previouslyKeptText.isEmpty else { return transcriptText }
+    let prefix = Self.normalizedWords(previouslyKeptText)
+    let words = Self.normalizedWords(transcriptText)
+    guard !prefix.isEmpty, words.count >= prefix.count,
+      Array(words.prefix(prefix.count)) == prefix
+    else { return transcriptText }
+    let tail = Self.dropLeadingWords(prefix.count, from: transcriptText)
+    return tail.isEmpty ? transcriptText : tail
   }
 
   private enum PhraseOutcome: Sendable {
@@ -330,5 +708,37 @@ import OpenfallCore
     } catch {
       return .failure(error.localizedDescription)
     }
+  }
+
+  // MARK: - Text Helpers
+
+  private static func normalizedWords(_ text: String) -> [String] {
+    text.lowercased()
+      .replacingOccurrences(of: "’", with: "'")
+      .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
+      .map(String.init)
+  }
+
+  private static func dropLeadingWords(_ count: Int, from text: String) -> String {
+    guard count > 0 else { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var remaining = count
+    var index = text.startIndex
+    var inWord = false
+    while index < text.endIndex && remaining > 0 {
+      let ch = text[index]
+      let isWordChar = ch.isLetter || ch.isNumber || ch == "'" || ch == "’"
+      if isWordChar {
+        if !inWord { inWord = true }
+      } else if inWord {
+        inWord = false
+        remaining -= 1
+      }
+      index = text.index(after: index)
+    }
+    if inWord && remaining == 1 { return "" }
+    while index < text.endIndex && (text[index].isWhitespace || ",;".contains(text[index])) {
+      index = text.index(after: index)
+    }
+    return String(text[index...]).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 }

@@ -156,7 +156,12 @@ def test_static_invariants() -> None:
         ROOT / "scripts/check-speech-bundle-smoke.sh",
         ROOT / "scripts/check-voice.sh",
         ROOT / "scripts/check-voice-session.sh",
+        ROOT / "Sources/OpenfallCore/SpeechSegmenter.swift",
         ROOT / "Tests/SpeechTests/WindwakeSpeechTests.swift",
+        ROOT / "Tests/SpeechTests/VoiceIncrementalTestSupport.swift",
+        ROOT / "Tests/SpeechTests/VoiceIncrementalTests.swift",
+        ROOT / "Tests/SpeechTests/VoiceFallbackTests.swift",
+        ROOT / "docs/v005-voice.md",
     ]
     for path in owned:
         check(path.exists(), f"owned file exists: {path.relative_to(ROOT)}")
@@ -291,8 +296,12 @@ def test_static_invariants() -> None:
         "Sources/Openfall/StatusPresentation.swift" in check_session
         and "Sources/Openfall/VoiceSession.swift" in check_session
         and "Sources/Openfall/LocalSpeech.swift" in check_session
-        and "Sources/Openfall/SpeechModelDiscovery.swift" in check_session,
-        "check-voice-session.sh includes StatusPresentation.swift and all VoiceSession dependencies",
+        and "Sources/Openfall/SpeechModelDiscovery.swift" in check_session
+        and "Sources/OpenfallCore/SpeechSegmenter.swift" in check_session
+        and "Tests/SpeechTests/VoiceIncrementalTestSupport.swift" in check_session
+        and "Tests/SpeechTests/VoiceIncrementalTests.swift" in check_session
+        and "Tests/SpeechTests/VoiceFallbackTests.swift" in check_session,
+        "check-voice-session.sh includes StatusPresentation.swift and all VoiceSession and incremental speech test dependencies",
     )
     check(
         "extension MicrophonePermissionState" in voice_code
@@ -309,6 +318,75 @@ def test_static_invariants() -> None:
         and "var speechReadinessSnapshot: SpeechReadinessSnapshot" in mic_code
         and "var isSpeechRefreshing: Bool" in mic_code,
         "QuickBar.swift reads speech readiness via narrow MicListener accessors without accessing private mic.speech",
+    )
+
+    # v0.0.5 incremental local speech, stable clauses, patient pauses, and fallback contracts.
+    core_speech = strip_swift_comments(
+        (ROOT / "Sources/OpenfallCore/SpeechSegmenter.swift").read_text(encoding="utf-8")
+    )
+    check(
+        all(token in core_speech for token in [
+            "struct SpeechPauseProfile",
+            "struct SpeechPartialConfig",
+            "struct SpeechPartialDisplay",
+            "struct SpeechStableClause",
+            "struct SpeechFinalUpdate",
+            "enum SpeechClauseSafety",
+            "enum SpeechClauseSafetyClassifier",
+            "struct SpeechIncrementalTracker",
+            "func ingestPartial(",
+            "func ingestFinal(",
+            "func absorbHistory(",
+        ]),
+        "SpeechSegmenter.swift exposes pause profiles, bounded partials, safety classification, and incremental tracker",
+    )
+    check(
+        all(token in mic_code for token in [
+            "var partialDisplay: SpeechPartialDisplay?",
+            "var onPartialDisplay: ((SpeechPartialDisplay) -> Void)?",
+            "var onPartialOutcome: ((SpeechPartialOutcome) -> Void)?",
+            "var onStableClause: ((SpeechStableClause) -> Void)?",
+            "var onFinalOutcome: ((SpeechFinalOutcome) -> Void)?",
+            "var pauseProfile: SpeechPauseProfile?",
+            "var partialConfig = SpeechPartialConfig()",
+            "SpeechIncrementalTracker",
+            "transcribePartial(",
+            "pendingPartial",
+            "partialTasksToDrain",
+        ]),
+        "MicListener.swift wires bounded rolling partial transcription, tracker callbacks, and configurable pauses",
+    )
+    check(
+        all(token in local_speech_code for token in [
+            "SpeechFallbackPolicy",
+            "usedFallback",
+            "fallbackFromModelID",
+            "func transcribePartial(",
+            "fallbackCandidates(",
+        ]),
+        "LocalSpeech.swift implements Whisper/Parakeet fallback and partial transcription API",
+    )
+    docs_voice = (ROOT / "docs/v005-voice.md").read_text(encoding="utf-8")
+    check(
+        all(token in docs_voice for token in [
+            "MicListener",
+            "VoiceSession",
+            "onPartialOutcome",
+            "onStableClause",
+            "applyPartialOutcome",
+            "applyStableClauses",
+            "applyFinalOutcome",
+            "SpeechFallbackPolicy",
+            "SpeechPauseProfile",
+        ]),
+        "docs/v005-voice.md documents precise UI wiring and voice contracts",
+    )
+    check(
+        "onFinalOutcome" in voice_code
+        and "onStableClause" in voice_code
+        and "SpeechIncrementalTracker" in voice_code
+        and "onReviewRequired" in voice_code,
+        "VoiceSession.swift classifies, dedups, and exposes final/stable clause callbacks",
     )
 
     check("struct SpeechSettingsSection" in view and "struct SpeechModelPicker" in view, "SpeechSettingsView exports settings section and compact picker")

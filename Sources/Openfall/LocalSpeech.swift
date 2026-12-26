@@ -224,6 +224,67 @@ struct SpeechTranscript: Equatable, Sendable {
   let totalElapsedMs: UInt64?
   let isUncertain: Bool
   let uncertaintyReasons: [String]
+  /// True when the preferred model failed and another installed engine/product transcribed instead.
+  let usedFallback: Bool
+  /// The preferred model ID that failed before fallback succeeded, when `usedFallback` is true.
+  let fallbackFromModelID: String?
+
+  init(
+    text: String,
+    modelID: String,
+    requestedLanguage: String,
+    detectedLanguage: String?,
+    workerElapsedMs: UInt64?,
+    totalElapsedMs: UInt64?,
+    isUncertain: Bool,
+    uncertaintyReasons: [String],
+    usedFallback: Bool = false,
+    fallbackFromModelID: String? = nil
+  ) {
+    self.text = text
+    self.modelID = modelID
+    self.requestedLanguage = requestedLanguage
+    self.detectedLanguage = detectedLanguage
+    self.workerElapsedMs = workerElapsedMs
+    self.totalElapsedMs = totalElapsedMs
+    self.isUncertain = isUncertain
+    self.uncertaintyReasons = uncertaintyReasons
+    self.usedFallback = usedFallback
+    self.fallbackFromModelID = fallbackFromModelID
+  }
+
+  func markingFallback(from preferredModelID: String) -> SpeechTranscript {
+    SpeechTranscript(
+      text: text,
+      modelID: modelID,
+      requestedLanguage: requestedLanguage,
+      detectedLanguage: detectedLanguage,
+      workerElapsedMs: workerElapsedMs,
+      totalElapsedMs: totalElapsedMs,
+      isUncertain: isUncertain,
+      uncertaintyReasons: uncertaintyReasons,
+      usedFallback: true,
+      fallbackFromModelID: preferredModelID
+    )
+  }
+}
+
+/// Decides which local transcription errors justify trying an alternate installed engine/model.
+/// Concurrency, cancellation, sandbox isolation, and genuine no-speech results never fan out.
+enum SpeechFallbackPolicy {
+  static func shouldFallback(after error: Error) -> Bool {
+    if error is CancellationError { return false }
+    guard let speechError = error as? SpeechError else { return false }
+    switch speechError {
+    case .runtimeUnavailable, .modelUnavailable, .workerUnavailable, .helperUnavailable,
+      .failed, .invalidResponse, .timedOut, .launchFailed, .outputLimitExceeded:
+      return true
+    case .sandboxUnavailable, .busy, .noSpeech, .cancelled, .recordingTooLong,
+      .unreadableRecording, .unsupportedRecordingFormat, .downloadFailed,
+      .downloadNotAllowed, .modelAlreadyAvailable, .invalidModel:
+      return false
+    }
+  }
 }
 
 enum SpeechReadiness: Equatable, Sendable {
@@ -3054,6 +3115,43 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     modelID overrideModelID: String? = nil,
     timeout: Duration = .seconds(180)
   ) async throws -> SpeechTranscript {
+    try await transcribeInternal(
+      wavURL,
+      language: overrideLanguage,
+      modelID: overrideModelID,
+      timeout: timeout,
+      marksTranscribing: true,
+      allowFallback: true
+    )
+  }
+
+  /// Transcribes a bounded rolling partial snapshot without taking the user-visible final
+  /// `isTranscribing` flag. Uses the same model selection, fallback policy, sandbox, and cleanup as
+  /// final transcription; callers serialize partial work with final work and drop stale revisions.
+  func transcribePartial(
+    _ wavURL: URL,
+    language overrideLanguage: String? = nil,
+    modelID overrideModelID: String? = nil,
+    timeout: Duration = .seconds(20)
+  ) async throws -> SpeechTranscript {
+    try await transcribeInternal(
+      wavURL,
+      language: overrideLanguage,
+      modelID: overrideModelID,
+      timeout: timeout,
+      marksTranscribing: false,
+      allowFallback: true
+    )
+  }
+
+  private func transcribeInternal(
+    _ wavURL: URL,
+    language overrideLanguage: String?,
+    modelID overrideModelID: String?,
+    timeout: Duration,
+    marksTranscribing: Bool,
+    allowFallback: Bool
+  ) async throws -> SpeechTranscript {
     if let runtimeProblem = runtimePaths.validate(requireSandbox: requireSandbox) {
       readiness = runtimeProblem
       throw error(for: runtimeProblem)
@@ -3066,26 +3164,98 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       }
     }
     let chosenID = overrideModelID ?? resolvedActiveModelID()
-    guard let modelID = chosenID else {
+    guard let preferredModelID = chosenID else {
       reconcileSelectionAndReadiness()
       throw error(for: readiness)
     }
+    if overrideModelID == nil, !compatibleInstalledModels.contains(where: { $0.id == preferredModelID }) {
+      readiness = .selectedModelMissing(preferredModelID)
+      throw error(for: readiness)
+    }
+    if marksTranscribing {
+      guard !isTranscribing else {
+        throw SpeechError.busy
+      }
+      isTranscribing = true
+    } else if isTranscribing {
+      throw SpeechError.busy
+    }
+    defer {
+      if marksTranscribing { isTranscribing = false }
+    }
 
+    let lang = AfterquillTranscriber.sanitizeLanguage(overrideLanguage ?? language)
+    var candidates: [String] = [preferredModelID]
+    if allowFallback {
+      candidates += fallbackCandidates(
+        excluding: preferredModelID,
+        preferredEngine: installedModels.first(where: { $0.id == preferredModelID })?.engine
+          ?? discoveredByID[preferredModelID]?.engine
+      )
+    }
+
+    var firstError: Error?
+    for (index, candidateID) in candidates.enumerated() {
+      if Task.isCancelled { throw CancellationError() }
+      do {
+        let transcript = try await runTranscriptionAttempt(
+          wavURL: wavURL,
+          modelID: candidateID,
+          language: lang,
+          timeout: timeout,
+          marksTranscribing: marksTranscribing
+        )
+        if index == 0 { return transcript }
+        return transcript.markingFallback(from: preferredModelID)
+      } catch {
+        if index == 0 { firstError = error }
+        guard allowFallback, index + 1 < candidates.count,
+          SpeechFallbackPolicy.shouldFallback(after: error)
+        else {
+          if index == 0 { throw error }
+          throw firstError ?? error
+        }
+      }
+    }
+    throw firstError ?? SpeechError.failed("No local speech model could transcribe the recording.")
+  }
+
+  /// Orders fallback candidates: alternate engine (Whisper ↔ Parakeet) first, then same-engine
+  /// remaining models, deduplicated against the preferred model.
+  private func fallbackCandidates(
+    excluding preferredID: String,
+    preferredEngine: SpeechEngineKind?
+  ) -> [String] {
+    let compatible = compatibleInstalledModels.filter { $0.id != preferredID }
+    let alternate: [SpeechModelDescriptor]
+    let sameEngine: [SpeechModelDescriptor]
+    if let preferredEngine {
+      alternate = compatible.filter { $0.engine != preferredEngine }
+      sameEngine = compatible.filter { $0.engine == preferredEngine }
+    } else {
+      alternate = compatible
+      sameEngine = []
+    }
+    var seen = Set<String>([preferredID])
+    return (alternate + sameEngine).compactMap { model in
+      seen.insert(model.id).inserted ? model.id : nil
+    }
+  }
+
+  private func runTranscriptionAttempt(
+    wavURL: URL,
+    modelID: String,
+    language: String,
+    timeout: Duration,
+    marksTranscribing: Bool
+  ) async throws -> SpeechTranscript {
     if let descriptor = installedModels.first(where: { $0.id == modelID }), !descriptor.runtimeAvailable {
       throw SpeechError.runtimeUnavailable(
         descriptor.unavailableReason
           ?? "The required standalone speech runtime for “\(descriptor.displayName)” isn’t bundled in this Windwake build."
       )
     }
-    if overrideModelID == nil, !compatibleInstalledModels.contains(where: { $0.id == modelID }) {
-      readiness = .selectedModelMissing(modelID)
-      throw SpeechError.modelUnavailable(modelID)
-    }
-    guard !isTranscribing else {
-      throw SpeechError.busy
-    }
 
-    let lang = AfterquillTranscriber.sanitizeLanguage(overrideLanguage ?? language)
     let resolvedDiscovered = discoveredByID[modelID]
       ?? (!managedModelIDs.contains(modelID) ? curatedMatchToDiscovered[modelID] : nil)
     let folderID = resolvedDiscovered?.folderAuthorizationID
@@ -3128,7 +3298,6 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     }
 
     let store = folderStore
-    isTranscribing = true
     let task = Task.detached(priority: .userInitiated) {
       if let folderID {
         guard let folderURL = store.resolveAccessURL(folderID: folderID) else {
@@ -3136,16 +3305,17 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
         }
         let needsAccess = folderURL.windwakeStartSecurityScope()
         defer { if needsAccess { folderURL.windwakeStopSecurityScope() } }
-        return try await runner.transcribe(wavURL: wavURL, modelID: modelID, language: lang, timeout: timeout)
+        return try await runner.transcribe(
+          wavURL: wavURL, modelID: modelID, language: language, timeout: timeout)
       }
-      return try await runner.transcribe(wavURL: wavURL, modelID: modelID, language: lang, timeout: timeout)
+      return try await runner.transcribe(
+        wavURL: wavURL, modelID: modelID, language: language, timeout: timeout)
     }
-    activeTranscriptionTask = task
+    if marksTranscribing { activeTranscriptionTask = task }
     defer {
-      if activeTranscriptionTask == task {
+      if marksTranscribing, activeTranscriptionTask == task {
         activeTranscriptionTask = nil
       }
-      isTranscribing = false
     }
     return try await withTaskCancellationHandler {
       try await task.value
