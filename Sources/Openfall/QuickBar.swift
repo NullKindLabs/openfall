@@ -45,6 +45,9 @@ import SwiftUI
     ((_ instruction: String, _ id: UUID, _ source: PendingBusyInstruction.Source) -> String?)?
   /// Optional override advertising live steering availability; defaults to a wired steering hook.
   @ObservationIgnored var isSteeringSupported: (() -> Bool)?
+  /// Integration hook (v0.0.5 voice): optional handlers for local pause/resume controls.
+  @ObservationIgnored var pauseAgent: ((_ id: UUID) -> String?)?
+  @ObservationIgnored var resumeAgent: ((_ id: UUID) -> String?)?
   /// Integration hook (v0.0.5 voice): optional handler for explicitly verified safe clauses.
   /// Returns `true` when executed. Partial drafts never invoke this handler.
   @ObservationIgnored var safeClauseHandler: ((_ text: String, _ id: UUID) -> Bool)?
@@ -121,7 +124,6 @@ import SwiftUI
   @ObservationIgnored private var runStartedAt: ContinuousClock.Instant?
   @ObservationIgnored private var pendingSTTMs: Int?
   @ObservationIgnored private var lastStartDelayMs: Int?
-  @ObservationIgnored private var redirectBaselineApplied: Int?
   @ObservationIgnored private var stopHooksHandledByCaller = false
   private struct HandledSafeClause {
     let id: UUID
@@ -136,6 +138,27 @@ import SwiftUI
   @ObservationIgnored private var handledSafeClauses: [HandledSafeClause] = []
   @ObservationIgnored private var activePartialUtteranceID: UUID?
   @ObservationIgnored private var pendingFinalTextDecision: FinalTextDecision?
+  /// Finalized fragments from busy and idle speech accumulate in one bounded, deduplicated turn.
+  @ObservationIgnored private var voiceTurnBuffer = VoiceTurnBuffer()
+  /// Reconciles spoken names with spelled confirmations before a turn is routed.
+  @ObservationIgnored private var spokenNameReconciler = SpokenNameReconciler()
+  @ObservationIgnored private var pendingVoiceTurnID: UUID?
+  @ObservationIgnored private var voiceDraftText: String?
+  @ObservationIgnored private var pendingSpellingTurnText: String?
+  @ObservationIgnored private var pendingSpellingTurnID: UUID?
+  @ObservationIgnored private var pendingSpellingIsUncertain = false
+  @ObservationIgnored private var pendingFinalUtteranceID: UUID?
+  @ObservationIgnored private var pendingFinalOriginClauseID: UUID?
+  @ObservationIgnored private var pendingFinalIsUncertain = false
+  @ObservationIgnored private var pendingFinalEmittedClauseIDs: [UUID] = []
+  /// Stable IDs of recent stable clauses and final turns (bounded) prevent duplicate deliveries
+  /// from minting fresh IDs or re-running local controls.
+  @ObservationIgnored private var stableClauseTextByID: [UUID: String] = [:]
+  @ObservationIgnored private var stableClauseIDOrder: [UUID] = []
+  @ObservationIgnored private var recentFinalTurnIDs: [String: (id: UUID, at: ContinuousClock.Instant)] = [:]
+  @ObservationIgnored private var recentFinalTurnOrder: [String] = []
+  @ObservationIgnored private var executedLocalVoiceIDs: Set<UUID> = []
+  @ObservationIgnored private var executedLocalVoiceOrder: [UUID] = []
   /// Stable clause IDs already offered to the display/execution path (bounded).
   @ObservationIgnored private var seenStableClauseIDs: Set<UUID> = []
   @ObservationIgnored private var seenStableClauseOrder: [UUID] = []
@@ -273,6 +296,22 @@ import SwiftUI
 
   var isVisualConsentPending: Bool {
     task?.pendingVisualConsentID != nil
+  }
+
+  /// Live host/prompt state used to gate spoken directives on both stable and final paths.
+  private var voiceDirectiveHostState: VoiceDirectiveHostState {
+    let snapshot = agentSessionSnapshot?()
+    let visual = isVisualConsentPending || snapshot?.pendingVisualConsentID != nil
+    let confirming = isConfirming || snapshot?.pendingConfirmationID != nil
+    let asking =
+      snapshot?.pendingQuestionID != nil || (isAsking && !visual) || hasQuestion
+    return VoiceDirectiveHostState(
+      isTaskActive: isTaskActive || snapshot?.phase.isActive == true,
+      isPaused: snapshot?.isPaused == true,
+      isConfirming: confirming,
+      isAsking: asking,
+      isVisualConsentPending: visual
+    )
   }
 
   var canSteer: Bool {
@@ -419,6 +458,61 @@ import SwiftUI
     open(docked: isHomeShown && NSApp.isActive && AppDelegate.window?.isKeyWindow == true)
   }
 
+  private func resetVoiceTurnState() {
+    voiceTurnBuffer.reset()
+    spokenNameReconciler.reset()
+    pendingVoiceTurnID = nil
+    pendingSpellingTurnText = nil
+    pendingSpellingTurnID = nil
+    pendingSpellingIsUncertain = false
+    pendingFinalUtteranceID = nil
+    pendingFinalOriginClauseID = nil
+    pendingFinalIsUncertain = false
+    pendingFinalEmittedClauseIDs.removeAll()
+    voiceDraftText = nil
+  }
+
+  private func clearActiveVoiceTurn() {
+    voiceTurnBuffer.stop()
+    spokenNameReconciler.reset()
+    pendingVoiceTurnID = nil
+    pendingSpellingTurnText = nil
+    pendingSpellingTurnID = nil
+    pendingSpellingIsUncertain = false
+    pendingFinalUtteranceID = nil
+    pendingFinalOriginClauseID = nil
+    pendingFinalIsUncertain = false
+    pendingFinalEmittedClauseIDs.removeAll()
+    clearVoiceDraft()
+  }
+
+  private func clearVoiceDraft() {
+    if let draft = voiceDraftText, text == draft {
+      text = ""
+    }
+    voiceDraftText = nil
+  }
+
+  private func setVoiceDraft(_ value: String) {
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    if !text.isEmpty, text != voiceDraftText { return }
+    text = trimmed
+    voiceDraftText = trimmed
+    wasSpoken = false
+  }
+
+  private func consumePendingFinalMetadata() -> (UUID?, UUID?, Bool) {
+    let utteranceID = pendingFinalUtteranceID
+    let originClauseID = pendingFinalOriginClauseID
+    let uncertain = pendingFinalIsUncertain
+    pendingFinalUtteranceID = nil
+    pendingFinalOriginClauseID = nil
+    pendingFinalIsUncertain = false
+    pendingFinalEmittedClauseIDs.removeAll()
+    return (utteranceID, originClauseID, uncertain)
+  }
+
   private func resetVoiceUtteranceTracking() {
     handledSafeClauseIDs.removeAll()
     handledSafeClauses.removeAll()
@@ -428,6 +522,9 @@ import SwiftUI
     earlyCandidateClauseID = nil
     earlyDispatchedActionKeys.removeAll()
     earlyActionNoticeToken = nil
+    stableClauseTextByID.removeAll()
+    stableClauseIDOrder.removeAll()
+    resetVoiceTurnState()
   }
 
   /// `docked` uses the main window instead of the floating bar, for as long as it is in front.
@@ -466,6 +563,9 @@ import SwiftUI
     isDocked = false
     isDismissedWhileActive = isTaskActive
     partialTranscript = nil
+    clearVoiceDraft()
+    activeRedirect = nil
+    busyNotice = ""
     resetVoiceUtteranceTracking()
     mic.forget()
     updateMic()
@@ -484,11 +584,18 @@ import SwiftUI
   /// Explicitly stops the active task and wired cancellation/capture hooks.
   /// Never hides the bar if it is currently open so the cancelled outcome stays visible.
   func stopActiveTask(reason: String = "Stopped by user.") {
+    let previousNotice = busyNotice
     pauseStart()
     isDismissedWhileActive = false
     activeRedirect = nil
-    redirectBaselineApplied = nil
     partialTranscript = nil
+    clearVoiceDraft()
+    pendingFinalTextDecision = nil
+    resetVoiceUtteranceTracking()
+    busyNotice = ""
+    if !previousNotice.isEmpty, message == previousNotice {
+      message = ""
+    }
     stopHooksHandledByCaller = true
     defer { stopHooksHandledByCaller = false }
     if let task, task.state.isActive {
@@ -534,10 +641,10 @@ import SwiftUI
     text = ""
     lastRequest = ""
     partialTranscript = nil
+    clearVoiceDraft()
     resetVoiceUtteranceTracking()
     busyNotice = ""
     activeRedirect = nil
-    redirectBaselineApplied = nil
     pendingBusyInstructions.removeAll()
     performance = nil
     runStartedAt = nil
@@ -574,6 +681,7 @@ import SwiftUI
 
   private func drop(_ message: String) {
     pauseStart()
+    clearActiveVoiceTurn()
     text = ""
     partialTranscript = nil
     lastStartDelayMs = nil
@@ -808,12 +916,14 @@ import SwiftUI
 
   private func endListening() {
     isListening = false
+    clearActiveVoiceTurn()
     mic.forget()
     updateMic()
   }
 
   /// Ready for the next request.
   private func listenAgain() {
+    clearActiveVoiceTurn()
     mic.forget()
     if isOpen, wantsVoice, isVoiceReady { isListening = true } else if !isVoiceReady { isListening = false }
     updateMic()
@@ -826,6 +936,7 @@ import SwiftUI
     switch state {
     case .idle:
       activeRedirect = nil
+      busyNotice = ""
       isDismissedWhileActive = false
     case .thinking:
       message = workingMessage
@@ -834,6 +945,7 @@ import SwiftUI
       message = workingMessage
     case .confirming:
       recordFirstFeedbackIfNeeded()
+      busyNotice = ""
       message = "Needs your approval"
       if isDismissedWhileActive {
         isOpen = true
@@ -842,6 +954,7 @@ import SwiftUI
       }
     case .asking(let question):
       recordFirstFeedbackIfNeeded()
+      busyNotice = ""
       hasQuestion = (task?.pendingVisualConsentID == nil)
       message = question
       if isDismissedWhileActive {
@@ -851,12 +964,14 @@ import SwiftUI
       }
     case .finished:
       activeRedirect = nil
+      busyNotice = ""
       isDismissedWhileActive = false
       if !isOpen { endVisualSession?("Task finished.") }
       finalizePerformance(outcomeLabel: "done", active: false)
       message = "Done. What next?"
     case .stopped(let reason):
       activeRedirect = nil
+      busyNotice = ""
       isDismissedWhileActive = false
       let safe = FailureDiagnostics.sanitize(reason, maxLength: 260)
       endVisualSession?(safe)
@@ -877,6 +992,15 @@ import SwiftUI
     // Words said for one thing never count for the next.
     if !state.isActive { observationStatus = "" }
     if hasQuestion != hadQuestion || !state.isActive { mic.forget() }
+    let ownsPrompt: Bool = {
+      switch state {
+      case .confirming, .asking: return true
+      default: return false
+      }
+    }()
+    if !state.isActive || ownsPrompt || hasQuestion != hadQuestion {
+      clearActiveVoiceTurn()
+    }
     updateMic()
     if state == .idle, !isOpen { hidePanel() }
   }
@@ -961,6 +1085,7 @@ import SwiftUI
   /// Inactive foreground input may dispatch only the utterance's first complete safe local action.
   func applyStableClauses(_ clauses: [SpeechStableClause]) {
     for clause in clauses {
+      rememberStableClause(clause)
       guard !handledSafeClauseIDs.contains(clause.id) else { continue }
       guard markStableClauseSeen(clause.id) else { continue }
       if !clause.isFinal, earlyActionEvaluatedUtteranceID != clause.utteranceID {
@@ -969,17 +1094,72 @@ import SwiftUI
       }
       guard !clause.isRetracted, !clause.isCorrection else { continue }
       guard clause.isSafeToAct, case .safe = clause.safety else { continue }
-      let safety: VoiceClauseSafety = clause.isFinal ? .finalTranscript : .safeClause
-      let allowExecution: Bool
+
       if clause.isFinal {
-        allowExecution = false
-      } else if isTaskActive {
-        allowExecution = true
-      } else {
-        allowExecution = earlyCandidateClauseID == clause.id && acceptsVoiceSafeClauses
+        // Final clauses stay display-only; the authoritative final transcript routes through heard.
+        updatePartialTranscript(
+          clause.text, id: clause.id, safety: .finalTranscript, allowExecution: false)
+        continue
       }
-      updatePartialTranscript(
-        clause.text, id: clause.id, safety: safety, allowExecution: allowExecution)
+
+      let decision = VoiceDirectiveIntent.resolve(
+        clause.text,
+        id: clause.id,
+        source: .voice,
+        pathway: .stableClause,
+        host: voiceDirectiveHostState
+      )
+
+      switch decision.intent {
+      case .local(let command):
+        guard isIntentionalVoiceInput else { continue }
+        if executeLocalVoiceControl(command, id: clause.id, text: clause.text) {
+          handledSafeClauseIDs.insert(clause.id)
+          if !handledSafeClauses.contains(where: { $0.id == clause.id }) {
+            handledSafeClauses.append(HandledSafeClause(
+              id: clause.id, text: clause.text, appendedToAgent: false))
+          }
+        }
+      case .hold(let reason):
+        updatePartialTranscript(
+          clause.text, id: clause.id, safety: .partialOnly, allowExecution: false)
+        message = reason.message
+      case .blocked(let reason):
+        updatePartialTranscript(
+          clause.text, id: clause.id, safety: .partialOnly, allowExecution: false)
+        message = reason.message
+      case .appendClause:
+        if isTaskActive {
+          updatePartialTranscript(
+            clause.text, id: clause.id, safety: .safeClause,
+            allowExecution: acceptsVoiceSafeClauses)
+        } else {
+          let eligible = earlyCandidateClauseID == clause.id && acceptsVoiceSafeClauses
+            && Self.isCompleteExplicitlySafeClause(clause.text)
+          updatePartialTranscript(
+            clause.text, id: clause.id, safety: .safeClause, allowExecution: false)
+          if eligible, earlyDispatchSafeLocalAction(text: clause.text, id: clause.id) {
+            handledSafeClauseIDs.insert(clause.id)
+            if !handledSafeClauses.contains(where: { $0.id == clause.id }) {
+              handledSafeClauses.append(HandledSafeClause(
+                id: clause.id, text: clause.text, appendedToAgent: false))
+            }
+            if message.isEmpty || message == "Running safe step…" {
+              message = "Running safe step…"
+            }
+          }
+        }
+      case .correction:
+        if isTaskActive {
+          updatePartialTranscript(
+            clause.text, id: clause.id, safety: .safeClause,
+            allowExecution: acceptsVoiceSafeClauses)
+        } else {
+          updatePartialTranscript(
+            clause.text, id: clause.id, safety: .partialOnly, allowExecution: false)
+          message = "Review the correction before running. Earlier actions may have completed."
+        }
+      }
     }
   }
 
@@ -1020,6 +1200,14 @@ import SwiftUI
       if handledAny, message == "Running safe step…" { message = workingMessage }
       return
     }
+    pendingFinalUtteranceID = final.utteranceID
+    pendingFinalIsUncertain = final.isUncertain
+    pendingFinalEmittedClauseIDs = final.emittedClauseIDs
+    pendingFinalOriginClauseID = originClauseID(
+      for: final.text,
+      emitted: final.emittedClauseIDs,
+      finalClauses: outcome.stableClauses
+    )
     if !handledAny {
       if final.isRetracted {
         pendingFinalTextDecision = .suppress(message: "Cancelled. What next?")
@@ -1087,6 +1275,39 @@ import SwiftUI
       seenStableClauseIDs.remove(seenStableClauseOrder.removeFirst())
     }
     return true
+  }
+
+  private func rememberStableClause(_ clause: SpeechStableClause) {
+    guard stableClauseTextByID[clause.id] == nil else { return }
+    stableClauseTextByID[clause.id] = clause.text
+    stableClauseIDOrder.append(clause.id)
+    if stableClauseIDOrder.count > 64 {
+      stableClauseTextByID.removeValue(forKey: stableClauseIDOrder.removeFirst())
+    }
+  }
+
+  private func originClauseID(
+    for finalText: String,
+    emitted: [UUID],
+    finalClauses: [SpeechStableClause]
+  ) -> UUID? {
+    let words = Self.normalizedVoiceWords(finalText)
+    guard !words.isEmpty else { return nil }
+    func matches(_ text: String) -> Bool {
+      let clauseWords = Self.normalizedVoiceWords(text)
+      guard !clauseWords.isEmpty, words.count >= clauseWords.count else { return false }
+      return Array(words.prefix(clauseWords.count)) == clauseWords
+    }
+    for clause in finalClauses where matches(clause.text) {
+      return clause.id
+    }
+    for id in emitted {
+      if let text = stableClauseTextByID[id], matches(text) { return id }
+    }
+    for id in stableClauseIDOrder where emitted.contains(id) {
+      if let text = stableClauseTextByID[id], matches(text) { return id }
+    }
+    return nil
   }
 
   private func claimSafeClauseExecution(_ id: UUID) -> Bool {
@@ -1342,6 +1563,8 @@ import SwiftUI
 
   /// Everything said since the request began, as text.
   func heard(_ rawSpoken: String) {
+    let (finalUtteranceID, capturedOriginClauseID, finalIsUncertain) = consumePendingFinalMetadata()
+    var originClauseID = capturedOriginClauseID
     var spoken = rawSpoken
     if let decision = pendingFinalTextDecision {
       pendingFinalTextDecision = nil
@@ -1349,12 +1572,18 @@ import SwiftUI
       case .suppress(let notice):
         if let notice, !notice.isEmpty {
           message = notice
+          if notice.hasPrefix("Cancelled") || notice.hasPrefix("Check what I heard")
+            || notice.hasPrefix("Review") || notice.hasPrefix("Heard a revision")
+          {
+            clearActiveVoiceTurn()
+          }
         } else if message == "Running safe step…" {
           message = workingMessage
         }
         return
       case .replace(let replacement):
         earlyActionNoticeToken = nil
+        if replacement != spoken { originClauseID = nil }
         spoken = replacement
       }
     }
@@ -1367,14 +1596,34 @@ import SwiftUI
     }
     if isTaskActive {
       let candidate = command ?? spoken
-      if intake.receive(candidate, id: UUID(), isFinal: true, busy: true) == .stop {
-        stopActiveTask(reason: "Stopped by voice.")
-      } else if isAnswering, isAnswer(spoken) {
-        answerAgent?(spoken)
-      } else {
-        // Never silently drop spoken instructions while a task is running.
-        _ = submitBusyInstruction(candidate, source: .voice)
+      let immediateIntent = VoiceDirectiveIntent.classify(candidate, isFinal: true)
+      if case .local(.stop) = immediateIntent {
+        let stopID: UUID
+        if let pending = pendingVoiceTurnID ?? pendingSpellingTurnID {
+          stopID = pending
+        } else {
+          stopID =
+            originClauseID ?? finalUtteranceID ?? recentFinalTurnID(for: candidate) ?? UUID()
+          rememberFinalTurnID(stopID, for: candidate)
+        }
+        let hadPending = !voiceTurnBuffer.isEmpty || pendingSpellingTurnText != nil
+        clearVoiceDraft()
+        _ = executeLocalVoiceControl(
+          .stop, id: stopID, text: candidate, hadPendingTurn: hadPending)
+        return
       }
+      if isAnswering, isAnswer(spoken) {
+        clearActiveVoiceTurn()
+        answerAgent?(spoken)
+        return
+      }
+      processFinalSpoken(
+        candidate,
+        utteranceID: finalUtteranceID,
+        originClauseID: originClauseID,
+        isUncertain: finalIsUncertain,
+        busy: true
+      )
       return
     }
     var words = spoken
@@ -1388,31 +1637,435 @@ import SwiftUI
       open()
       wasSummoned = false
     }
-    let hadRequest = !text.isEmpty
+    guard !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    processFinalSpoken(
+      words,
+      utteranceID: finalUtteranceID,
+      originClauseID: originClauseID,
+      isUncertain: finalIsUncertain,
+      busy: false
+    )
+  }
+
+  private static let recentFinalIDWindowSeconds: Double = 12
+
+  private static func normalizedFinalKey(_ text: String) -> String {
+    normalizedVoiceWords(text).joined(separator: " ")
+  }
+
+  private func recentFinalTurnID(for text: String) -> UUID? {
+    let key = Self.normalizedFinalKey(text)
+    guard !key.isEmpty, let entry = recentFinalTurnIDs[key] else { return nil }
+    let elapsed = (ContinuousClock.now - entry.at) / .seconds(1)
+    guard elapsed >= 0, elapsed <= Self.recentFinalIDWindowSeconds else { return nil }
+    return entry.id
+  }
+
+  private func rememberFinalTurnID(_ id: UUID, for text: String) {
+    let key = Self.normalizedFinalKey(text)
+    guard !key.isEmpty else { return }
+    recentFinalTurnIDs[key] = (id: id, at: ContinuousClock.now)
+    if let index = recentFinalTurnOrder.firstIndex(of: key) {
+      recentFinalTurnOrder.remove(at: index)
+    }
+    recentFinalTurnOrder.append(key)
+    while recentFinalTurnOrder.count > 64 {
+      let removed = recentFinalTurnOrder.removeFirst()
+      recentFinalTurnIDs.removeValue(forKey: removed)
+    }
+  }
+
+  private func reconcileVoiceNames(_ rawText: String) -> SpokenNameOutcome {
+    spokenNameReconciler.reset()
+    return spokenNameReconciler.ingest(rawText)
+  }
+
+  private static func mergePendingSpellingFragment(previous: String, next: String) -> String {
+    let prior = previous.trimmingCharacters(in: .whitespacesAndNewlines)
+    let incoming = next.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !prior.isEmpty else { return incoming }
+    guard !incoming.isEmpty else { return prior }
+    let priorWords = normalizedVoiceWords(prior)
+    let incomingWords = normalizedVoiceWords(incoming)
+    guard !priorWords.isEmpty, !incomingWords.isEmpty else { return prior + " " + incoming }
+    if incomingWords.starts(with: priorWords) { return incoming }
+    let limit = min(priorWords.count, incomingWords.count)
+    var overlap = 0
+    for count in stride(from: limit, through: 1, by: -1) {
+      if Array(priorWords.suffix(count)) == Array(incomingWords.prefix(count)) {
+        if count >= 2 || (incomingWords.first?.count ?? 0) >= 4 {
+          overlap = count
+          break
+        }
+      }
+    }
+    guard overlap > 0 else { return prior + " " + incoming }
+    var tail = dropLeadingVoiceWords(overlap, from: incoming)
+    while let first = tail.first, first == "-" || first == "–" || first == "—" || first == "," {
+      tail.removeFirst()
+    }
+    return tail.isEmpty ? prior : prior + " " + tail
+  }
+
+  private func executeLocalVoiceControl(
+    _ command: VoiceLocalCommand,
+    id: UUID,
+    text: String,
+    hadPendingTurn: Bool = false
+  ) -> Bool {
+    guard !executedLocalVoiceIDs.contains(id) else { return true }
+    switch command {
+    case .stop:
+      if isTaskActive {
+        clearVoiceDraft()
+        stopActiveTask(reason: "Stopped by voice.")
+      } else {
+        clearActiveVoiceTurn()
+        let notice =
+          hadPendingTurn && SpokenRequest.isTakenBack(text)
+          ? "Cancelled. What next?"
+          : "Nothing is running. Press Esc or Dismiss to hide the bar."
+        drop(notice)
+      }
+    case .dismiss:
+      clearVoiceDraft()
+      dismiss()
+    case .pause, .resume:
+      guard isTaskActive else {
+        message = "Nothing is running."
+        rememberExecutedLocalVoice(id)
+        return true
+      }
+      let hook = command == .pause ? pauseAgent : resumeAgent
+      let failure: String?
+      if let hook {
+        failure = hook(id)
+      } else if let steerAgentWithSource {
+        failure = steerAgentWithSource(command.rawValue, id, .voice)
+      } else if let safeClauseHandler {
+        failure = safeClauseHandler(command.rawValue, id)
+          ? nil : "Local voice control is unavailable."
+      } else {
+        failure = "Local voice control is unavailable."
+      }
+      if let failure {
+        message = FailureDiagnostics.sanitize(failure, maxLength: 180)
+        return false
+      }
+      clearVoiceDraft()
+      message = command == .pause ? "Paused." : "Resumed."
+    }
+    rememberExecutedLocalVoice(id)
+    return true
+  }
+
+  private func rememberExecutedLocalVoice(_ id: UUID) {
+    guard executedLocalVoiceIDs.insert(id).inserted else { return }
+    executedLocalVoiceOrder.append(id)
+    if executedLocalVoiceOrder.count > 256 {
+      executedLocalVoiceIDs.remove(executedLocalVoiceOrder.removeFirst())
+    }
+  }
+
+  private func processFinalSpoken(
+    _ rawText: String,
+    utteranceID: UUID?,
+    originClauseID: UUID?,
+    isUncertain: Bool,
+    busy: Bool
+  ) {
+    let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      if !busy { heardNothing() }
+      return
+    }
+    if !busy {
+      pauseStart()
+      wasSpoken = false
+    }
+
+    // A standalone exact local command or take-back interrupts any pending draft/turn immediately.
+    let directIntent = VoiceDirectiveIntent.classify(trimmed, isFinal: true)
+    var directCommand: VoiceLocalCommand?
+    if case .local(let command) = directIntent {
+      directCommand = command
+    } else if SpokenRequest.isTakenBack(trimmed) {
+      directCommand = .stop
+    }
+    if let command = directCommand {
+      let hadPending =
+        !voiceTurnBuffer.isEmpty || pendingSpellingTurnText != nil || voiceDraftText != nil
+      let localID: UUID
+      if let pending = pendingVoiceTurnID ?? pendingSpellingTurnID {
+        localID = pending
+      } else {
+        localID =
+          originClauseID ?? utteranceID ?? recentFinalTurnID(for: trimmed) ?? UUID()
+        rememberFinalTurnID(localID, for: trimmed)
+      }
+      clearActiveVoiceTurn()
+      _ = executeLocalVoiceControl(
+        command, id: localID, text: trimmed, hadPendingTurn: hadPending)
+      return
+    }
+
+    let hadActiveBefore = !voiceTurnBuffer.isEmpty || pendingSpellingTurnText != nil
+    var ingestText = trimmed
+    var ingestUncertain = isUncertain
+    let turnID: UUID
+    if let pending = pendingSpellingTurnID ?? pendingVoiceTurnID {
+      turnID = pending
+    } else {
+      turnID = originClauseID ?? utteranceID ?? recentFinalTurnID(for: trimmed) ?? UUID()
+      rememberFinalTurnID(turnID, for: trimmed)
+      pendingVoiceTurnID = turnID
+    }
+
+    if let pendingRaw = pendingSpellingTurnText {
+      let combined = Self.mergePendingSpellingFragment(previous: pendingRaw, next: trimmed)
+      let nameCheck = reconcileVoiceNames(combined)
+      if case .incomplete = nameCheck.status {
+        let promptDecision = VoiceDirectiveIntent.resolve(
+          nameCheck.text,
+          id: turnID,
+          source: .voice,
+          pathway: .finalTranscript,
+          host: voiceDirectiveHostState
+        )
+        if case .hold(let reason) = promptDecision.intent,
+          reason == .confirmationPending || reason == .questionPending
+            || reason == .visualConsentPending
+        {
+          pendingSpellingTurnText = nil
+          pendingSpellingTurnID = nil
+          pendingSpellingIsUncertain = false
+          pendingVoiceTurnID = nil
+          clearVoiceDraft()
+          message = reason.message
+          return
+        }
+        pendingSpellingTurnText = combined
+        pendingSpellingTurnID = turnID
+        pendingSpellingIsUncertain = pendingSpellingIsUncertain || isUncertain
+        pendingVoiceTurnID = nil
+        setVoiceDraft(nameCheck.text)
+        message = VoiceDirectiveHoldReason.incomplete.message
+        return
+      }
+      ingestText = combined
+      ingestUncertain = pendingSpellingIsUncertain || isUncertain
+      pendingSpellingTurnText = nil
+      pendingSpellingTurnID = nil
+      pendingSpellingIsUncertain = false
+      pendingVoiceTurnID = turnID
+      voiceTurnBuffer = VoiceTurnBuffer()
+    }
+
+    let outcome = voiceTurnBuffer.ingestFinal(
+      ingestText, isUncertain: ingestUncertain, busy: busy)
+
+    switch outcome.action {
+    case .none:
+      pendingVoiceTurnID = nil
+      if outcome.duplicateSuppressed {
+        if !busy, isOpen { message = "That was already handled." }
+      } else if !busy {
+        heardNothing()
+      }
+    case .stopped:
+      pendingVoiceTurnID = nil
+      clearVoiceDraft()
+      _ = executeLocalVoiceControl(
+        .stop, id: turnID, text: trimmed, hadPendingTurn: hadActiveBefore)
+    case .wait:
+      guard let turn = outcome.turn else { return }
+      let nameOutcome = reconcileVoiceNames(turn.text)
+      let decision = VoiceDirectiveIntent.resolve(
+        nameOutcome.text,
+        id: turnID,
+        source: .voice,
+        pathway: .finalTranscript,
+        host: voiceDirectiveHostState
+      )
+      switch decision.intent {
+      case .local(let command):
+        clearActiveVoiceTurn()
+        _ = executeLocalVoiceControl(
+          command, id: decision.id, text: nameOutcome.text, hadPendingTurn: true)
+      case .blocked(let reason):
+        clearActiveVoiceTurn()
+        message = reason.message
+      case .hold(let reason):
+        let promptPending =
+          reason == .confirmationPending || reason == .questionPending
+          || reason == .visualConsentPending
+        if promptPending {
+          clearActiveVoiceTurn()
+          setVoiceDraft(nameOutcome.text)
+          message = reason.message
+        } else {
+          setVoiceDraft(nameOutcome.text)
+          message =
+            outcome.requiresReview || nameOutcome.requiresReview
+            ? "Check what I heard before running."
+            : reason.message
+        }
+      case .appendClause, .correction:
+        setVoiceDraft(nameOutcome.text)
+        message =
+          outcome.requiresReview || nameOutcome.requiresReview
+          ? "Check what I heard before running."
+          : "Go on, I’m listening…"
+      }
+    case .dispatch, .review:
+      let rawTurn = outcome.turn?.text ?? ingestText
+      let nameOutcome = reconcileVoiceNames(rawTurn)
+      if case .incomplete = nameOutcome.status {
+        let promptDecision = VoiceDirectiveIntent.resolve(
+          nameOutcome.text,
+          id: turnID,
+          source: .voice,
+          pathway: .finalTranscript,
+          host: voiceDirectiveHostState
+        )
+        if case .hold(let reason) = promptDecision.intent,
+          reason == .confirmationPending || reason == .questionPending
+            || reason == .visualConsentPending
+        {
+          pendingVoiceTurnID = nil
+          pendingSpellingTurnID = nil
+          pendingSpellingTurnText = nil
+          pendingSpellingIsUncertain = false
+          clearVoiceDraft()
+          message = reason.message
+          return
+        }
+        let spellingUncertain: Bool
+        if case .uncertain = outcome.safety {
+          spellingUncertain = true
+        } else {
+          spellingUncertain = false
+        }
+        pendingSpellingTurnText = rawTurn
+        pendingSpellingTurnID = turnID
+        pendingSpellingIsUncertain = ingestUncertain || spellingUncertain
+        pendingVoiceTurnID = nil
+        setVoiceDraft(nameOutcome.text)
+        message = VoiceDirectiveHoldReason.incomplete.message
+        return
+      }
+      let resolved = nameOutcome.text
+      let reviewRequired =
+        outcome.action == .review || outcome.requiresReview || nameOutcome.requiresReview
+      let decision = VoiceDirectiveIntent.resolve(
+        resolved,
+        id: turnID,
+        source: .voice,
+        pathway: .finalTranscript,
+        host: voiceDirectiveHostState
+      )
+      pendingVoiceTurnID = nil
+      pendingSpellingTurnID = nil
+      pendingSpellingTurnText = nil
+      pendingSpellingIsUncertain = false
+
+      switch decision.intent {
+      case .local(let command):
+        let hadPending = hadActiveBefore || voiceDraftText != nil
+        clearVoiceDraft()
+        _ = executeLocalVoiceControl(
+          command, id: decision.id, text: resolved, hadPendingTurn: hadPending)
+      case .blocked(let reason):
+        clearVoiceDraft()
+        message = reason.message
+        if !busy { mic.forget() }
+      case .hold(let reason):
+        let promptPending =
+          reason == .confirmationPending || reason == .questionPending
+          || reason == .visualConsentPending
+        if reason == .empty {
+          clearVoiceDraft()
+          message = reason.message
+        } else if promptPending {
+          clearVoiceDraft()
+          message = reason.message
+        } else {
+          setVoiceDraft(nameOutcome.text)
+          message = reviewRequired ? "Check what I heard before running." : reason.message
+          if reviewRequired { mic.forget() }
+        }
+      case .appendClause, .correction:
+        if reviewRequired {
+          setVoiceDraft(nameOutcome.text)
+          message = "Check what I heard before running."
+          mic.forget()
+          return
+        }
+        if busy {
+          let disposition = submitBusyInstruction(
+            resolved, source: .voice, id: decision.id)
+          switch disposition {
+          case .steered, .queued, .stopRequested:
+            clearVoiceDraft()
+          case .approvalBlocked(let reason):
+            if Self.isHeldOrBlockedVoiceMessage(reason) {
+              setVoiceDraft(resolved)
+            }
+          case .queueFull, .ignoredEmpty:
+            break
+          }
+        } else {
+          routeIdleFinalSpeech(
+            resolved,
+            id: decision.id,
+            isContinuation: outcome.fragmentCount > 1 || voiceDraftText != nil
+          )
+        }
+      }
+    }
+  }
+
+  private func routeIdleFinalSpeech(
+    _ resolved: String,
+    id: UUID,
+    isContinuation: Bool
+  ) {
+    var words = resolved
     pauseStart()
-    if hadRequest, SpokenRequest.isTakenBack(words) { return drop("Cancelled. What next?") }
-    guard !words.isEmpty else { return }
-    if !hadRequest, let last = opened, last.at.duration(to: .now) < .seconds(8),
+    if !isContinuation, let last = opened, last.at.duration(to: .now) < .seconds(8),
       let whole = SpokenRequest.joined(words, to: last.request)
     {
       words = whole
     }
+    let hadRequest = !text.isEmpty && voiceDraftText == nil
+    if hadRequest, SpokenRequest.isTakenBack(words) {
+      clearVoiceDraft()
+      return drop("Cancelled. What next?")
+    }
     let state = SpokenRequest.judge(words)
-    guard state != .nothing else { return heardNothing() }
-    switch intake.receive(words, id: UUID(), isFinal: true, busy: false) {
-    case .stop: drop("Nothing is running. Press Esc or Dismiss to hide the bar.")
+    guard state != .nothing else {
+      clearVoiceDraft()
+      return heardNothing()
+    }
+    switch intake.receive(words, id: id, isFinal: true, busy: false) {
+    case .stop:
+      clearVoiceDraft()
+      drop("Nothing is running. Press Esc or Dismiss to hide the bar.")
     case .blocked(let reason):
+      clearVoiceDraft()
       message = reason
       mic.forget()
     case .preview, .draft:
       if Self.requiresVoiceReview(words) {
         // Risky/uncertain final speech is reviewed as a draft and never auto-started.
         text = words
+        voiceDraftText = words
         message = "Check what I heard before running."
         mic.forget()
         return
       }
       text = words
+      voiceDraftText = words
       message = state == .unfinished ? "Go on, I’m listening…" : ""
       if state != .unfinished {
         let routeMs = Self.durationMilliseconds(route(words).delay(isPatient: isPatient))
@@ -1423,7 +2076,8 @@ import SwiftUI
         )
         beginStart(after: .milliseconds(delayMs))
       }
-    case .ignore: break
+    case .ignore:
+      break
     }
   }
 
@@ -1431,14 +2085,16 @@ import SwiftUI
   @discardableResult
   func submitBusyInstruction(
     _ raw: String,
-    source: PendingBusyInstruction.Source = .typed
+    source: PendingBusyInstruction.Source = .typed,
+    id: UUID? = nil
   ) -> BusyInstructionDisposition {
     let disposition = BusyInstructionRouter.route(
       raw,
       source: source,
       isConfirming: isConfirming,
       canSteer: canSteer,
-      currentQueueCount: pendingBusyInstructions.count
+      currentQueueCount: pendingBusyInstructions.count,
+      id: id ?? UUID()
     )
     switch disposition {
     case .ignoredEmpty:
@@ -1451,7 +2107,6 @@ import SwiftUI
       message = reason
       return .approvalBlocked(reason)
     case .steered(let item):
-      let baseline = agentSessionSnapshot?()?.appliedDirectiveCount
       let steer: (() -> String?)?
       if let steerAgentWithSource {
         steer = { steerAgentWithSource(item.text, item.id, source) }
@@ -1464,8 +2119,13 @@ import SwiftUI
         return queueBusyInstruction(item, notice: "Live redirect unavailable — saved below: “\(item.previewText)”")
       }
       if let error = steer() {
-        var failed = item
         let safe = FailureDiagnostics.sanitize(error, maxLength: 180)
+        if source == .voice, Self.isHeldOrBlockedVoiceMessage(safe) {
+          busyNotice = safe
+          message = safe
+          return .approvalBlocked(safe)
+        }
+        var failed = item
         failed.status = .redirectFailed(safe)
         failed.reason = "Could not redirect live — kept here so nothing is lost."
         guard appendPendingInstruction(failed) else {
@@ -1479,12 +2139,9 @@ import SwiftUI
         return .queued(failed)
       }
       activeRedirect = item
-      redirectBaselineApplied = baseline
       busyNotice = "Redirecting: “\(item.previewText)”"
       message = busyNotice
-      if let baseline, let snapshot = agentSessionSnapshot?(),
-        snapshot.appliedDirectiveCount > baseline
-      {
+      if let snapshot = agentSessionSnapshot?(), snapshot.hasAppliedDirective(item.id) {
         markRedirectApplied(id: item.id)
       }
       return .steered(item)
@@ -1498,6 +2155,23 @@ import SwiftUI
       message = reason
       return .queueFull(reason)
     }
+  }
+
+  private static func isHeldOrBlockedVoiceMessage(_ message: String) -> Bool {
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    if trimmed == VoiceDirectiveBlockReason.approval.message
+      || trimmed == VoiceDirectiveBlockReason.unsafeInput.message
+    {
+      return true
+    }
+    return [
+      "Didn’t catch a request. Still listening.",
+      "Still listening — finish the instruction.",
+      "Use Allow once or Don’t allow above. Voice cannot replace a pending approval.",
+      "Answer the question above; voice will not replace a pending question.",
+      "Visual sharing needs an explicit choice above. Voice cannot approve or bypass it.",
+    ].contains(trimmed)
   }
 
   private func queueBusyInstruction(
@@ -1525,8 +2199,7 @@ import SwiftUI
   /// Applies session snapshot updates so accepted redirects leave the pending state once drained.
   func observeAgentSession(_ snapshot: AgentSessionSnapshot) {
     guard let redirect = activeRedirect, redirect.status == .sendingRedirect,
-      let baseline = redirectBaselineApplied,
-      snapshot.appliedDirectiveCount > baseline
+      snapshot.hasAppliedDirective(redirect.id)
     else { return }
     markRedirectApplied(id: redirect.id)
   }
@@ -1534,7 +2207,6 @@ import SwiftUI
   func markRedirectApplied(id: UUID) {
     guard activeRedirect?.id == id else { return }
     activeRedirect = nil
-    redirectBaselineApplied = nil
     busyNotice = "Redirect applied."
     message = busyNotice
   }
@@ -1545,7 +2217,6 @@ import SwiftUI
     current.status = .redirectFailed(safe)
     current.reason = "Redirect failed — kept here so nothing is lost."
     activeRedirect = nil
-    redirectBaselineApplied = nil
     if appendPendingInstruction(current) {
       busyNotice = "Redirect failed: \(safe). Saved below."
     } else {

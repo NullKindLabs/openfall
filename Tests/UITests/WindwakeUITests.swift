@@ -221,6 +221,302 @@ import Foundation
     check(quickBar.contains("let resolvedSafety = safety == .safeClause && (isConfirming || isAsking || safeClauseHandler == nil)"),
       "QuickBar blocks safe-clause routing during confirmation/question or without handler")
 
+    // PR6: buffered busy/idle voice turns, spoken-name reconciliation, directive routing, exact IDs.
+    for token in [
+      "private var voiceTurnBuffer = VoiceTurnBuffer()",
+      "voiceTurnBuffer.ingestFinal(",
+      "private var spokenNameReconciler = SpokenNameReconciler()",
+      "spokenNameReconciler.ingest(",
+      "case .wait:",
+      "case .dispatch, .review:",
+      "case .stopped:",
+      "pendingVoiceTurnID",
+      "pendingSpellingTurnText",
+      "mergePendingSpellingFragment",
+      "case .incomplete = nameOutcome.status",
+      "nameOutcome.requiresReview",
+      "clearActiveVoiceTurn",
+      "resetVoiceTurnState",
+      "consumePendingFinalMetadata()",
+      "originClauseID(",
+      "recentFinalTurnID(for:",
+      "pathway: .stableClause",
+      "pathway: .finalTranscript",
+      "voiceDirectiveHostState",
+      "snapshot?.pendingConfirmationID != nil",
+      "snapshot?.pendingQuestionID != nil",
+      "snapshot?.pendingVisualConsentID != nil",
+      "isPaused: snapshot?.isPaused == true",
+      "executeLocalVoiceControl(",
+      "pauseAgent",
+      "resumeAgent",
+      "stopActiveTask(reason: \"Stopped by voice.\")",
+      "dismiss()",
+      "snapshot.hasAppliedDirective(item.id)",
+      "snapshot.hasAppliedDirective(redirect.id)",
+      "case .local(let command):",
+      "case .hold(let reason):",
+      "case .blocked(let reason):",
+      "case .appendClause, .correction:",
+      "VoiceDirectiveIntent.classify(candidate, isFinal: true)",
+      "SpokenRequest.isTakenBack(trimmed)",
+      "source: .voice, id: decision.id",
+      "intake.receive(words, id: id, isFinal: true, busy: false)",
+    ] {
+      check(quickBar.contains(token), "QuickBar PR6 uses \(token)")
+    }
+    let resolveCount = quickBar.components(separatedBy: "VoiceDirectiveIntent.resolve(").count - 1
+    check(resolveCount >= 4, "QuickBar resolves directives across stable, wait, final, and prompt paths")
+    let finalPathwayCount = quickBar.components(separatedBy: "pathway: .finalTranscript").count - 1
+    check(finalPathwayCount >= 3, "QuickBar classifies final transcripts with the final pathway")
+    check(quickBar.components(separatedBy: "host: voiceDirectiveHostState").count - 1 >= 4,
+      "QuickBar passes live host prompt state on every voice directive resolution")
+    check(!quickBar.contains("appliedDirectiveCount"),
+      "QuickBar never infers redirect success from applied directive counts")
+    check(!quickBar.contains("redirectBaselineApplied"),
+      "QuickBar removed the redirect count baseline")
+    check(quickBar.components(separatedBy: "hasAppliedDirective(").count == 3,
+      "QuickBar matches the exact applied directive ID in both redirect checks")
+
+    if let start = quickBar.range(of: "func applyStableClauses(_ clauses: [SpeechStableClause])"),
+      let end = quickBar.range(
+        of: "func applyPartialOutcome", range: start.upperBound..<quickBar.endIndex)
+    {
+      let stable = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(stable.contains("pathway: .stableClause") && stable.contains("host: voiceDirectiveHostState"),
+        "stable clauses resolve with the stable pathway and live host state")
+      let earlyCount = stable.components(
+        separatedBy: "earlyDispatchSafeLocalAction(text: clause.text, id: clause.id)").count - 1
+      check(earlyCount == 1, "stable early local dispatch runs once")
+      if let appendRange = stable.range(of: "case .appendClause:"),
+        let correctionRange = stable.range(
+          of: "case .correction:", range: appendRange.upperBound..<stable.endIndex),
+        let earlyRange = stable.range(
+          of: "earlyDispatchSafeLocalAction(text: clause.text, id: clause.id)")
+      {
+        check(appendRange.lowerBound < earlyRange.lowerBound
+          && earlyRange.lowerBound < correctionRange.lowerBound,
+          "early local dispatch applies only to complete appendClause actions, never corrections")
+      } else {
+        check(false, "stable appendClause/correction branches stay inspectable")
+      }
+      check(stable.contains("case .hold(let reason):") && stable.contains("case .blocked(let reason):")
+        && stable.contains("safety: .partialOnly, allowExecution: false"),
+        "held, blocked, and pending-prompt stable clauses stay display-only")
+      check(stable.contains("guard isIntentionalVoiceInput else { continue }"),
+        "stable local controls still require intentional foreground speech")
+      if let localRange = stable.range(of: "case .local(let command):"),
+        let holdRange = stable.range(
+          of: "case .hold(let reason):", range: localRange.upperBound..<stable.endIndex)
+      {
+        let localBlock = String(stable[localRange.lowerBound..<holdRange.lowerBound])
+        check(localBlock.contains("executeLocalVoiceControl(")
+          && !localBlock.contains("earlyDispatchSafeLocalAction"),
+          "stable local commands execute once through the local control path")
+      } else {
+        check(false, "stable local command branch stays inspectable")
+      }
+      if let finalStart = stable.range(of: "if clause.isFinal {"),
+        let finalEnd = stable.range(of: "continue", range: finalStart.upperBound..<stable.endIndex)
+      {
+        let finalBlock = String(stable[finalStart.lowerBound..<finalEnd.upperBound])
+        check(finalBlock.contains("allowExecution: false")
+          && !finalBlock.contains("executeLocalVoiceControl")
+          && !finalBlock.contains("earlyDispatchSafeLocalAction"),
+          "final stable clauses stay display-only and never execute early")
+      } else {
+        check(false, "final stable clause display-only branch stays inspectable")
+      }
+    } else {
+      check(false, "QuickBar applies classified stable clauses")
+    }
+
+    if let start = quickBar.range(of: "private func processFinalSpoken("),
+      let end = quickBar.range(
+        of: "private func routeIdleFinalSpeech", range: start.upperBound..<quickBar.endIndex)
+    {
+      let finalPath = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(finalPath.components(separatedBy: "voiceTurnBuffer.ingestFinal(").count == 2,
+        "final speech ingests one fragment at a time into the bounded turn buffer")
+      check(finalPath.components(separatedBy: "submitBusyInstruction(").count == 2,
+        "only a completed executable turn can submit one busy instruction/failure card")
+      check(finalPath.contains("let hadActiveBefore = !voiceTurnBuffer.isEmpty || pendingSpellingTurnText != nil")
+        && finalPath.contains("ingestText, isUncertain: ingestUncertain, busy: busy")
+        && finalPath.contains("case .wait:")
+        && finalPath.contains("case .dispatch, .review:"),
+        "split 'Search for.' then 'Devansh.' while busy waits for the second fragment, then routes one completed turn")
+      check(finalPath.contains("submitBusyInstruction(\n            resolved, source: .voice, id: decision.id)"),
+        "busy final routing preserves the stable directive ID")
+      if let dispatchRange = finalPath.range(of: "case .dispatch, .review:"),
+        let nameRange = finalPath.range(
+          of: "let nameOutcome = reconcileVoiceNames(rawTurn)",
+          range: dispatchRange.upperBound..<finalPath.endIndex),
+        let resolveRange = finalPath.range(
+          of: "VoiceDirectiveIntent.resolve(",
+          range: dispatchRange.upperBound..<finalPath.endIndex),
+        let submitRange = finalPath.range(
+          of: "submitBusyInstruction(",
+          range: dispatchRange.upperBound..<finalPath.endIndex)
+      {
+        check(nameRange.lowerBound < resolveRange.lowerBound
+          && resolveRange.lowerBound < submitRange.lowerBound,
+          "final turns reconcile spoken names, classify with live host state, then route")
+      } else {
+        check(false, "final dispatch branch order stays inspectable")
+      }
+      if let waitStart = finalPath.range(of: "case .wait:"),
+        let waitEnd = finalPath.range(
+          of: "case .dispatch, .review:", range: waitStart.upperBound..<finalPath.endIndex)
+      {
+        let waitBlock = String(finalPath[waitStart.lowerBound..<waitEnd.lowerBound])
+        check(!waitBlock.contains("submitBusyInstruction")
+          && !waitBlock.contains("queueBusyInstruction")
+          && !waitBlock.contains("appendPendingInstruction")
+          && !waitBlock.contains("busyNotice"),
+          "waiting fragments never queue cards or failed redirects")
+        check(waitBlock.contains("setVoiceDraft(nameOutcome.text)"),
+          "waiting fragments evolve one draft without repeating the prefix")
+        check(waitBlock.contains("reason == .confirmationPending")
+          && waitBlock.contains("reason == .questionPending")
+          && waitBlock.contains("reason == .visualConsentPending"),
+          "waiting speech surfaces pending-prompt hold state")
+      } else {
+        check(false, "final wait branch stays inspectable")
+      }
+      if let incompletesStart = finalPath.range(of: "if case .incomplete = nameOutcome.status {"),
+        let incompleteEnd = finalPath.range(
+          of: "pendingSpellingTurnText = rawTurn",
+          range: incompletesStart.upperBound..<finalPath.endIndex)
+      {
+        let spellingBlock = String(finalPath[incompletesStart.lowerBound..<incompleteEnd.lowerBound])
+        check(spellingBlock.contains("promptDecision")
+          && spellingBlock.contains("reason == .confirmationPending"),
+          "incomplete spelling defers to pending prompt hold state")
+      } else {
+        check(false, "incomplete spelling deferral stays inspectable")
+      }
+      check(finalPath.contains("pendingSpellingTurnText = rawTurn")
+        && finalPath.contains("setVoiceDraft(nameOutcome.text)"),
+        "incomplete or conflicting spelling remains a held draft instead of acting prematurely")
+      check(finalPath.contains("if reviewRequired {") && finalPath.contains("message = \"Check what I heard before running.\""),
+        "risky, uncertain, truncated, or conflicting speech is reviewed before routing")
+      if let blockedStart = finalPath.range(of: "case .blocked(let reason):"),
+        let holdStart = finalPath.range(
+          of: "case .hold(let reason):", range: blockedStart.upperBound..<finalPath.endIndex)
+      {
+        let blockedBlock = String(finalPath[blockedStart.lowerBound..<holdStart.lowerBound])
+        check(blockedBlock.contains("message = reason.message")
+          && !blockedBlock.contains("submitBusyInstruction")
+          && !blockedBlock.contains("busyNotice"),
+          "blocked spoken text shows its message without dispatching or queuing")
+      } else {
+        check(false, "blocked final branch stays inspectable")
+      }
+    } else {
+      check(false, "QuickBar keeps the final speech turn pipeline inspectable")
+    }
+
+    if let start = quickBar.range(of: "private func executeLocalVoiceControl("),
+      let end = quickBar.range(
+        of: "private func rememberExecutedLocalVoice", range: start.upperBound..<quickBar.endIndex)
+    {
+      let localBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(!localBlock.contains("submitBusyInstruction")
+        && !localBlock.contains("appendPendingInstruction")
+        && !localBlock.contains("busyNotice"),
+        "local stop/pause/resume/dismiss never create queued cards or Redirecting notices")
+      check(localBlock.contains("stopActiveTask(reason: \"Stopped by voice.\")")
+        && localBlock.contains("dismiss()")
+        && localBlock.contains("pauseAgent")
+        && localBlock.contains("resumeAgent"),
+        "local controls call stop/dismiss directly and pause/resume via handler")
+    } else {
+      check(false, "QuickBar local voice control handler stays inspectable")
+    }
+
+    if let start = quickBar.range(of: "func heard(_ rawSpoken: String)"),
+      let end = quickBar.range(
+        of: "private static let recentFinalIDWindowSeconds", range: start.upperBound..<quickBar.endIndex)
+    {
+      let heardBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      if let stopRange = heardBlock.range(of: "case .local(.stop) = immediateIntent"),
+        let answerRange = heardBlock.range(of: "if isAnswering, isAnswer(spoken)"),
+        let processRange = heardBlock.range(
+          of: "processFinalSpoken(", range: answerRange.upperBound..<heardBlock.endIndex)
+      {
+        let stopBlock = String(heardBlock[stopRange.lowerBound..<answerRange.lowerBound])
+        check(stopBlock.contains("executeLocalVoiceControl(") && stopBlock.contains(".stop"),
+          "immediate stop executes the local control directly")
+        check(stopRange.lowerBound < answerRange.lowerBound
+          && answerRange.lowerBound < processRange.lowerBound,
+          "immediate stop and question answers stay ahead of the spoken directive router")
+      } else {
+        check(false, "busy heard stop/answer ordering stays inspectable")
+      }
+      check(heardBlock.contains("busy: true") && heardBlock.contains("busy: false"),
+        "heard routes both busy and idle final speech through the buffered turn pipeline")
+    } else {
+      check(false, "QuickBar heard path stays inspectable")
+    }
+
+    if let start = quickBar.range(of: "func submitBusyInstruction("),
+      let end = quickBar.range(
+        of: "private func queueBusyInstruction", range: start.upperBound..<quickBar.endIndex)
+    {
+      let submitBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(submitBlock.contains("failed.status = .redirectFailed(safe)")
+        && submitBlock.contains("Could not redirect live — kept here so nothing is lost."),
+        "real steer failures surface one retained actionable card")
+      check(submitBlock.contains("snapshot.hasAppliedDirective(item.id)")
+        && submitBlock.contains("markRedirectApplied(id: item.id)")
+        && !submitBlock.contains("appliedDirectiveCount"),
+        "accepted redirects only mark success when the exact directive ID is applied")
+    } else {
+      check(false, "QuickBar submitBusyInstruction stays inspectable")
+    }
+    if let start = quickBar.range(of: "func observeAgentSession("),
+      let end = quickBar.range(
+        of: "func markRedirectApplied", range: start.upperBound..<quickBar.endIndex)
+    {
+      let observeBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(observeBlock.contains("snapshot.hasAppliedDirective(redirect.id)")
+        && !observeBlock.contains("appliedDirectiveCount"),
+        "unrelated directives cannot mark an active redirect as applied")
+    } else {
+      check(false, "QuickBar observeAgentSession stays inspectable")
+    }
+
+    if let start = quickBar.range(of: "private func resetVoiceTurnState()"),
+      let end = quickBar.range(
+        of: "private func clearActiveVoiceTurn()", range: start.upperBound..<quickBar.endIndex)
+    {
+      let resetBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(resetBlock.contains("voiceTurnBuffer.reset()")
+        && resetBlock.contains("spokenNameReconciler.reset()")
+        && resetBlock.contains("pendingSpellingTurnText = nil")
+        && resetBlock.contains("voiceDraftText = nil"),
+        "reset clears accumulated voice turn, spelling, and draft state together")
+    } else {
+      check(false, "QuickBar voice turn reset stays inspectable")
+    }
+    for (name, next) in [
+      ("func dismiss()", "func stopActiveTask"),
+      ("func stopActiveTask", "func stopListeningOrDraft"),
+    ] {
+      if let start = quickBar.range(of: name),
+        let end = quickBar.range(of: next, range: start.upperBound..<quickBar.endIndex)
+      {
+        let block = String(quickBar[start.lowerBound..<end.lowerBound])
+        check(block.contains("clearVoiceDraft()")
+          && block.contains("resetVoiceUtteranceTracking()")
+          && block.contains("activeRedirect = nil")
+          && block.contains("busyNotice = \"\""),
+          "\(name) clears stale voice turn, draft, redirect, and notice state")
+      } else {
+        check(false, "QuickBar \(name) stays inspectable")
+      }
+    }
+
     // StatusPresentation: no old persistent copy; interaction/timing/router/performance contracts present.
     let status = stripComments(source("Sources/Openfall/StatusPresentation.swift"))
     for token in [
