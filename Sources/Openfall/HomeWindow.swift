@@ -129,7 +129,7 @@ struct HomeWindow: View {
 
       Spacer(minLength: 6)
 
-      StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: !isNarrow)
+      StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: !isNarrow && phase.source.displaysInBadge)
 
       Button {
         appearance.cycle()
@@ -179,7 +179,11 @@ struct HomeWindow: View {
             if model.capture.pendingPreviewFrame != nil {
               model.capture.showsConsentSheet = true
             }
-          }
+          },
+          origin: { model.lastRunOrigin },
+          speechStatusLabel: { model.speechStatusSummary.footerLabel },
+          onOpenAISettings: { model.openSettings(page: .ai) },
+          onOpenAccessibilitySettings: { model.allowControl() }
         )
         .padding(.horizontal, isNarrow ? 18 : 30)
         .padding(.top, isShort ? 10 : 18)
@@ -189,7 +193,7 @@ struct HomeWindow: View {
         Group {
           if phase.showsProgressLine {
             let grace: Duration? = {
-              if case .preparing(let g) = phase { return g }
+              if case .preparing(let g, _) = phase { return g }
               return nil
             }()
             AirflowProgressLine(grace: grace, height: 3)
@@ -250,7 +254,7 @@ struct HomeWindow: View {
   private var actionRow: some View {
     HStack(spacing: 10) {
       let hasDraft = bar.isOpen && !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      if bar.isListening || hasDraft || bar.isStarting {
+      if bar.isActivelyListening || bar.isStartingMicrophone || hasDraft || bar.isStarting {
         Button("Cancel") { bar.escape() }
           .buttonStyle(WordButton())
           .accessibilityHint("Cancels the draft or stops listening.")
@@ -271,18 +275,37 @@ struct HomeWindow: View {
         MicButton(bar: bar, size: 38) {
           if !bar.isOpen {
             bar.open(docked: true)
-          } else if bar.isListening {
+          } else if bar.isActivelyListening || bar.isStartingMicrophone {
             bar.silence()
           } else {
             bar.listen()
           }
         }
+        if bar.isOpen, let action = bar.hintResolution.suggestedAction,
+          let handler = homeRecoveryHandler(for: action)
+        {
+          Button(action.title, action: handler)
+            .buttonStyle(WordButton())
+            .accessibilityLabel(action.title)
+        }
       }
     }
   }
 
+  private func homeRecoveryHandler(for action: RecoveryAction) -> (() -> Void)? {
+    switch action {
+    case .retry: nil
+    case .openAISettings: { model.openSettings(page: .ai) }
+    case .openAccessibilitySettings: { model.allowControl() }
+    case .openVoiceSettings: { model.openSettings(page: .voice) }
+    case .openMicrophoneSettings: { model.allowMicrophone() }
+    }
+  }
+
   private var hintText: String {
-    if bar.isOpen, bar.isListening || !bar.message.hasPrefix("Done") { return bar.hint }
+    if bar.isOpen, bar.isActivelyListening || bar.isStartingMicrophone || !bar.message.hasPrefix("Done") {
+      return bar.hint
+    }
     if !model.providers.hasActiveCredential {
       return "Local commands like “Open Notes” work without an AI provider. Press Return to run."
     }
@@ -397,14 +420,19 @@ struct HomeWindow: View {
     switch item {
     case .key: "Optional for local commands. Needed only for multi-step tasks with an AI provider."
     case .control: "Lets Windwake read and operate controls in apps you grant."
-    case .microphone: "Requested only when you enable voice input."
-    case .speech: "On-device speech engine not found. Typing works without it; review status in Voice settings."
+    case .microphone:
+      model.microphoneStatus.isBlocked
+        ? "Microphone access is blocked. Allow Windwake in System Settings to use voice input."
+        : "Requested only when you enable voice input."
+    case .speech:
+      model.speechStatusSummary.setupDetail
     }
   }
 
   private func setupButtonTitle(for item: AppModel.Missing) -> String {
     switch item {
     case .speech: "Voice settings"
+    case .microphone: model.microphoneStatus.isBlocked ? "Open Settings" : "Allow"
     default: item.button
     }
   }
@@ -497,8 +525,7 @@ struct HomeWindow: View {
   // MARK: Footer
 
   private func footer(isNarrow: Bool) -> some View {
-    let speech = model.speech
-    let speechText = speech.selectedModel?.displayName ?? (speech.isReady ? "On-device" : "Not set up")
+    let speechSummary = model.speechStatusSummary
     return HStack(spacing: 10) {
       ModelPickerPopoverButton(providers: model.providers, isTaskRunning: task.state.isActive)
 
@@ -508,13 +535,13 @@ struct HomeWindow: View {
         model.settingsPage = .voice
         openSettings()
       } label: {
-        Label("Speech · \(speechText)", systemImage: "waveform")
+        Label(speechSummary.footerLabel, systemImage: speechSummary.isReady ? "waveform" : "waveform.slash")
           .font(Look.ours(11.5, .medium))
-          .foregroundStyle(speech.isReady ? Look.ink : Look.quiet)
+          .foregroundStyle(speechSummary.isReady ? Look.ink : Look.quiet)
           .lineLimit(1)
       }
       .buttonStyle(.plain)
-      .help("Open local speech settings")
+      .help(speechSummary.setupDetail)
 
       if !isNarrow {
         Text("·").foregroundStyle(Look.quiet.opacity(0.45))
@@ -558,6 +585,8 @@ private struct HistoryRow: View {
     HistoryStatus.from(outcome: item.outcome, result: item.result)
   }
 
+  private var statusLabel: String { status.label(origin: item.origin) }
+
   var body: some View {
     HStack(alignment: .top, spacing: 12) {
       Image(systemName: status.symbol)
@@ -573,7 +602,7 @@ private struct HistoryRow: View {
           .foregroundStyle(Look.ink)
           .lineLimit(isOpen ? nil : 2)
         HStack(spacing: 6) {
-          Text(status.label)
+          Text(statusLabel)
             .font(Look.ours(11, .semibold))
             .foregroundStyle(status.color)
           Text(item.date, style: .time)
@@ -612,7 +641,7 @@ private struct HistoryRow: View {
       }.disabled(item.result.isEmpty)
     }
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(status.label): \(item.request). \(item.result)")
+    .accessibilityLabel("\(statusLabel): \(item.request). \(item.result)")
     .accessibilityAction(named: status.isRetryProminent ? "Retry" : "Run again") {
       if canRun { runAgain() }
     }

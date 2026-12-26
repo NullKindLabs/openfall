@@ -161,6 +161,7 @@ struct SymbolButton: ButtonStyle {
 }
 
 /// The microphone control. Isolated in its own view so mic amplitude redraws only this button.
+/// Reflects real speech readiness, microphone permission, startup, and live capture honestly.
 struct MicButton: View {
   let bar: QuickBar
   var size: CGFloat = 36
@@ -169,25 +170,73 @@ struct MicButton: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var isHovered = false
 
-  private var isOn: Bool { bar.isOpen && bar.isListening }
+  private var isLive: Bool { bar.isActivelyListening }
+  private var isStartingMic: Bool { bar.isStartingMicrophone }
+  private var isUnavailable: Bool { !bar.isVoiceReady && !isStartingMic }
+  private var summary: SpeechStatusSummary { bar.speechStatusSummary }
+
+  private var iconName: String {
+    if isLive { return "waveform" }
+    if isStartingMic { return "mic" }
+    if isUnavailable { return "mic.slash" }
+    return "mic.fill"
+  }
+
+  private var foreground: Color {
+    if isLive { return Look.onFalls }
+    if isUnavailable { return isHovered ? Look.ink : Look.quiet }
+    return Look.falls
+  }
+
+  private var backgroundFill: Color {
+    if isLive { return Look.falls }
+    if isUnavailable { return Look.fill.opacity(isHovered ? 1.6 : 1.0) }
+    return Look.falls.opacity(isHovered ? 0.20 : 0.13)
+  }
+
+  private var strokeColor: Color {
+    if isLive { return Color.white.opacity(0.28) }
+    if isUnavailable { return Look.line }
+    return Look.falls.opacity(0.28)
+  }
+
+  private var helpText: String {
+    if isLive { return "Stop listening (microphone live)" }
+    if isStartingMic { return "Starting microphone on this Mac…" }
+    return summary.micTooltip
+  }
+
+  private var accessibilityLabelText: String {
+    if isLive { return "Stop listening" }
+    if isStartingMic { return "Starting microphone" }
+    return summary.micAccessibilityLabel
+  }
+
+  private var accessibilityValueText: String {
+    if isLive { return "Microphone live" }
+    if isStartingMic { return "Starting" }
+    return summary.micAccessibilityValue
+  }
+
+  private var accessibilityHintText: String {
+    if isLive { return "Stops capturing audio on this Mac." }
+    if isStartingMic { return "Waiting for microphone startup on this Mac." }
+    return summary.micAccessibilityHint
+  }
 
   var body: some View {
     Button(action: action) {
-      Image(systemName: isOn ? "waveform" : "mic.fill")
+      Image(systemName: iconName)
         .font(Look.ours(size * 0.40, .semibold))
         .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-        .foregroundStyle(isOn ? Look.onFalls : Look.falls)
+        .foregroundStyle(foreground)
         .frame(width: size, height: size)
-        .background(
-          isOn ? Look.falls : Look.falls.opacity(isHovered ? 0.20 : 0.13),
-          in: Circle())
+        .background(backgroundFill, in: Circle())
         .overlay {
-          Circle().strokeBorder(
-            isOn ? Color.white.opacity(0.28) : Look.falls.opacity(0.28),
-            lineWidth: 0.9)
+          Circle().strokeBorder(strokeColor, lineWidth: 0.9)
         }
         .background {
-          if isOn && !reduceMotion {
+          if isLive && !reduceMotion {
             Circle()
               .fill(Look.falls.opacity(0.26))
               .scaleEffect(1 + CGFloat(min(1, max(0, bar.mic.level))) * 0.46)
@@ -198,9 +247,9 @@ struct MicButton: View {
     }
     .buttonStyle(.plain)
     .onHover { isHovered = $0 }
-    .accessibilityLabel(isOn ? "Stop listening" : "Listen")
-    .accessibilityHint(isOn ? "Stops capturing audio on this Mac." : "Starts capturing speech locally on this Mac.")
-    .accessibilityValue(isOn ? "Microphone live" : "Off")
-    .help(isOn ? "Stop listening (microphone live)" : "Listen on this Mac")
+    .accessibilityLabel(accessibilityLabelText)
+    .accessibilityHint(accessibilityHintText)
+    .accessibilityValue(accessibilityValueText)
+    .help(helpText)
   }
 }

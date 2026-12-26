@@ -2,14 +2,31 @@
 import Foundation
 import OpenfallCore
 
+extension MicrophonePermissionState {
+  static func from(_ status: AVAuthorizationStatus) -> MicrophonePermissionState {
+    switch status {
+    case .authorized: .authorized
+    case .notDetermined: .notDetermined
+    case .denied: .denied
+    case .restricted: .restricted
+    @unknown default: .denied
+    }
+  }
+}
+
 /// Microphone to phrases. Audio stays in memory until a phrase ends; the phrase is written to a
 /// private (0700 dir / 0600 file) temporary WAV for the local Afterquill transcriber and deleted
 /// on every exit path.
 @MainActor @Observable final class MicListener {
   private(set) var isOn = false
+  /// True only while `AVAudioEngine` is genuinely running and receiving microphone samples.
+  private(set) var isCapturing = false
+  /// True while awaiting microphone authorization or starting `AVAudioEngine`.
+  private(set) var isStartingAudio = false
   private(set) var isSpeaking = false
   private(set) var level: Float = 0
   private(set) var isTranscribing = false
+  private(set) var lastProblem: String?
 
   /// Optional explicit model override; when nil, uses `speech.selectedModelID`.
   @ObservationIgnored var selectedModelID: String?
@@ -48,7 +65,20 @@ import OpenfallCore
 
   func start() {
     guard !isOn else { return }
+    if injectedTranscriber == nil, !speech.isReady {
+      let summary = SpeechStatusSummary.from(
+        readiness: .from(speech.readiness, selectedModelName: speech.selectedModel?.displayName),
+        isRefreshing: speech.isRefreshing,
+        micStatus: MicrophonePermissionState.from(AVCaptureDevice.authorizationStatus(for: .audio))
+      )
+      lastProblem = summary.unavailableMessage
+      onProblem?(summary.unavailableMessage)
+      return
+    }
+    lastProblem = nil
     isOn = true
+    isStartingAudio = true
+    isCapturing = false
     session += 1
     let id = session
     segmenter = SpeechSegmenter(pause: pause)
@@ -56,13 +86,17 @@ import OpenfallCore
       let granted = await AVCaptureDevice.requestAccess(for: .audio)
       guard session == id, isOn else { return }
       guard granted else {
+        let message = "Allow the microphone for Windwake in System Settings → Privacy & Security."
+        lastProblem = message
         stop()
-        onProblem?("Allow the microphone for Windwake in System Settings → Privacy & Security.")
+        onProblem?(message)
         return
       }
       do { try open(id) } catch {
+        let message = "The microphone could not be started."
+        lastProblem = message
         stop()
-        onProblem?("The microphone could not be started.")
+        onProblem?(message)
       }
     }
   }
@@ -70,6 +104,8 @@ import OpenfallCore
   func stop() {
     session += 1
     isOn = false
+    isStartingAudio = false
+    isCapturing = false
     isSpeaking = false
     level = 0
     forget()
@@ -84,6 +120,8 @@ import OpenfallCore
     engine?.inputNode.removeTap(onBus: 0)
     engine?.stop()
     engine = nil
+    isCapturing = false
+    isStartingAudio = false
   }
 
   private func open(_ id: Int) throws {
@@ -95,6 +133,9 @@ import OpenfallCore
     engine.prepare()
     try engine.start()
     self.engine = engine
+    isStartingAudio = false
+    isCapturing = true
+    lastProblem = nil
     pump = Task { [weak self] in
       for await samples in stream {
         guard let self, self.session == id else { return }
@@ -108,9 +149,12 @@ import OpenfallCore
       MainActor.assumeIsolated {
         guard let self, self.session == id, self.isOn else { return }
         self.close()
+        self.isStartingAudio = true
         do { try self.open(id) } catch {
+          let message = "The microphone is no longer available."
+          self.lastProblem = message
           self.stop()
-          self.onProblem?("The microphone is no longer available.")
+          self.onProblem?(message)
         }
       }
     }
@@ -231,7 +275,9 @@ import OpenfallCore
         case .noSpeech, .cancelled:
           if case .noSpeech = outcome { self.onNothing?() }
         case .failure(let message):
-          self.onProblem?(message)
+          let safe = FailureDiagnostics.sanitize(message)
+          self.lastProblem = safe
+          self.onProblem?(safe)
         }
       }
     }

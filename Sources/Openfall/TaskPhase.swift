@@ -3,20 +3,36 @@ import OpenfallCore
 import SwiftUI
 
 /// Honest origin of current activity, distinguished both visually and for VoiceOver.
+/// Outcomes never fall back to `.idle` ("Local ready").
 enum ActivitySource: Equatable, Sendable {
   case idle
   case microphoneLive
   case localProcessing
-  case remoteRequest
+  case drafting
+  case localCommand
+  case remoteRequest(String?)
   case waitingForUser
+  case completedUnknown
+  case cancelled
+  case failedUnknown
 
   var label: String {
     switch self {
     case .idle: "Ready · Local commands available"
     case .microphoneLive: "Microphone live · On this Mac"
     case .localProcessing: "Local processing · On this Mac"
-    case .remoteRequest: "Remote request · AI provider"
+    case .drafting: "Draft on this Mac · not sent yet"
+    case .localCommand: "Local action · On this Mac"
+    case .remoteRequest(let provider):
+      if let provider, !provider.isEmpty {
+        "Remote AI provider: \(provider)"
+      } else {
+        "Remote request · AI provider"
+      }
     case .waitingForUser: "Waiting for you"
+    case .completedUnknown: "Task finished"
+    case .cancelled: "Stopped before finishing"
+    case .failedUnknown: "Task stopped with an error"
     }
   }
 
@@ -25,8 +41,22 @@ enum ActivitySource: Equatable, Sendable {
     case .idle: "Local ready"
     case .microphoneLive: "Mic live"
     case .localProcessing: "On this Mac"
-    case .remoteRequest: "Remote AI"
+    case .drafting: "Not sent"
+    case .localCommand: "Local"
+    case .remoteRequest(let provider):
+      if let provider, !provider.isEmpty { provider } else { "Remote AI" }
     case .waitingForUser: "Waiting"
+    case .completedUnknown: "Done"
+    case .cancelled: "Stopped"
+    case .failedUnknown: "Error"
+    }
+  }
+
+  /// Whether `StateBadge` should append `· shortLabel` after the phase badge text.
+  var displaysInBadge: Bool {
+    switch self {
+    case .idle, .completedUnknown, .cancelled, .failedUnknown: false
+    case .microphoneLive, .localProcessing, .drafting, .localCommand, .remoteRequest, .waitingForUser: true
     }
   }
 
@@ -35,8 +65,32 @@ enum ActivitySource: Equatable, Sendable {
     case .idle: "sparkle"
     case .microphoneLive: "waveform"
     case .localProcessing: "desktopcomputer"
+    case .drafting: "text.cursor"
+    case .localCommand: "macwindow"
     case .remoteRequest: "arrow.up.right.circle"
     case .waitingForUser: "hand.raised"
+    case .completedUnknown: "checkmark.circle"
+    case .cancelled: "stop.circle"
+    case .failedUnknown: "exclamationmark.triangle"
+    }
+  }
+}
+
+extension SpeechReadinessSnapshot {
+  static func from(_ readiness: SpeechReadiness, selectedModelName: String?) -> SpeechReadinessSnapshot {
+    switch readiness {
+    case .ready(let count, let modelID):
+      .ready(installedCount: count, activeModelID: modelID, modelDisplayName: selectedModelName)
+    case .missingHelper(let reason):
+      .missingHelper(reason)
+    case .missingWorker(let reason):
+      .missingWorker(reason)
+    case .sandboxUnavailable(let reason):
+      .sandboxUnavailable(reason)
+    case .noModelInstalled:
+      .noModelInstalled
+    case .selectedModelMissing(let id):
+      .selectedModelMissing(id)
     }
   }
 }
@@ -137,23 +191,25 @@ struct ApprovalDetails: Equatable, Sendable {
 }
 
 /// Unified presentation state mapped from `QuickBar`, `AgentLoop.State`, and local speech state.
-/// No separate runner; never invents completion percentages.
+/// No separate runner; never invents completion percentages or reports "Local ready" for failures.
 enum TaskPhase: Equatable, Sendable {
   case idle
+  case startingMic
   case listening
   case typing
   case transcribing
-  case preparing(grace: Duration?)
-  case acting(target: String?, detail: String)
+  case preparing(grace: Duration?, origin: TaskOrigin = .remoteProvider(nil))
+  case acting(target: String?, detail: String, origin: TaskOrigin = .remoteProvider(nil))
   case needsApproval(ApprovalDetails)
   case needsInput(String)
-  case completed(String)
-  case cancelled(String)
-  case failed(String)
+  case completed(String, origin: TaskOrigin = .unknown)
+  case cancelled(String, origin: TaskOrigin = .unknown)
+  case failed(String, origin: TaskOrigin = .unknown)
 
   var badgeText: String {
     switch self {
     case .idle: "Ready"
+    case .startingMic: "Starting mic"
     case .listening: "Listening"
     case .typing: "Drafting"
     case .transcribing: "Transcribing"
@@ -170,6 +226,7 @@ enum TaskPhase: Equatable, Sendable {
   var symbol: String {
     switch self {
     case .idle: "circle"
+    case .startingMic: "mic"
     case .listening: "waveform"
     case .typing: "text.cursor"
     case .transcribing: "waveform.and.magnifyingglass"
@@ -183,21 +240,47 @@ enum TaskPhase: Equatable, Sendable {
     }
   }
 
+  var origin: TaskOrigin {
+    switch self {
+    case .idle, .typing: .unknown
+    case .startingMic, .listening, .transcribing: .localSpeech
+    case .preparing(let grace, let origin): grace != nil ? .localCommand : origin
+    case .acting(_, _, let origin): origin
+    case .needsApproval, .needsInput: .unknown
+    case .completed(_, let origin): origin
+    case .cancelled(_, let origin): origin
+    case .failed(_, let origin): origin
+    }
+  }
+
   var source: ActivitySource {
     switch self {
-    case .idle, .typing: .idle
+    case .idle: .idle
+    case .startingMic: .localProcessing
     case .listening: .microphoneLive
+    case .typing: .drafting
     case .transcribing: .localProcessing
-    case .preparing(let grace): grace != nil ? .localProcessing : .remoteRequest
-    case .acting: .remoteRequest
+    case .preparing(let grace, let origin):
+      grace != nil ? .localProcessing : Self.activitySource(for: origin, fallback: .remoteRequest(nil))
+    case .acting(_, _, let origin):
+      Self.activitySource(for: origin, fallback: .remoteRequest(nil))
     case .needsApproval, .needsInput: .waitingForUser
-    case .completed, .cancelled, .failed: .idle
+    case .completed(_, let origin):
+      Self.activitySource(for: origin, fallback: .completedUnknown)
+    case .cancelled:
+      .cancelled
+    case .failed(_, let origin):
+      Self.activitySource(for: origin, fallback: .failedUnknown)
     }
+  }
+
+  var badgeAccessibilityLabel: String {
+    "\(badgeText). \(source.label)."
   }
 
   var isActive: Bool {
     switch self {
-    case .listening, .transcribing, .preparing, .acting, .needsApproval, .needsInput: true
+    case .startingMic, .listening, .transcribing, .preparing, .acting, .needsApproval, .needsInput: true
     default: false
     }
   }
@@ -215,75 +298,77 @@ enum TaskPhase: Equatable, Sendable {
   }
 
   /// Distinguishes explicit user stop/cancellation from errors/failures honestly.
-  static func classifyStopped(_ reason: String) -> TaskPhase {
-    let lower = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let cancelMarkers = [
-      "stopped with esc",
-      "stopped by voice",
-      "stopped.",
-      "stopped by user",
-      "cancelled",
-      "canceled",
-      "replaced by a new task",
-      "test does not answer",
-    ]
-    if lower.isEmpty || cancelMarkers.contains(where: { lower.hasPrefix($0) || lower == $0 }) {
-      return .cancelled(reason.isEmpty ? "Stopped." : reason)
+  static func classifyStopped(_ reason: String, origin: TaskOrigin = .unknown) -> TaskPhase {
+    let safe = FailureDiagnostics.sanitize(reason, maxLength: 260)
+    if FailureDiagnostics.isCancellation(safe) {
+      return .cancelled(safe.isEmpty ? "Stopped." : safe, origin: origin)
     }
-    return .failed(reason)
+    let resolvedOrigin = FailureDiagnostics.classify(reason: safe, origin: origin).origin
+    return .failed(safe.isEmpty ? "The task stopped with an error." : safe, origin: resolvedOrigin)
   }
 
-  @MainActor static func from(loop: AgentLoop) -> TaskPhase {
+  @MainActor static func from(loop: AgentLoop, origin: TaskOrigin = .unknown) -> TaskPhase {
     switch loop.state {
     case .idle:
       return .idle
     case .thinking:
-      return .preparing(grace: nil)
+      return .preparing(grace: nil, origin: origin == .unknown ? .remoteProvider(nil) : origin)
     case .acting:
       let last = loop.log.last?.text
       let target = inferTargetApp(from: loop.log)
-      return .acting(target: target, detail: last ?? (target.map { "Reading \($0) controls" } ?? "Working"))
+      return .acting(
+        target: target,
+        detail: last ?? (target.map { "Reading \($0) controls" } ?? "Working"),
+        origin: origin == .unknown ? .remoteProvider(nil) : origin)
     case .confirming(let step, let reason):
       return .needsApproval(ApprovalDetails.parse(step: step, reason: reason))
     case .asking(let question):
       return .needsInput(question)
     case .finished(let answer):
-      return .completed(answer)
+      return .completed(answer, origin: origin)
     case .stopped(let reason):
-      return classifyStopped(reason)
+      return classifyStopped(reason, origin: origin)
     }
   }
 
   @MainActor static func from(bar: QuickBar, loop: AgentLoop?) -> TaskPhase {
     if let loop, loop.state != .idle {
-      let loopPhase = from(loop: loop)
-      if case .needsInput = loopPhase, bar.isAnswering {
-        return loopPhase
-      }
-      return loopPhase
+      return from(loop: loop, origin: bar.currentAgentOrigin)
     }
     if bar.mic.isTranscribing {
       return .transcribing
     }
     if bar.isStarting {
-      return .preparing(grace: bar.startDelay > .zero ? bar.startDelay : nil)
+      return .preparing(grace: bar.startDelay > .zero ? bar.startDelay : nil, origin: .localCommand)
     }
-    if bar.isOpen && bar.isListening {
+    if bar.isStartingMicrophone {
+      return .startingMic
+    }
+    if bar.isActivelyListening {
       return .listening
     }
     if !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       return .typing
     }
     if bar.message.hasPrefix("Opening") {
-      return .acting(target: nil, detail: bar.message)
+      return .acting(target: nil, detail: bar.message, origin: .localCommand)
     }
     if bar.message.hasPrefix("Done") {
-      return .completed(bar.message)
+      return .completed(bar.message, origin: bar.lastLocalOutcomeOrigin)
     }
     if bar.message.lowercased().hasPrefix("cancelled") || bar.message.lowercased().hasPrefix("canceled") {
-      return .cancelled(bar.message)
+      return .cancelled(bar.message, origin: .localCommand)
     }
     return .idle
+  }
+
+  private static func activitySource(for origin: TaskOrigin, fallback: ActivitySource) -> ActivitySource {
+    switch origin {
+    case .unknown: fallback
+    case .localCommand: .localCommand
+    case .localSpeech: .localProcessing
+    case .remoteProvider(let name): .remoteRequest(name)
+    }
   }
 
   private static func inferTargetApp(from log: [AgentLoop.Entry]) -> String? {
@@ -303,7 +388,7 @@ enum TaskPhase: Equatable, Sendable {
   func tintColor() -> Color {
     switch self {
     case .idle, .typing, .cancelled: Look.quiet
-    case .listening, .transcribing, .preparing, .acting: Look.falls
+    case .startingMic, .listening, .transcribing, .preparing, .acting: Look.falls
     case .needsApproval, .needsInput: Look.amber
     case .completed: Look.moss
     case .failed: Look.danger
@@ -331,6 +416,11 @@ enum HistoryStatus: Equatable {
     case .cancelled: "Cancelled"
     case .failed: "Failed"
     }
+  }
+
+  func label(origin: TaskOrigin) -> String {
+    guard self != .cancelled, let short = origin.shortLabel else { return label }
+    return "\(label) · \(short)"
   }
 
   var symbol: String {

@@ -56,6 +56,7 @@ struct Panel: View {
   @State private var tokens = 0
   @State var agent = AgentController()
   @State private var agentTokens = 0
+  @State private var lastAgentOrigin: TaskOrigin = .unknown
   @State var bar: QuickBar
   @State var visited = BrowserHistory()
   @State private var paletteHeight: CGFloat = 200
@@ -108,12 +109,17 @@ struct Panel: View {
       return
     }
     showSettings = false
+    let origin = TaskOrigin.remoteProvider(selection.provider.shortName)
+    let startError = agent.start(
+      goal: request, target: target, selection: selection,
+      credentialProvider: activeProviders.credentialProvider(for: selection), sites: visited.book)
+    if startError == nil {
+      lastAgentOrigin = origin
+    }
     status =
-      agent.start(
-        goal: request, target: target, selection: selection,
-        credentialProvider: activeProviders.credentialProvider(for: selection), sites: visited.book)
+      startError
       ?? "Reads the apps you name through \(selection.sourceLabel). Esc stops it at any time."
-    if agentActive { model?.record(request, .running, "") }
+    if agentActive { model?.record(request, .running, "", origin: origin) }
   }
 
   private var showsPreview: Bool {
@@ -626,7 +632,28 @@ struct Panel: View {
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, 4)
           .frame(maxWidth: .infinity, alignment: .leading)
-      AgentCard(loop: agent.loop, observationStatus: { agent.observationStatus })
+      AgentCard(
+        loop: agent.loop,
+        observationStatus: { agent.observationStatus },
+        onRetry: {
+          let previous = agent.loop.goal
+          guard !previous.isEmpty, !busy, !agentActive else { return }
+          goal = previous
+          runAgent()
+        },
+        origin: { lastAgentOrigin },
+        speechStatusLabel: { voice.speechStatusSummary.footerLabel },
+        onOpenAISettings: {
+          if let model {
+            model.openSettings(page: .ai)
+          } else {
+            showSettings = true
+          }
+        },
+        onOpenAccessibilitySettings: {
+          NSWorkspace.shared.open(
+            URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+        })
       if offerAIPlan {
         HStack(spacing: 10) {
           Image(systemName: "sparkles")
@@ -1291,7 +1318,17 @@ struct Panel: View {
         guard !agentActive else { return }
         tokens += agent.loop.tokens - agentTokens
         agentTokens = agent.loop.tokens
-        status = "Ready"
+        switch TaskPhase.from(loop: agent.loop, origin: lastAgentOrigin) {
+        case .completed:
+          status = "Completed."
+        case .cancelled:
+          status = "Cancelled."
+        case .failed(let reason, let origin):
+          let diag = FailureDiagnostics.classify(reason: reason, origin: origin)
+          status = "\(diag.category.subtitle). See details below."
+        default:
+          status = "Ready"
+        }
       }
       .onChange(of: busy) {
         if busy, voiceToken != nil { cancelVoice() }

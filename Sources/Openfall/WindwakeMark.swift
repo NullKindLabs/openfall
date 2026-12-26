@@ -172,7 +172,7 @@ struct WindwakeIcon: View {
   static func indicator(for phase: TaskPhase) -> Indicator {
     switch phase {
     case .listening: .micLive
-    case .transcribing, .preparing, .acting: .working
+    case .startingMic, .transcribing, .preparing, .acting: .working
     case .needsApproval, .needsInput: .attention
     case .idle, .typing, .completed, .cancelled, .failed: .none
     }
