@@ -1402,6 +1402,39 @@ public actor SIWCTokenManager {
     "refresh_token_reused",
   ]
 
+  private struct AccountBinding: Equatable, Sendable {
+    let profileID: String
+    let issuer: String
+    let clientID: String
+    let subject: String
+    let hostID: String
+    let chatGPTAccountID: String?
+
+    init(_ profile: SIWCProfile) {
+      self.profileID = profile.id
+      self.issuer = profile.issuer.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+      self.clientID = profile.clientID
+      self.subject = profile.subject
+      self.hostID = profile.hostID
+      self.chatGPTAccountID = profile.chatGPTAccountID
+    }
+  }
+
+  /// In-memory cache entry: only the access token, its expiry, and the account binding.
+  /// Refresh tokens and ID tokens are never kept in this cache; they remain in the credential store.
+  private struct CachedAccessToken: Sendable {
+    let accessToken: String
+    let expiresAt: Date
+    let binding: AccountBinding
+  }
+
+  private struct InFlightAccessToken {
+    let id: UInt64
+    let generation: UInt64
+    let binding: AccountBinding
+    let task: Task<CachedAccessToken, Error>
+  }
+
   private let transport: any HTTPTransport
   private let credentialStore: any SIWCCredentialStore
   private let pendingRegistrationStore: (any SIWCPendingRegistrationStore)?
@@ -1409,7 +1442,9 @@ public actor SIWCTokenManager {
   private let revocationRetryDelays: [Duration]
   private var discovery: SIWCDiscovery?
   private var generations: [String: UInt64] = [:]
-  private var inFlightRefreshes: [String: Task<SIWCTokenBundle, Error>] = [:]
+  private var cachedAccessTokens: [String: CachedAccessToken] = [:]
+  private var inFlightAccessTokens: [String: InFlightAccessToken] = [:]
+  private var nextInFlightID: UInt64 = 0
 
   public init(
     transport: any HTTPTransport = Planner.defaultTransport,
@@ -1518,6 +1553,11 @@ public actor SIWCTokenManager {
       guard expectedProfile.hostID == hostID else {
         throw SIWCError.identityMismatch
       }
+    }
+    let expectedGenerationAtStart: UInt64? = expectedProfile.map { expected in
+      let current = generations[expected.id, default: 0]
+      generations[expected.id] = current
+      return current
     }
 
     // Persist newly issued registration before contacting the token endpoint so retries reuse it.
@@ -1652,13 +1692,27 @@ public actor SIWCTokenManager {
       tokenType: "Bearer",
       earliestRefreshAt: decoded.earliest_refresh_at?.value
     )
+    if let expectedProfile, let expectedGenerationAtStart,
+      generations[expectedProfile.id, default: 0] != expectedGenerationAtStart
+    {
+      throw SIWCError.disconnected
+    }
     guard credentialStore.saveTokens(bundle, profileID: profile.id) else {
       throw SIWCError.tokenExchangeFailed("Could not save credentials in Keychain.")
     }
     if expectedProfile == nil {
       pendingRegistrationStore?.clearPendingRegistration(hostID: hostID, clientID: issuedClientID)
     }
-    generations[profile.id, default: 0] &+= 1
+    _ = invalidateTokenState(profileID: profile.id)
+    if profile.isSignedIn, profile.planUsageEnabled,
+      SIWCOAuthFlow.missingScopes(from: profile.grantedScopes.joined(separator: " ")).isEmpty
+    {
+      cachedAccessTokens[profile.id] = CachedAccessToken(
+        accessToken: bundle.accessToken,
+        expiresAt: bundle.expiresAt,
+        binding: AccountBinding(profile)
+      )
+    }
     return profile
   }
 
@@ -1666,43 +1720,180 @@ public actor SIWCTokenManager {
     credentialStore.loadTokens(profileID: profileID)?.idToken
   }
 
+  /// Drops the cached access token for one profile and fences any in-flight token work.
+  /// Call after logout, re-login, account changes, or direct credential-store edits.
+  public func invalidateCachedAccessToken(for profileID: String) {
+    _ = invalidateTokenState(profileID: profileID)
+  }
+
+  public func invalidateCachedAccessToken(for profile: SIWCProfile) {
+    invalidateCachedAccessToken(for: profile.id)
+  }
+
+  /// Compatibility alias for integration callers that name the cached value an access token.
+  public func invalidateAccessToken(for profileID: String) {
+    invalidateCachedAccessToken(for: profileID)
+  }
+
+  public func invalidateAccessToken(for profile: SIWCProfile) {
+    invalidateCachedAccessToken(for: profile.id)
+  }
+
+  /// Drops every cached access token and fences all in-flight token work.
+  public func invalidateAllCachedAccessTokens() {
+    let ids = Set(cachedAccessTokens.keys)
+      .union(inFlightAccessTokens.keys)
+      .union(generations.keys)
+    for id in ids {
+      _ = invalidateTokenState(profileID: id)
+    }
+    cachedAccessTokens.removeAll()
+    for inFlight in inFlightAccessTokens.values {
+      inFlight.task.cancel()
+    }
+    inFlightAccessTokens.removeAll()
+  }
+
+  public func invalidateAllAccessTokens() {
+    invalidateAllCachedAccessTokens()
+  }
+
   /// Returns a valid access token for plan-usage requests, serializing concurrent refreshes per profile.
+  /// Valid tokens are served from a non-secret in-memory cache without touching Keychain again.
   public func validAccessToken(
     for profile: SIWCProfile,
     now: Date = Date(),
     refreshLeeway: TimeInterval = 60
   ) async throws -> String {
+    try validateProfileForTokenUse(profile)
+    let binding = AccountBinding(profile)
+
+    if let cached = cachedAccessTokens[profile.id] {
+      if cached.binding == binding {
+        if cached.expiresAt.timeIntervalSince(now) > refreshLeeway {
+          return cached.accessToken
+        }
+      } else {
+        _ = invalidateTokenState(profileID: profile.id)
+      }
+    }
+
+    if let inFlight = inFlightAccessTokens[profile.id] {
+      if inFlight.generation == generations[profile.id, default: 0],
+        inFlight.binding == binding
+      {
+        let resolved = try await awaitInFlight(
+          inFlight, profileID: profile.id, binding: binding)
+        return resolved.accessToken
+      }
+      _ = invalidateTokenState(profileID: profile.id)
+    }
+
+    let generation = generations[profile.id, default: 0]
+    guard let stored = credentialStore.loadTokens(profileID: profile.id) else {
+      cachedAccessTokens.removeValue(forKey: profile.id)
+      throw SIWCError.disconnected
+    }
+    let missingStored = SIWCOAuthFlow.missingScopes(from: stored.scope)
+    guard missingStored.isEmpty else {
+      cachedAccessTokens.removeValue(forKey: profile.id)
+      throw SIWCError.missingRequiredScopes(missingStored)
+    }
+    if stored.expiresAt.timeIntervalSince(now) > refreshLeeway {
+      cachedAccessTokens[profile.id] = CachedAccessToken(
+        accessToken: stored.accessToken,
+        expiresAt: stored.expiresAt,
+        binding: binding
+      )
+      return stored.accessToken
+    }
+    if let earliest = stored.earliestRefreshAt, earliest > now, stored.expiresAt > now {
+      cachedAccessTokens[profile.id] = CachedAccessToken(
+        accessToken: stored.accessToken,
+        expiresAt: stored.expiresAt,
+        binding: binding
+      )
+      return stored.accessToken
+    }
+
+    cachedAccessTokens.removeValue(forKey: profile.id)
+    let refreshed = try await refresh(
+      profile: profile,
+      binding: binding,
+      existing: stored,
+      now: now,
+      expectedGeneration: generation
+    )
+    return refreshed.accessToken
+  }
+
+  private func validateProfileForTokenUse(_ profile: SIWCProfile) throws {
     guard profile.isSignedIn else {
       throw SIWCError.reauthorizationRequired("Account is signed out.")
     }
     guard profile.planUsageEnabled else {
       throw SIWCError.missingRequiredScopes(SIWCConfiguration.mandatoryPlanScopes)
     }
-    guard let stored = credentialStore.loadTokens(profileID: profile.id) else {
-      throw SIWCError.disconnected
+    let missingProfileScopes = SIWCOAuthFlow.missingScopes(
+      from: profile.grantedScopes.joined(separator: " "))
+    guard missingProfileScopes.isEmpty else {
+      throw SIWCError.missingRequiredScopes(missingProfileScopes)
     }
-    let missingStored = SIWCOAuthFlow.missingScopes(from: stored.scope)
-    guard missingStored.isEmpty else {
-      throw SIWCError.missingRequiredScopes(missingStored)
+    guard SIWCConfiguration.isValidIssuedClientID(profile.clientID) else {
+      throw SIWCError.invalidClientID("Saved client ID is invalid.")
     }
-    if stored.expiresAt.timeIntervalSince(now) > refreshLeeway {
-      return stored.accessToken
+  }
+
+  @discardableResult
+  private func invalidateTokenState(profileID: String) -> UInt64 {
+    generations[profileID, default: 0] &+= 1
+    cachedAccessTokens.removeValue(forKey: profileID)
+    if let inFlight = inFlightAccessTokens.removeValue(forKey: profileID) {
+      inFlight.task.cancel()
     }
-    if let earliest = stored.earliestRefreshAt, earliest > now, stored.expiresAt > now {
-      return stored.accessToken
+    return generations[profileID, default: 0]
+  }
+
+  private func finishInFlight(profileID: String, id: UInt64) {
+    if inFlightAccessTokens[profileID]?.id == id {
+      inFlightAccessTokens.removeValue(forKey: profileID)
     }
-    let refreshed = try await refresh(profile: profile, existing: stored, now: now)
-    return refreshed.accessToken
+  }
+
+  private func awaitInFlight(
+    _ inFlight: InFlightAccessToken,
+    profileID: String,
+    binding: AccountBinding
+  ) async throws -> CachedAccessToken {
+    do {
+      let resolved = try await inFlight.task.value
+      finishInFlight(profileID: profileID, id: inFlight.id)
+      guard generations[profileID, default: 0] == inFlight.generation,
+        resolved.binding == binding
+      else {
+        throw SIWCError.disconnected
+      }
+      return resolved
+    } catch {
+      finishInFlight(profileID: profileID, id: inFlight.id)
+      throw error
+    }
+  }
+
+  private func tokenGenerationIsCurrent(
+    profileID: String,
+    expectedGeneration: UInt64
+  ) -> Bool {
+    generations[profileID, default: 0] == expectedGeneration && !Task.isCancelled
   }
 
   private func refresh(
     profile: SIWCProfile,
+    binding: AccountBinding,
     existing: SIWCTokenBundle,
-    now: Date
-  ) async throws -> SIWCTokenBundle {
-    if let inFlight = inFlightRefreshes[profile.id] {
-      return try await inFlight.value
-    }
+    now: Date,
+    expectedGeneration: UInt64
+  ) async throws -> CachedAccessToken {
     guard SIWCConfiguration.isValidIssuedClientID(profile.clientID) else {
       throw SIWCError.invalidClientID("Saved client ID is invalid.")
     }
@@ -1712,9 +1903,19 @@ public actor SIWCTokenManager {
       throw SIWCError.reauthorizationRequired("No refresh token available.")
     }
 
-    let expectedGeneration = generations[profile.id, default: 0]
-    let task = Task<SIWCTokenBundle, Error> {
+    let task = Task<CachedAccessToken, Error> {
+      guard self.tokenGenerationIsCurrent(
+        profileID: profile.id, expectedGeneration: expectedGeneration)
+      else {
+        throw SIWCError.disconnected
+      }
       let validDiscovery = try await self.resolveDiscovery()
+      guard self.tokenGenerationIsCurrent(
+        profileID: profile.id, expectedGeneration: expectedGeneration)
+      else {
+        throw SIWCError.disconnected
+      }
+      try Task.checkCancellation()
       var req = URLRequest(url: validDiscovery.token_endpoint, timeoutInterval: 20)
       req.httpMethod = "POST"
       req.setValue(ProviderClientIdentity.userAgent, forHTTPHeaderField: "User-Agent")
@@ -1728,6 +1929,11 @@ public actor SIWCTokenManager {
       ])
       let (data, http) = try await self.transport.data(for: req)
       try Task.checkCancellation()
+      guard self.tokenGenerationIsCurrent(
+        profileID: profile.id, expectedGeneration: expectedGeneration)
+      else {
+        throw SIWCError.disconnected
+      }
       let decoded = try? JSONDecoder().decode(TokenResponse.self, from: data)
       guard http.statusCode == 200, let decoded else {
         let mapped = Self.mapTokenError(
@@ -1739,7 +1945,7 @@ public actor SIWCTokenManager {
           isRefresh: true
         )
         if let code = decoded?.error?.lowercased(), Self.terminalRefreshErrorCodes.contains(code) {
-          await self.removeTokensIfCurrent(
+          self.removeTokensIfCurrent(
             profileID: profile.id, expectedGeneration: expectedGeneration)
         }
         throw mapped
@@ -1814,6 +2020,11 @@ public actor SIWCTokenManager {
         finalIDToken = returnedIDToken
       }
 
+      guard self.tokenGenerationIsCurrent(
+        profileID: profile.id, expectedGeneration: expectedGeneration)
+      else {
+        throw SIWCError.disconnected
+      }
       let rotated = SIWCTokenBundle(
         accessToken: accessToken,
         refreshToken: decoded.refresh_token ?? existing.refreshToken,
@@ -1823,48 +2034,65 @@ public actor SIWCTokenManager {
         tokenType: "Bearer",
         earliestRefreshAt: decoded.earliest_refresh_at?.value
       )
-      guard await self.saveIfCurrent(
-        rotated, profileID: profile.id, expectedGeneration: expectedGeneration)
+      guard self.saveIfCurrent(
+        rotated,
+        profileID: profile.id,
+        binding: binding,
+        expectedGeneration: expectedGeneration)
       else {
         throw SIWCError.disconnected
       }
-      return rotated
+      return CachedAccessToken(
+        accessToken: rotated.accessToken,
+        expiresAt: rotated.expiresAt,
+        binding: binding
+      )
     }
 
-    inFlightRefreshes[profile.id] = task
-    defer {
-      if generations[profile.id, default: 0] == expectedGeneration {
-        inFlightRefreshes.removeValue(forKey: profile.id)
-      }
-    }
-    return try await task.value
+    nextInFlightID &+= 1
+    let inFlight = InFlightAccessToken(
+      id: nextInFlightID,
+      generation: expectedGeneration,
+      binding: binding,
+      task: task
+    )
+    inFlightAccessTokens[profile.id] = inFlight
+    return try await awaitInFlight(
+      inFlight, profileID: profile.id, binding: binding)
   }
 
   private func removeTokensIfCurrent(profileID: String, expectedGeneration: UInt64) {
     guard generations[profileID, default: 0] == expectedGeneration else { return }
     credentialStore.removeTokens(profileID: profileID)
+    cachedAccessTokens.removeValue(forKey: profileID)
   }
 
   private func saveIfCurrent(
     _ bundle: SIWCTokenBundle,
     profileID: String,
+    binding: AccountBinding,
     expectedGeneration: UInt64
   ) -> Bool {
     guard generations[profileID, default: 0] == expectedGeneration, !Task.isCancelled else {
       return false
     }
-    return credentialStore.saveTokens(bundle, profileID: profileID)
+    guard credentialStore.saveTokens(bundle, profileID: profileID) else { return false }
+    cachedAccessTokens[profileID] = CachedAccessToken(
+      accessToken: bundle.accessToken,
+      expiresAt: bundle.expiresAt,
+      binding: binding
+    )
+    return true
   }
 
   /// Cancels in-flight refreshes, removes local tokens immediately, and attempts remote revocation
   /// with bounded backoff retries on network failures or 5xx responses.
   public func disconnect(profile: SIWCProfile) async -> Bool? {
-    generations[profile.id, default: 0] &+= 1
-    inFlightRefreshes[profile.id]?.cancel()
-    inFlightRefreshes.removeValue(forKey: profile.id)
+    _ = invalidateTokenState(profileID: profile.id)
 
     let stored = credentialStore.loadTokens(profileID: profile.id)
     credentialStore.removeTokens(profileID: profile.id)
+    cachedAccessTokens.removeValue(forKey: profile.id)
 
     guard let refreshToken = stored?.refreshToken,
       SIWCConfiguration.isValidOpaqueValue(refreshToken),

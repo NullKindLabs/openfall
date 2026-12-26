@@ -73,6 +73,67 @@ final class FailingPendingRegistrationStore: SIWCPendingRegistrationStore, @unch
   func clearPendingRegistration(hostID: String, clientID: String?) {}
 }
 
+/// Counting credential-store fake to verify Keychain reads/saves are not repeated unnecessarily.
+final class CountingSIWCCredentialStore: SIWCCredentialStore, @unchecked Sendable {
+  private let lock = NSLock()
+  private let base = InMemorySIWCCredentialStore()
+  private var loads = 0
+  private var saves = 0
+  private var removes = 0
+
+  var loadCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return loads
+  }
+
+  var saveCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return saves
+  }
+
+  var removeCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return removes
+  }
+
+  func resetCounts() {
+    lock.lock()
+    defer { lock.unlock() }
+    loads = 0
+    saves = 0
+    removes = 0
+  }
+
+  func currentTokens(profileID: String) -> SIWCTokenBundle? {
+    base.loadTokens(profileID: profileID)
+  }
+
+  func loadTokens(profileID: String) -> SIWCTokenBundle? {
+    lock.lock()
+    loads += 1
+    lock.unlock()
+    return base.loadTokens(profileID: profileID)
+  }
+
+  @discardableResult
+  func saveTokens(_ bundle: SIWCTokenBundle, profileID: String) -> Bool {
+    lock.lock()
+    saves += 1
+    lock.unlock()
+    return base.saveTokens(bundle, profileID: profileID)
+  }
+
+  func removeTokens(profileID: String) {
+    lock.lock()
+    removes += 1
+    lock.unlock()
+    base.removeTokens(profileID: profileID)
+  }
+}
+
 struct ChatGPTTests {
   private func queryDict(_ url: URL) -> [String: String] {
     Dictionary(
@@ -979,6 +1040,374 @@ struct ChatGPTTests {
     expect(lateStore.loadTokens(profileID: profileC.id) == nil)
   }
 
+  func cachesAccessTokensWithCountingStoreAndCoalescesRefreshRotationAndExpiry() async throws {
+    let now = Date(timeIntervalSince1970: 1_800_000_600)
+    let scopeStr = SIWCConfiguration.requiredScopes.joined(separator: " ")
+    let profile = SIWCProfile(
+      id: SIWCProfile.makeProfileID(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_cacheA", subject: "sub-cacheA"),
+      subject: "sub-cacheA",
+      clientID: "oaiapp_cacheA",
+      hostID: ProviderFixtures.testHostID,
+      displayName: "Cache A",
+      email: "cache-a@example.com",
+      chatGPTAccountID: nil,
+      planType: "plus",
+      grantedScopes: SIWCConfiguration.requiredScopes
+    )
+    let store = CountingSIWCCredentialStore()
+    expect(
+      store.saveTokens(
+        SIWCTokenBundle(
+          accessToken: "at-cache-1",
+          refreshToken: "rt-cache-1",
+          idToken: "id-cache-1",
+          expiresAt: now.addingTimeInterval(3600),
+          scope: scopeStr
+        ),
+        profileID: profile.id
+      )
+    )
+    store.resetCounts()
+
+    let rotatedIDToken = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_cacheA", subject: "sub-cacheA", nonce: nil, accountID: nil, now: now)
+    let refreshOne = try ProviderFixtures.tokenResponseJSON(
+      accessToken: "at-cache-2",
+      refreshToken: "rt-cache-2",
+      idToken: rotatedIDToken,
+      scope: scopeStr
+    )
+    let refreshTwo = try ProviderFixtures.tokenResponseJSON(
+      accessToken: "at-cache-3",
+      refreshToken: "rt-cache-3",
+      scope: scopeStr
+    )
+    let transport = FakeHTTPTransport(responses: [
+      .json(refreshOne, delay: .milliseconds(60)),
+      .json(refreshTwo, delay: .milliseconds(60)),
+    ])
+    let manager = SIWCTokenManager(
+      transport: transport,
+      credentialStore: store,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+
+    // Repeated valid-token calls use the actor cache: one store load, no refreshes.
+    for _ in 0..<5 {
+      expect(try await manager.validAccessToken(for: profile, now: now) == "at-cache-1")
+    }
+    expect(store.loadCount == 1)
+    expect(store.saveCount == 0)
+    expect((await transport.requests).isEmpty)
+    expect(
+      try await manager.validAccessToken(for: profile, now: now.addingTimeInterval(3500))
+        == "at-cache-1")
+    expect(store.loadCount == 1)
+
+    // Cached entries still fail closed when the supplied profile is signed out or loses scopes.
+    do {
+      _ = try await manager.validAccessToken(for: profile.signedOutCopy(), now: now)
+      fatalError("Expected reauthorizationRequired for signed-out profile")
+    } catch let error as SIWCError {
+      expect(error == .reauthorizationRequired("Account is signed out."))
+    }
+    let missingPlanScope = SIWCProfile(
+      id: profile.id,
+      issuer: profile.issuer,
+      subject: profile.subject,
+      clientID: profile.clientID,
+      hostID: profile.hostID,
+      displayName: profile.displayName,
+      email: profile.email,
+      planType: profile.planType,
+      grantedScopes: ["openid", "profile", "email", "offline_access", "resource.invoke"]
+    )
+    do {
+      _ = try await manager.validAccessToken(for: missingPlanScope, now: now)
+      fatalError("Expected missingRequiredScopes for profile without plan usage scope")
+    } catch let error as SIWCError {
+      expect(error == .missingRequiredScopes(SIWCConfiguration.mandatoryPlanScopes))
+    }
+    let missingOfflineScope = SIWCProfile(
+      id: profile.id,
+      issuer: profile.issuer,
+      subject: profile.subject,
+      clientID: profile.clientID,
+      hostID: profile.hostID,
+      displayName: profile.displayName,
+      email: profile.email,
+      planType: profile.planType,
+      grantedScopes: ["openid", "resource.invoke", SIWCConfiguration.planUsageScope]
+    )
+    do {
+      _ = try await manager.validAccessToken(for: missingOfflineScope, now: now)
+      fatalError("Expected missingRequiredScopes for profile without offline_access")
+    } catch let error as SIWCError {
+      expect(error == .missingRequiredScopes(["offline_access"]))
+    }
+    expect(store.loadCount == 1)
+
+    // Concurrent calls inside refresh leeway coalesce into one store load and one refresh.
+    let expiryNow = now.addingTimeInterval(3600 - 30)
+    let concurrentTokens = try await withThrowingTaskGroup(of: String.self) { group in
+      for _ in 0..<6 {
+        group.addTask {
+          try await manager.validAccessToken(for: profile, now: expiryNow)
+        }
+      }
+      var values: [String] = []
+      for try await token in group {
+        values.append(token)
+      }
+      return values
+    }
+    expect(concurrentTokens.count == 6)
+    expect(concurrentTokens.allSatisfy { $0 == "at-cache-2" })
+    expect(store.loadCount == 2)
+    expect(store.saveCount == 1)
+    expect((await transport.requests).count == 1)
+    expect(store.currentTokens(profileID: profile.id)?.accessToken == "at-cache-2")
+    expect(store.currentTokens(profileID: profile.id)?.refreshToken == "rt-cache-2")
+    expect(store.currentTokens(profileID: profile.id)?.idToken == rotatedIDToken)
+
+    // Rotation updates the cache without another store read; expiry/leeway still refreshes.
+    expect(try await manager.validAccessToken(for: profile, now: expiryNow) == "at-cache-2")
+    expect(store.loadCount == 2)
+    let nearSecondExpiry = expiryNow.addingTimeInterval(3600 - 30)
+    expect(
+      try await manager.validAccessToken(
+        for: profile, now: nearSecondExpiry, refreshLeeway: 10) == "at-cache-2")
+    expect(store.loadCount == 2)
+    expect((await transport.requests).count == 1)
+    expect(try await manager.validAccessToken(for: profile, now: nearSecondExpiry) == "at-cache-3")
+    expect(store.loadCount == 3)
+    expect(store.saveCount == 2)
+    expect((await transport.requests).count == 2)
+    expect(store.currentTokens(profileID: profile.id)?.accessToken == "at-cache-3")
+    expect(store.currentTokens(profileID: profile.id)?.refreshToken == "rt-cache-3")
+    expect(try await manager.validAccessToken(for: profile, now: nearSecondExpiry) == "at-cache-3")
+    expect(store.loadCount == 3)
+
+    // A different account binding for the same profile ID never receives the cached entry.
+    let changedBinding = SIWCProfile(
+      id: profile.id,
+      issuer: profile.issuer,
+      subject: "sub-other",
+      clientID: profile.clientID,
+      hostID: profile.hostID,
+      displayName: "Other",
+      email: nil,
+      planType: "plus",
+      grantedScopes: SIWCConfiguration.requiredScopes
+    )
+    expect(try await manager.validAccessToken(for: changedBinding, now: nearSecondExpiry) == "at-cache-3")
+    expect(store.loadCount == 4)
+  }
+
+  func invalidatesCachedTokensForExplicitChangesReloginStaleResultsAndSignOut() async throws {
+    let now = Date(timeIntervalSince1970: 1_800_001_000)
+    let scopeStr = SIWCConfiguration.requiredScopes.joined(separator: " ")
+    let redirect = ProviderFixtures.testRedirectURI
+    let hostID = ProviderFixtures.testHostID
+
+    // Explicit invalidation API drops cached tokens and picks up external credential changes.
+    let externalProfile = SIWCProfile(
+      id: SIWCProfile.makeProfileID(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_external", subject: "sub-external"),
+      subject: "sub-external",
+      clientID: "oaiapp_external",
+      hostID: hostID,
+      displayName: "External",
+      email: "external@example.com",
+      planType: "plus",
+      grantedScopes: SIWCConfiguration.requiredScopes
+    )
+    let externalStore = CountingSIWCCredentialStore()
+    expect(
+      externalStore.saveTokens(
+        SIWCTokenBundle(
+          accessToken: "at-live", refreshToken: "rt-live", idToken: nil,
+          expiresAt: now.addingTimeInterval(3600), scope: scopeStr),
+        profileID: externalProfile.id)
+    )
+    externalStore.resetCounts()
+    let externalTransport = FakeHTTPTransport(responses: [])
+    let externalManager = SIWCTokenManager(
+      transport: externalTransport,
+      credentialStore: externalStore,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    expect(try await externalManager.validAccessToken(for: externalProfile, now: now) == "at-live")
+    expect(try await externalManager.validAccessToken(for: externalProfile, now: now) == "at-live")
+    expect(externalStore.loadCount == 1)
+    expect(
+      externalStore.saveTokens(
+        SIWCTokenBundle(
+          accessToken: "at-external", refreshToken: "rt-external", idToken: nil,
+          expiresAt: now.addingTimeInterval(3600), scope: scopeStr),
+        profileID: externalProfile.id)
+    )
+    expect(
+      try await externalManager.validAccessToken(for: externalProfile, now: now) == "at-live")
+    expect(externalStore.loadCount == 1)
+    await externalManager.invalidateCachedAccessToken(for: externalProfile)
+    expect(
+      try await externalManager.validAccessToken(for: externalProfile, now: now) == "at-external")
+    expect(externalStore.loadCount == 2)
+    expect(try await externalManager.validAccessToken(for: externalProfile, now: now) == "at-external")
+    expect(externalStore.loadCount == 2)
+    expect(
+      externalStore.saveTokens(
+        SIWCTokenBundle(
+          accessToken: "at-all", refreshToken: "rt-all", idToken: nil,
+          expiresAt: now.addingTimeInterval(3600), scope: scopeStr),
+        profileID: externalProfile.id)
+    )
+    await externalManager.invalidateAllCachedAccessTokens()
+    expect(try await externalManager.validAccessToken(for: externalProfile, now: now) == "at-all")
+    expect(externalStore.loadCount == 3)
+
+    // Successful re-login invalidates old cached access token and primes the new one.
+    let reloginProfile = SIWCProfile(
+      id: SIWCProfile.makeProfileID(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_relogin", subject: "sub-relogin"),
+      subject: "sub-relogin",
+      clientID: "oaiapp_relogin",
+      hostID: hostID,
+      displayName: "Relogin",
+      email: "relogin@example.com",
+      planType: "plus",
+      grantedScopes: SIWCConfiguration.requiredScopes
+    )
+    let reloginStore = CountingSIWCCredentialStore()
+    expect(
+      reloginStore.saveTokens(
+        SIWCTokenBundle(
+          accessToken: "at-old-session", refreshToken: "rt-old-session", idToken: nil,
+          expiresAt: now.addingTimeInterval(3600), scope: scopeStr),
+        profileID: reloginProfile.id)
+    )
+    reloginStore.resetCounts()
+    let reloginIDToken = try ProviderFixtures.makeIDToken(
+      audience: "oaiapp_relogin", subject: "sub-relogin", nonce: "nonce-relogin",
+      accountID: nil, now: now)
+    let reloginResponse = try ProviderFixtures.tokenResponseJSON(
+      accessToken: "at-relogin", refreshToken: "rt-relogin", idToken: reloginIDToken,
+      scope: scopeStr)
+    let reloginTransport = FakeHTTPTransport { req, _ in
+      if req.url?.path.contains("revoke") == true {
+        return .json("", statusCode: 200)
+      }
+      return .json(reloginResponse, statusCode: 200)
+    }
+    let reloginManager = SIWCTokenManager(
+      transport: reloginTransport,
+      credentialStore: reloginStore,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    expect(
+      try await reloginManager.validAccessToken(for: reloginProfile, now: now)
+        == "at-old-session")
+    expect(reloginStore.loadCount == 1)
+    let relogged = try await reloginManager.exchangeAuthorizationCode(
+      code: "code-relogin",
+      redirectURI: redirect,
+      codeVerifier: "verifier-relogin",
+      expectedNonce: "nonce-relogin",
+      hostID: hostID,
+      issuedClientID: "oaiapp_relogin",
+      expectedProfile: reloginProfile,
+      now: now
+    )
+    expect(relogged.id == reloginProfile.id)
+    expect(try await reloginManager.validAccessToken(for: relogged, now: now) == "at-relogin")
+    expect(reloginStore.loadCount == 1)
+    expect(reloginStore.currentTokens(profileID: reloginProfile.id)?.refreshToken == "rt-relogin")
+
+    // Sign-out clears cached tokens immediately; later calls cannot return the old token.
+    let signedOut = await reloginManager.disconnect(profile: relogged)
+    expect(signedOut == true)
+    expect(reloginStore.currentTokens(profileID: reloginProfile.id) == nil)
+    do {
+      _ = try await reloginManager.validAccessToken(for: relogged, now: now)
+      fatalError("Expected disconnected after sign-out")
+    } catch let error as SIWCError {
+      expect(error == .disconnected)
+    }
+
+    // A stale in-flight refresh cannot write its result into storage or the cache after invalidation.
+    let staleProfile = SIWCProfile(
+      id: SIWCProfile.makeProfileID(
+        issuer: SIWCConfiguration.issuer, clientID: "oaiapp_stale", subject: "sub-stale"),
+      subject: "sub-stale",
+      clientID: "oaiapp_stale",
+      hostID: hostID,
+      displayName: "Stale",
+      email: "stale@example.com",
+      planType: "plus",
+      grantedScopes: SIWCConfiguration.requiredScopes
+    )
+    let staleStore = CountingSIWCCredentialStore()
+    expect(
+      staleStore.saveTokens(
+        SIWCTokenBundle(
+          accessToken: "at-expired", refreshToken: "rt-stale-1", idToken: nil,
+          expiresAt: now.addingTimeInterval(-10), scope: scopeStr),
+        profileID: staleProfile.id)
+    )
+    staleStore.resetCounts()
+    let staleResponse = try ProviderFixtures.tokenResponseJSON(
+      accessToken: "at-stale-result", refreshToken: "rt-stale-2", scope: scopeStr)
+    let staleTransport = FakeHTTPTransport(responses: [
+      .json(staleResponse, delay: .milliseconds(140))
+    ])
+    let staleManager = SIWCTokenManager(
+      transport: staleTransport,
+      credentialStore: staleStore,
+      discovery: ProviderFixtures.validSIWCDiscovery,
+      signatureVerifier: FakeSignatureVerifier(shouldPass: true),
+      revocationRetryDelays: []
+    )
+    let staleRefresh = Task {
+      try await staleManager.validAccessToken(for: staleProfile, now: now)
+    }
+    for _ in 0..<100 {
+      if (await staleTransport.requests).count >= 1 { break }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    expect((await staleTransport.requests).count == 1)
+    expect(
+      staleStore.saveTokens(
+        SIWCTokenBundle(
+          accessToken: "at-new-session", refreshToken: "rt-new-session", idToken: nil,
+          expiresAt: now.addingTimeInterval(3600), scope: scopeStr),
+        profileID: staleProfile.id)
+    )
+    await staleManager.invalidateCachedAccessToken(for: staleProfile.id)
+    expect(
+      try await staleManager.validAccessToken(for: staleProfile, now: now) == "at-new-session")
+    let loadsAfterNewSession = staleStore.loadCount
+    do {
+      _ = try await staleRefresh.value
+      fatalError("Expected invalidated stale refresh to fail")
+    } catch {}
+    try await Task.sleep(for: .milliseconds(200))
+    expect(
+      staleStore.currentTokens(profileID: staleProfile.id)?.accessToken == "at-new-session")
+    expect(
+      staleStore.currentTokens(profileID: staleProfile.id)?.refreshToken == "rt-new-session")
+    expect(
+      try await staleManager.validAccessToken(for: staleProfile, now: now) == "at-new-session")
+    expect(staleStore.loadCount == loadsAfterNewSession)
+  }
+
   func mapsUnsupportedPlanInvalidClientDeniedScopesAndLimits() async throws {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let redirect = ProviderFixtures.testRedirectURI
@@ -1695,6 +2124,8 @@ struct ChatGPTTests {
     try await validatesIDTokenClaimsAndRejectsBadTokens()
     try await validatesTokenResponseIdentityBindingAndAccountSeparation()
     try await handlesRefreshContentionRotationRevocationRetryAndDisconnectFence()
+    try await cachesAccessTokensWithCountingStoreAndCoalescesRefreshRotationAndExpiry()
+    try await invalidatesCachedTokensForExplicitChangesReloginStaleResultsAndSignOut()
     try await mapsUnsupportedPlanInvalidClientDeniedScopesAndLimits()
     try await responsesRequestOmitsChatCompletionsFieldsAndHandlesSSE()
     try await decodesSSEBytesAcrossCRLFArbitraryChunksAndUnicode()
