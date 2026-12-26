@@ -790,17 +790,25 @@ class HomeWindow(QMainWindow):
 
     def _refresh_footer(self) -> None:
         narrow = self.width() < 600
-        provider_text = "AI · " + self.c.provider_summary()
-        speech_text = "Speech · " + self.c.speech_label()
+        provider_summary = self.c.provider_summary()
+        speech_label = self.c.speech_label()
+        provider_full = "AI · " + provider_summary
+        speech_full = "Speech · " + speech_label
+        provider_text = provider_full
+        speech_text = speech_full
         if narrow:
             if len(provider_text) > 24:
                 provider_text = provider_text[:23].rstrip() + "…"
             if len(speech_text) > 22:
                 speech_text = speech_text[:21].rstrip() + "…"
         self._provider_button.setText(provider_text)
+        self._provider_button.setAccessibleName(provider_full)
+        self._provider_button.setAccessibleDescription("Open AI provider and model settings")
         self._speech_button.setText(speech_text)
-        self._speech_button.setToolTip("Open local speech settings")
-        self._provider_button.setToolTip("Open AI provider and model settings · " + self.c.provider_summary())
+        self._speech_button.setAccessibleName(speech_full)
+        self._speech_button.setAccessibleDescription("Open local speech settings")
+        self._speech_button.setToolTip("Open local speech settings · " + speech_label)
+        self._provider_button.setToolTip("Open AI provider and model settings · " + provider_summary)
         show_hotkey = self.c.hotkey_enabled() and not narrow
         self._hotkey_label.setVisible(show_hotkey)
         self._hotkey_label.setToolTip(self.c.hotkey_status_text())

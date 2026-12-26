@@ -733,3 +733,54 @@ def test_widgets_ribbon_progress_and_reduced_motion(qt_app):
     assert not toggle.grab().isNull()
     ribbon.close()
     progress.close()
+
+
+def test_home_footer_elision_keeps_full_tooltip_and_accessibility_at_500px(qt_app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QAccessible
+
+    long_model = "very-long-local-model-name-for-narrow-footer"
+    long_speech = "whisper-large-v3-turbo-multilingual-quantized"
+    speech = FakeSpeech(ready=True)
+    controller = make_controller(tmp_path, monkeypatch, speech=speech)
+    try:
+        controller.providers.settings.models[LOCAL] = long_model
+        monkeypatch.setattr(controller, "speech_label", lambda: long_speech)
+        home = HomeWindow(controller)
+        home.resize(500, 640)
+        home.show()
+        qt_app.processEvents()
+
+        provider_full = "AI · " + controller.provider_summary()
+        speech_full = "Speech · " + long_speech
+
+        assert long_model not in home._provider_button.text()
+        assert home._provider_button.text().endswith("…")
+        assert long_model in home._provider_button.toolTip()
+        assert home._provider_button.accessibleName() == provider_full
+        assert home._provider_button.accessibleDescription() == "Open AI provider and model settings"
+
+        provider_iface = QAccessible.queryAccessibleInterface(home._provider_button)
+        if provider_iface is not None:
+            assert provider_iface.text(QAccessible.Text.Name) == provider_full
+            assert provider_iface.text(QAccessible.Text.Description) == "Open AI provider and model settings"
+
+        assert long_speech not in home._speech_button.text()
+        assert home._speech_button.text().endswith("…")
+        assert long_speech in home._speech_button.toolTip()
+        assert home._speech_button.accessibleName() == speech_full
+        assert home._speech_button.accessibleDescription() == "Open local speech settings"
+
+        speech_iface = QAccessible.queryAccessibleInterface(home._speech_button)
+        if speech_iface is not None:
+            assert speech_iface.text(QAccessible.Text.Name) == speech_full
+            assert speech_iface.text(QAccessible.Text.Description) == "Open local speech settings"
+
+        home.resize(760, 840)
+        qt_app.processEvents()
+        assert home._provider_button.text() == provider_full
+        assert home._speech_button.text() == speech_full
+        assert home._provider_button.accessibleName() == provider_full
+        assert home._speech_button.accessibleName() == speech_full
+        home.close()
+    finally:
+        controller.shutdown()
