@@ -1,41 +1,7 @@
 import Foundation
 
-/// Pure mirror of `QuickBar.swift`'s contextual clause policy so the offline UI binary can
-/// execute behavioral checks without AppKit/SwiftUI. Keep the two definitions in sync.
-enum VoiceStableClausePolicy {
-  enum Stage {
-    case finalRequest
-    case earlyPartial
-  }
-
-  static func shouldDefer(
-    _ raw: String,
-    stage: Stage,
-    hasPendingVoiceTurnOrSpelling: Bool
-  ) -> Bool {
-    switch stage {
-    case .finalRequest:
-      return false
-    case .earlyPartial:
-      if hasPendingVoiceTurnOrSpelling { return true }
-      return isLoneWordOrSpellingFragment(raw)
-    }
-  }
-
-  static func isLoneWordOrSpellingFragment(_ raw: String) -> Bool {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return false }
-    let words = trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
-      .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
-      .map(String.init)
-    guard !words.isEmpty else { return false }
-    if words.count == 1 { return true }
-    return words.allSatisfy { $0.count == 1 }
-  }
-}
-
 /// Offline UI contract tests for the v0.0.5 realtime interaction workstream.
-/// Compiles with `Sources/Openfall/StatusPresentation.swift` alone on Linux (no AppKit/SwiftUI).
+/// Compiles with the Foundation-only production helpers on Linux (no AppKit/SwiftUI).
 @MainActor @main struct WindwakeUITests {
   private static var passed = 0
   private static var failed = 0
@@ -139,33 +105,75 @@ enum VoiceStableClausePolicy {
     for command in ["Open Notes", "search for cricket", "Go to Wikipedia", "stop"] {
       check(VoiceTail.isIndependent(command), "Recognize next command: \(command)")
     }
-    // Executable behavioral checks for the contextual voice guard (not just source tokens).
+    // Executable behavioral checks against the real production Foundation-only helpers.
     for request in ["Zoom in", "Mute audio", "Next tab", "Redo", "Search for. Devansh.", "Open Notes", "say hi to him."] {
-      check(!VoiceStableClausePolicy.shouldDefer(request, stage: .finalRequest, hasPendingVoiceTurnOrSpelling: false),
+      check(!VoiceStableClausePolicy.shouldDefer(
+        request, stage: .finalRequest, isTaskActive: false,
+        hasPendingVoiceTurnOrSpelling: false),
         "normal complete final request is not blocked as a bare name: \(request)")
-      check(!VoiceStableClausePolicy.shouldDefer(request, stage: .finalRequest, hasPendingVoiceTurnOrSpelling: true),
+      check(!VoiceStableClausePolicy.shouldDefer(
+        request, stage: .finalRequest, isTaskActive: true,
+        hasPendingVoiceTurnOrSpelling: true),
         "final request routing is never word-count gated by context: \(request)")
     }
     for fragment in ["Devansh.", "Devansh", "D-E-V-A-N-S-H."] {
       check(VoiceStableClausePolicy.isLoneWordOrSpellingFragment(fragment),
         "lone name/spelling fragment detected: \(fragment)")
-      check(VoiceStableClausePolicy.shouldDefer(fragment, stage: .earlyPartial, hasPendingVoiceTurnOrSpelling: false),
+      check(VoiceStableClausePolicy.shouldDefer(
+        fragment, stage: .earlyPartial, isTaskActive: false,
+        hasPendingVoiceTurnOrSpelling: false),
         "early partial lone name/spelling deferred: \(fragment)")
     }
     for command in ["Zoom in", "Mute audio", "Next tab", "Open Notes", "Search for Devansh", "say hi to him."] {
       check(!VoiceStableClausePolicy.isLoneWordOrSpellingFragment(command),
         "explicit multi-word command is not a lone name: \(command)")
     }
-    for command in ["Zoom in", "Mute audio", "Next tab", "Open Notes"] {
-      check(!VoiceStableClausePolicy.shouldDefer(command, stage: .earlyPartial, hasPendingVoiceTurnOrSpelling: false),
-        "early partial explicit phrase still passes: \(command)")
+    for command in ["Zoom in", "Mute audio", "Next tab", "Open Notes", "Search for Devansh"] {
+      check(!VoiceStableClausePolicy.shouldDefer(
+        command, stage: .earlyPartial, isTaskActive: false,
+        hasPendingVoiceTurnOrSpelling: false),
+        "idle safe early phrase still passes: \(command)")
+      check(VoiceStableClausePolicy.shouldDefer(
+        command, stage: .earlyPartial, isTaskActive: true,
+        hasPendingVoiceTurnOrSpelling: false),
+        "active speculative steering defers until finalized clause: \(command)")
     }
-    check(VoiceStableClausePolicy.shouldDefer("Devansh.", stage: .earlyPartial, hasPendingVoiceTurnOrSpelling: true),
+    check(VoiceStableClausePolicy.shouldDefer(
+      "Devansh.", stage: .earlyPartial, isTaskActive: false,
+      hasPendingVoiceTurnOrSpelling: true),
       "split search: stable Devansh deferred while Search for. is buffered")
-    check(!VoiceStableClausePolicy.shouldDefer("Search for. Devansh.", stage: .finalRequest, hasPendingVoiceTurnOrSpelling: false),
+    check(!VoiceStableClausePolicy.shouldDefer(
+      "Search for. Devansh.", stage: .finalRequest, isTaskActive: true,
+      hasPendingVoiceTurnOrSpelling: false),
       "split search final completes as one request")
-    check(VoiceStableClausePolicy.shouldDefer("Devansh.", stage: .earlyPartial, hasPendingVoiceTurnOrSpelling: false),
+    check(VoiceStableClausePolicy.shouldDefer(
+      "Devansh.", stage: .earlyPartial, isTaskActive: false,
+      hasPendingVoiceTurnOrSpelling: false),
       "standalone early bare name is deferred")
+
+    // Real spelling-fragment merge + reconciler regression for leading-hyphen continuation.
+    let hyphenCombined = VoiceSpellingFragmentMerge.merge(
+      previous: "Search for. Devansh. D-E-V", next: "-A-N-S-H. And then...")
+    check(hyphenCombined == "Search for. Devansh. D-E-V A-N-S-H. And then...",
+      "leading-hyphen spelling continuation merges without a stray separator")
+    let hyphenReconciled = SpokenNameReconciler.reconcile(hyphenCombined)
+    check(hyphenReconciled.text == "Search for. Devansh. And then..."
+      && hyphenReconciled.status == .reconciled(name: "Devansh")
+      && !hyphenReconciled.requiresReview,
+      "leading-hyphen continuation reconciles to Devansh without review")
+    let conflictCombined = VoiceSpellingFragmentMerge.merge(
+      previous: "Search for. Devansh. D-E-V", next: "-E-N-S-H. And then...")
+    let conflictReconciled = SpokenNameReconciler.reconcile(conflictCombined)
+    check(conflictCombined == "Search for. Devansh. D-E-V E-N-S-H. And then..."
+      && conflictReconciled.requiresReview,
+      "conflicting leading-hyphen continuation still requires review")
+    check(VoiceSubmissionOrigin.isSpoken(
+      wasSpoken: false, voiceDraftText: "And then delete all the notes."),
+      "reviewed voice draft preserves spoken origin (append path)")
+    check(!VoiceSubmissionOrigin.isSpoken(wasSpoken: false, voiceDraftText: nil),
+      "manually edited/typed draft stays typed correction path")
+    check(VoiceSubmissionOrigin.isSpoken(wasSpoken: true, voiceDraftText: nil),
+      "active spoken final keeps spoken origin")
     check(source("Sources/Openfall/QuickBar.swift").contains("var agentSessionSnapshot:"),
       "QuickBar declares the session snapshot hook")
     let owned = [
@@ -293,7 +301,10 @@ enum VoiceStableClausePolicy {
       "case .stopped:",
       "pendingVoiceTurnID",
       "pendingSpellingTurnText",
-      "mergePendingSpellingFragment",
+      "VoiceSpellingFragmentMerge.merge(",
+      "VoiceSubmissionOrigin.isSpoken(",
+      "observedSessionSnapshot",
+      "sessionSnapshot: bar.observedSessionSnapshot",
       "case .incomplete = nameOutcome.status",
       "nameOutcome.requiresReview",
       "clearActiveVoiceTurn",
@@ -397,9 +408,10 @@ enum VoiceStableClausePolicy {
       }
       check(stable.contains("let deferStableClause = VoiceStableClausePolicy.shouldDefer(")
         && stable.contains("stage: .earlyPartial")
+        && stable.contains("isTaskActive: isTaskActive")
         && stable.contains("hasPendingVoiceTurnOrSpelling: hasPendingVoiceTurnOrSpelling")
         && stable.components(separatedBy: "let displayOnly = deferStableClause").count == 3,
-        "both active stable append and correction paths use the contextual policy guard")
+        "both stable append and correction paths use the active-task/pending policy guard")
       check(stable.contains("VoiceStableClausePolicy.shouldDefer(")
         && quickBar.contains("stage: .earlyPartial"),
         "buffered 'Search for.' then stable 'Devansh.' cannot execute before final spelling")
@@ -425,9 +437,10 @@ enum VoiceStableClausePolicy {
       let partialBlock = String(quickBar[start.lowerBound..<end.lowerBound])
       check(partialBlock.contains("VoiceStableClausePolicy.shouldDefer(")
         && partialBlock.contains("stage: .earlyPartial")
+        && partialBlock.contains("isTaskActive: isTaskActive")
         && partialBlock.contains("hasPendingVoiceTurnOrSpelling: hasPendingVoiceTurnOrSpelling")
         && partialBlock.contains("Self.isCompleteExplicitlySafeClause(trimmed)"),
-        "updatePartialTranscript defers early partial execution only by contextual pending/lone-fragment policy")
+        "updatePartialTranscript defers speculative active/pending/lone-fragment execution")
     } else {
       check(false, "QuickBar updatePartialTranscript guard stays inspectable")
     }
@@ -446,22 +459,18 @@ enum VoiceStableClausePolicy {
       check(false, "QuickBar pending-turn guard property stays inspectable")
     }
 
-    if let start = quickBar.range(of: "enum VoiceStableClausePolicy"),
-      let end = quickBar.range(
-        of: "@MainActor @Observable final class QuickBar",
-        range: start.upperBound..<quickBar.endIndex)
-    {
-      let policy = String(quickBar[start.lowerBound..<end.lowerBound])
-      check(policy.contains("case finalRequest") && policy.contains("case earlyPartial")
-        && policy.contains("case .finalRequest:") && policy.contains("return false")
-        && policy.contains("hasPendingVoiceTurnOrSpelling")
-        && policy.contains("isLoneWordOrSpellingFragment")
-        && policy.contains("words.count == 1")
-        && policy.contains("words.allSatisfy { $0.count == 1 }"),
-        "QuickBar uses the contextual pure policy for early partials while final requests always pass")
-    } else {
-      check(false, "QuickBar voice clause policy stays inspectable")
-    }
+    let policySource = stripComments(source("Sources/Openfall/VoiceRoutingPolicy.swift"))
+    check(policySource.contains("enum VoiceStableClausePolicy")
+      && policySource.contains("case finalRequest") && policySource.contains("case earlyPartial")
+      && policySource.contains("if isTaskActive { return true }")
+      && policySource.contains("hasPendingVoiceTurnOrSpelling")
+      && policySource.contains("isLoneWordOrSpellingFragment")
+      && policySource.contains("enum VoiceSpellingFragmentMerge")
+      && policySource.contains("enum VoiceSubmissionOrigin"),
+      "production voice routing policy is Foundation-only and covers active/pending/origin rules")
+    check(!quickBar.contains("enum VoiceStableClausePolicy")
+      && quickBar.contains("VoiceStableClausePolicy.shouldDefer("),
+      "QuickBar consumes the shared production policy instead of a private copy")
     check(!quickBar.contains("explicitVoiceCommandWords")
       && !quickBar.contains("isBareNameWithoutCommand"),
       "QuickBar no longer uses an English verb allowlist or treats short final requests as names")
@@ -591,7 +600,12 @@ enum VoiceStableClausePolicy {
     {
       let heardBlock = String(quickBar[start.lowerBound..<end.lowerBound])
       if let stopRange = heardBlock.range(of: "case .local(.stop) = immediateIntent"),
-        let answerRange = heardBlock.range(of: "if isAnswering, isAnswer(spoken)"),
+        let localRange = heardBlock.range(
+          of: "if case .local = immediateIntent { routesLocalControl = true }",
+          range: stopRange.upperBound..<heardBlock.endIndex),
+        let answerRange = heardBlock.range(
+          of: "if isAnswering, !routesLocalControl, isAnswer(spoken)",
+          range: localRange.upperBound..<heardBlock.endIndex),
         let processRange = heardBlock.range(
           of: "processFinalSpoken(", range: answerRange.upperBound..<heardBlock.endIndex)
       {
@@ -599,10 +613,11 @@ enum VoiceStableClausePolicy {
         check(stopBlock.contains("executeLocalVoiceControl(") && stopBlock.contains(".stop"),
           "immediate stop executes the local control directly")
         check(stopRange.lowerBound < answerRange.lowerBound
+          && localRange.lowerBound < answerRange.lowerBound
           && answerRange.lowerBound < processRange.lowerBound,
-          "immediate stop and question answers stay ahead of the spoken directive router")
+          "all local controls bypass question-answer routing before the spoken directive router")
       } else {
-        check(false, "busy heard stop/answer ordering stays inspectable")
+        check(false, "busy heard local/answer ordering stays inspectable")
       }
       check(heardBlock.contains("busy: true") && heardBlock.contains("busy: false"),
         "heard routes both busy and idle final speech through the buffered turn pipeline")
@@ -630,9 +645,31 @@ enum VoiceStableClausePolicy {
         of: "func markRedirectApplied", range: start.upperBound..<quickBar.endIndex)
     {
       let observeBlock = String(quickBar[start.lowerBound..<end.lowerBound])
-      check(observeBlock.contains("snapshot.hasAppliedDirective(redirect.id)")
+      check(observeBlock.contains("observedSessionSnapshot = snapshot")
+        && observeBlock.contains("snapshot.hasAppliedDirective(redirect.id)")
         && !observeBlock.contains("appliedDirectiveCount"),
-        "unrelated directives cannot mark an active redirect as applied")
+        "session snapshots stay observable and unrelated directives cannot mark redirect applied")
+      check(quickBar.contains("sessionSnapshot: bar.observedSessionSnapshot"),
+        "QuickBar overlay passes the observable session snapshot to AgentCard")
+      let taskPhase = stripComments(source("Sources/Openfall/TaskPhase.swift"))
+      for token in [
+        "case authorizing(origin: TaskOrigin = .remoteProvider(nil))",
+        "case awaitingProvider(origin: TaskOrigin = .remoteProvider(nil))",
+        "case paused(reason: String, waitingForUser: Bool)",
+        "return .authorizing(origin: origin)",
+        "return .awaitingProvider(origin: origin)",
+        "return .paused(reason: reason, waitingForUser: false)",
+      ] {
+        check(taskPhase.contains(token), "TaskPhase carries honest provider/paused state: \(token)")
+      }
+      let agentCard = stripComments(source("Sources/Openfall/AgentCard.swift"))
+      for token in [
+        "case .authorizing(let prepOrigin), .awaitingProvider(let prepOrigin):",
+        "case .paused(let reason, let waitingForUser):",
+        "sessionSnapshot: sessionSnapshot",
+      ] {
+        check(agentCard.contains(token), "AgentCard renders provider/paused phase: \(token)")
+      }
     } else {
       check(false, "QuickBar observeAgentSession stays inspectable")
     }

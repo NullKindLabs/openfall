@@ -34,8 +34,13 @@ trap 'rm -rf "$tmp"' EXIT
 
 owned=(
   Sources/Openfall/StatusPresentation.swift
+  Sources/Openfall/VoiceRoutingPolicy.swift
   Sources/Openfall/AppModel.swift
   Sources/Openfall/QuickBar.swift
+  Sources/Openfall/TaskPhase.swift
+  Sources/Openfall/AgentCard.swift
+  Sources/Openfall/AirflowRibbon.swift
+  Sources/Openfall/WindwakeMark.swift
   Sources/Openfall/HomeWindow.swift
   Sources/Openfall/Panel.swift
   Sources/Openfall/SettingsPages.swift
@@ -49,8 +54,12 @@ owned=(
   Sources/Openfall/StatusPresentation.swift Tests/StatusTests/WindwakeStatusTests.swift
 "$tmp/status-tests"
 
+# UI regression tests compile the real Foundation-only production helpers (no mirrored copies).
 "$swiftc_bin" -swift-version 6 -o "$tmp/ui-tests" \
-  Sources/Openfall/StatusPresentation.swift Tests/UITests/WindwakeUITests.swift
+  Sources/Openfall/StatusPresentation.swift \
+  Sources/Openfall/VoiceRoutingPolicy.swift \
+  Sources/OpenfallCore/SpokenNameReconciler.swift \
+  Tests/UITests/WindwakeUITests.swift
 "$tmp/ui-tests" "$root"
 
 echo "PASS v005 UI offline checks"

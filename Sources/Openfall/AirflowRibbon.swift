@@ -231,7 +231,7 @@ struct StateBadge: View {
     case .startingMic, .typing:
       Image(systemName: phase.symbol)
         .font(Look.ours(10.5, .semibold))
-    case .transcribing, .preparing, .acting:
+    case .transcribing, .preparing, .authorizing, .awaitingProvider, .acting:
       if reduceMotion {
         Image(systemName: phase.symbol)
           .font(Look.ours(10.5, .semibold))
@@ -245,7 +245,7 @@ struct StateBadge: View {
               .frame(width: 13, height: 13)
           }
       }
-    case .needsApproval, .needsInput, .completed, .cancelled, .failed:
+    case .paused, .needsApproval, .needsInput, .completed, .cancelled, .failed:
       Image(systemName: phase.symbol)
         .font(Look.ours(10.5, .semibold))
     }

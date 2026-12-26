@@ -15,7 +15,9 @@ struct HomeWindow: View {
 
   private var bar: QuickBar { model.bar }
   private var task: AgentLoop { model.agent.loop }
-  private var phase: TaskPhase { TaskPhase.from(bar: bar, loop: task) }
+  private var phase: TaskPhase {
+    TaskPhase.from(bar: bar, loop: task, sessionSnapshot: model.agentSessionSnapshot)
+  }
   private var showsActiveCard: Bool { task.state != .idle }
 
   var body: some View {

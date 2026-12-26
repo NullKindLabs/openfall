@@ -192,6 +192,9 @@ enum TaskPhase: Equatable, Sendable {
   case typing
   case transcribing
   case preparing(grace: Duration?, origin: TaskOrigin = .remoteProvider(nil))
+  case authorizing(origin: TaskOrigin = .remoteProvider(nil))
+  case awaitingProvider(origin: TaskOrigin = .remoteProvider(nil))
+  case paused(reason: String, waitingForUser: Bool)
   case acting(target: String?, detail: String, origin: TaskOrigin = .remoteProvider(nil))
   case needsApproval(ApprovalDetails)
   case needsInput(String)
@@ -207,6 +210,9 @@ enum TaskPhase: Equatable, Sendable {
     case .typing: "Drafting"
     case .transcribing: "Transcribing"
     case .preparing: "Preparing"
+    case .authorizing: "Authorizing"
+    case .awaitingProvider: "Waiting"
+    case .paused: "Paused"
     case .acting: "Working"
     case .needsApproval: "Needs approval"
     case .needsInput: "Needs input"
@@ -224,6 +230,9 @@ enum TaskPhase: Equatable, Sendable {
     case .typing: "text.cursor"
     case .transcribing: "waveform.and.magnifyingglass"
     case .preparing: "ellipsis"
+    case .authorizing: "key.fill"
+    case .awaitingProvider: "ellipsis"
+    case .paused: "pause.circle.fill"
     case .acting: "arrow.trianglehead.2.clockwise"
     case .needsApproval: "hand.raised.fill"
     case .needsInput: "questionmark.bubble.fill"
@@ -235,9 +244,10 @@ enum TaskPhase: Equatable, Sendable {
 
   var origin: TaskOrigin {
     switch self {
-    case .idle, .typing: .unknown
+    case .idle, .typing, .paused: .unknown
     case .startingMic, .listening, .transcribing: .localSpeech
     case .preparing(let grace, let origin): grace != nil ? .localCommand : origin
+    case .authorizing(let origin), .awaitingProvider(let origin): origin
     case .acting(_, _, let origin): origin
     case .needsApproval, .needsInput: .unknown
     case .completed(_, let origin): origin
@@ -255,6 +265,10 @@ enum TaskPhase: Equatable, Sendable {
     case .transcribing: .localProcessing
     case .preparing(let grace, let origin):
       grace != nil ? .localProcessing : Self.activitySource(for: origin, fallback: .remoteRequest(nil))
+    case .authorizing(let origin), .awaitingProvider(let origin):
+      Self.activitySource(for: origin, fallback: .remoteRequest(nil))
+    case .paused(_, let waitingForUser):
+      waitingForUser ? .waitingForUser : .localProcessing
     case .acting(_, _, let origin):
       Self.activitySource(for: origin, fallback: .remoteRequest(nil))
     case .needsApproval, .needsInput: .waitingForUser
@@ -273,14 +287,16 @@ enum TaskPhase: Equatable, Sendable {
 
   var isActive: Bool {
     switch self {
-    case .startingMic, .listening, .transcribing, .preparing, .acting, .needsApproval, .needsInput: true
+    case .startingMic, .listening, .transcribing, .preparing, .authorizing, .awaitingProvider,
+      .paused, .acting, .needsApproval, .needsInput:
+      true
     default: false
     }
   }
 
   var showsProgressLine: Bool {
     switch self {
-    case .transcribing, .preparing, .acting: true
+    case .transcribing, .preparing, .authorizing, .awaitingProvider, .acting: true
     default: false
     }
   }
@@ -300,12 +316,29 @@ enum TaskPhase: Equatable, Sendable {
     return .failed(safe.isEmpty ? "The task stopped with an error." : safe, origin: resolvedOrigin)
   }
 
-  @MainActor static func from(loop: AgentLoop, origin: TaskOrigin = .unknown) -> TaskPhase {
+  @MainActor static func from(
+    loop: AgentLoop,
+    origin: TaskOrigin = .unknown,
+    sessionSnapshot: AgentSessionSnapshot? = nil
+  ) -> TaskPhase {
+    let sessionPhase = sessionSnapshot?.phase ?? loop.sessionPhase
+    // A manual pause at a safe boundary wins over thinking/acting; leave prompt-driven pauses
+    // as needsApproval/needsInput so the pending decision stays visible.
+    if case .paused(let reason, let waiting) = sessionPhase, !waiting {
+      return .paused(reason: reason, waitingForUser: false)
+    }
     switch loop.state {
     case .idle:
       return .idle
     case .thinking:
-      return .preparing(grace: nil, origin: origin)
+      switch sessionPhase {
+      case .loadingCredentials:
+        return .authorizing(origin: origin)
+      case .awaitingProvider:
+        return .awaitingProvider(origin: origin)
+      default:
+        return .preparing(grace: nil, origin: origin)
+      }
     case .acting:
       let last = loop.log.last?.text
       let target = inferTargetApp(from: loop.log)
@@ -339,9 +372,14 @@ enum TaskPhase: Equatable, Sendable {
       origin: origin)
   }
 
-  @MainActor static func from(bar: QuickBar, loop: AgentLoop?) -> TaskPhase {
+  @MainActor static func from(
+    bar: QuickBar,
+    loop: AgentLoop?,
+    sessionSnapshot: AgentSessionSnapshot? = nil
+  ) -> TaskPhase {
     if let loop, loop.state != .idle {
-      return from(loop: loop, origin: bar.currentAgentOrigin)
+      return from(
+        loop: loop, origin: bar.currentAgentOrigin, sessionSnapshot: sessionSnapshot)
     }
     if bar.mic.isTranscribing {
       return .transcribing
@@ -410,8 +448,10 @@ enum TaskPhase: Equatable, Sendable {
 
   func tintColor() -> Color {
     switch self {
-    case .idle, .typing, .cancelled: Look.quiet
-    case .startingMic, .listening, .transcribing, .preparing, .acting: Look.falls
+    case .idle, .typing, .cancelled, .paused: Look.quiet
+    case .startingMic, .listening, .transcribing, .preparing, .authorizing, .awaitingProvider,
+      .acting:
+      Look.falls
     case .needsApproval, .needsInput: Look.amber
     case .completed: Look.moss
     case .failed: Look.danger

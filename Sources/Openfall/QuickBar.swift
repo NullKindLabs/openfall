@@ -4,41 +4,6 @@ import Carbon.HIToolbox
 import OpenfallCore
 import SwiftUI
 
-/// Contextual guard for voice clauses. Normal complete final requests always pass through; only
-/// early partials wait when a buffered turn/spelling is pending or the clause is a lone name or
-/// spelled-letter fragment. The production helper and executable UI tests share this exact logic.
-enum VoiceStableClausePolicy {
-  enum Stage {
-    case finalRequest
-    case earlyPartial
-  }
-
-  static func shouldDefer(
-    _ raw: String,
-    stage: Stage,
-    hasPendingVoiceTurnOrSpelling: Bool
-  ) -> Bool {
-    switch stage {
-    case .finalRequest:
-      return false
-    case .earlyPartial:
-      if hasPendingVoiceTurnOrSpelling { return true }
-      return isLoneWordOrSpellingFragment(raw)
-    }
-  }
-
-  static func isLoneWordOrSpellingFragment(_ raw: String) -> Bool {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return false }
-    let words = trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
-      .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
-      .map(String.init)
-    guard !words.isEmpty else { return false }
-    if words.count == 1 { return true }
-    return words.allSatisfy { $0.count == 1 }
-  }
-}
-
 /// The compact Windwake Airflow overlay that ⌥Space opens over any app, and the ear for the wake phrase.
 /// Non-activating so it never steals frontmost focus merely to display progress; stays in sync with
 /// `AgentLoop` so there is one state source and no duplicate bars.
@@ -65,6 +30,8 @@ enum VoiceStableClausePolicy {
   @ObservationIgnored var task: AgentLoop?
   /// Live observation status reported by `DesktopWorld.onStatus`.
   var observationStatus = ""
+  /// Latest coherent session snapshot stored observably so overlay provider/paused phases render.
+  private(set) var observedSessionSnapshot: AgentSessionSnapshot?
 
   /// Starts the agent for a request made over an app; returns why it cannot.
   @ObservationIgnored var startAgent: ((_ goal: String, _ front: String?) -> String?)?
@@ -410,7 +377,9 @@ enum VoiceStableClausePolicy {
   }
 
   /// Unified UI phase mapped from this bar and its attached `AgentLoop`.
-  var phase: TaskPhase { TaskPhase.from(bar: self, loop: task) }
+  var phase: TaskPhase {
+    TaskPhase.from(bar: self, loop: task, sessionSnapshot: observedSessionSnapshot)
+  }
 
   init(isCheck: Bool = false, speech: LocalSpeechService? = nil) {
     self.isCheck = isCheck
@@ -1084,6 +1053,7 @@ enum VoiceStableClausePolicy {
       && allowExecution
       && !VoiceStableClausePolicy.shouldDefer(
         trimmed, stage: .earlyPartial,
+        isTaskActive: isTaskActive,
         hasPendingVoiceTurnOrSpelling: hasPendingVoiceTurnOrSpelling)
       && acceptsVoiceSafeClauses
       && !isVisualConsentPending
@@ -1156,6 +1126,7 @@ enum VoiceStableClausePolicy {
       )
       let deferStableClause = VoiceStableClausePolicy.shouldDefer(
         clause.text, stage: .earlyPartial,
+        isTaskActive: isTaskActive,
         hasPendingVoiceTurnOrSpelling: hasPendingVoiceTurnOrSpelling)
 
       switch decision.intent {
@@ -1667,7 +1638,10 @@ enum VoiceStableClausePolicy {
           .stop, id: stopID, text: candidate, hadPendingTurn: hadPending)
         return
       }
-      if isAnswering, isAnswer(spoken) {
+      // Local host controls stay local even while a question is pending; other speech answers it.
+      var routesLocalControl = false
+      if case .local = immediateIntent { routesLocalControl = true }
+      if isAnswering, !routesLocalControl, isAnswer(spoken) {
         clearActiveVoiceTurn()
         answerAgent?(spoken)
         return
@@ -1733,33 +1707,6 @@ enum VoiceStableClausePolicy {
   private func reconcileVoiceNames(_ rawText: String) -> SpokenNameOutcome {
     spokenNameReconciler.reset()
     return spokenNameReconciler.ingest(rawText)
-  }
-
-  private static func mergePendingSpellingFragment(previous: String, next: String) -> String {
-    let prior = previous.trimmingCharacters(in: .whitespacesAndNewlines)
-    let incoming = next.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !prior.isEmpty else { return incoming }
-    guard !incoming.isEmpty else { return prior }
-    let priorWords = normalizedVoiceWords(prior)
-    let incomingWords = normalizedVoiceWords(incoming)
-    guard !priorWords.isEmpty, !incomingWords.isEmpty else { return prior + " " + incoming }
-    if incomingWords.starts(with: priorWords) { return incoming }
-    let limit = min(priorWords.count, incomingWords.count)
-    var overlap = 0
-    for count in stride(from: limit, through: 1, by: -1) {
-      if Array(priorWords.suffix(count)) == Array(incomingWords.prefix(count)) {
-        if count >= 2 || (incomingWords.first?.count ?? 0) >= 4 {
-          overlap = count
-          break
-        }
-      }
-    }
-    guard overlap > 0 else { return prior + " " + incoming }
-    var tail = dropLeadingVoiceWords(overlap, from: incoming)
-    while let first = tail.first, first == "-" || first == "–" || first == "—" || first == "," {
-      tail.removeFirst()
-    }
-    return tail.isEmpty ? prior : prior + " " + tail
   }
 
   private func executeLocalVoiceControl(
@@ -1877,7 +1824,7 @@ enum VoiceStableClausePolicy {
     }
 
     if let pendingRaw = pendingSpellingTurnText {
-      let combined = Self.mergePendingSpellingFragment(previous: pendingRaw, next: trimmed)
+      let combined = VoiceSpellingFragmentMerge.merge(previous: pendingRaw, next: trimmed)
       let nameCheck = reconcileVoiceNames(combined)
       if case .incomplete = nameCheck.status {
         let promptDecision = VoiceDirectiveIntent.resolve(
@@ -2253,6 +2200,9 @@ enum VoiceStableClausePolicy {
 
   /// Applies session snapshot updates so accepted redirects leave the pending state once drained.
   func observeAgentSession(_ snapshot: AgentSessionSnapshot) {
+    if observedSessionSnapshot != snapshot {
+      observedSessionSnapshot = snapshot
+    }
     guard let redirect = activeRedirect, redirect.status == .sendingRedirect,
       snapshot.hasAppliedDirective(redirect.id)
     else { return }
@@ -2360,9 +2310,11 @@ enum VoiceStableClausePolicy {
 
   private var taskBannerKind: TaskBannerKind {
     guard showsTask, let task else { return .none }
-    switch TaskPhase.from(loop: task, origin: currentAgentOrigin) {
+    switch TaskPhase.from(
+      loop: task, origin: currentAgentOrigin, sessionSnapshot: observedSessionSnapshot)
+    {
     case .idle, .startingMic, .listening, .typing, .transcribing: return .none
-    case .preparing, .acting: return .working
+    case .preparing, .authorizing, .awaitingProvider, .acting, .paused: return .working
     case .needsApproval: return .confirming
     case .needsInput: return .asking
     case .completed: return .completed
@@ -2420,8 +2372,10 @@ enum VoiceStableClausePolicy {
 
   func submit() {
     let request = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    let recordedDelayMs = wasSpoken ? lastStartDelayMs : 0
-    let recordedSTTMs = wasSpoken ? pendingSTTMs : nil
+    let isSpokenRequest = VoiceSubmissionOrigin.isSpoken(
+      wasSpoken: wasSpoken, voiceDraftText: voiceDraftText)
+    let recordedDelayMs = isSpokenRequest ? lastStartDelayMs : 0
+    let recordedSTTMs = isSpokenRequest ? pendingSTTMs : nil
     pauseStart()
     guard !request.isEmpty, isOpen else { return }
     guard request.count <= 1000 else {
@@ -2429,10 +2383,12 @@ enum VoiceStableClausePolicy {
       return
     }
     if isTaskActive {
-      let disposition = submitBusyInstruction(request, source: wasSpoken ? .voice : .typed)
+      let disposition = submitBusyInstruction(
+        request, source: isSpokenRequest ? .voice : .typed)
       switch disposition {
       case .steered, .queued, .stopRequested:
         text = ""
+        voiceDraftText = nil
       case .approvalBlocked, .queueFull, .ignoredEmpty:
         break
       }
@@ -2454,7 +2410,7 @@ enum VoiceStableClausePolicy {
     runStartedAt = started
     performance = PerformanceFeedback(
       routeLabel: routeLabel,
-      isPatient: isPatient && wasSpoken,
+      isPatient: isPatient && isSpokenRequest,
       isActive: true,
       sttMs: recordedSTTMs,
       dispatchDelayMs: recordedDelayMs
@@ -2473,7 +2429,7 @@ enum VoiceStableClausePolicy {
       listenAgain()
     case .open, .search, .site:
       lastLocalOutcomeOrigin = .localCommand
-      if wasSpoken { opened = (request, .now) }
+      if isSpokenRequest { opened = (request, .now) }
       text = ""
       message = "Opening…"
       releaseKeyboard()
@@ -2502,8 +2458,12 @@ enum VoiceStableClausePolicy {
       if let problem = startAgent?(request, name) {
         if problem.lowercased().contains("running") {
           // Race with an active task starting: keep the instruction instead of dropping it.
-          let disposition = submitBusyInstruction(request, source: wasSpoken ? .voice : .typed)
-          if case .queued = disposition { text = "" }
+          let disposition = submitBusyInstruction(
+            request, source: isSpokenRequest ? .voice : .typed)
+          if case .queued = disposition {
+            text = ""
+            voiceDraftText = nil
+          }
           return
         }
         finalizePerformance(outcomeLabel: "failed", active: false)
@@ -2666,6 +2626,7 @@ private struct QuickBarView: View {
         if bar.showsTask, let task = bar.task {
           AgentCard(
             loop: task,
+            sessionSnapshot: bar.observedSessionSnapshot,
             isCard: false,
             isListening: { bar.isAnswering },
             observationStatus: { bar.observationStatus },

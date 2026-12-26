@@ -27,7 +27,9 @@ struct AgentCard: View {
   @FocusState private var isReplying: Bool
 
   private var runOrigin: TaskOrigin { origin() }
-  private var phase: TaskPhase { TaskPhase.from(loop: loop, origin: runOrigin) }
+  private var phase: TaskPhase {
+    TaskPhase.from(loop: loop, origin: runOrigin, sessionSnapshot: sessionSnapshot)
+  }
   private var failureDiagnostics: FailureDiagnostics? {
     guard case .failed(let reason, let resolvedOrigin) = phase else { return nil }
     return FailureDiagnostics.classify(
@@ -175,6 +177,20 @@ struct AgentCard: View {
         TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
           .statusText
       }
+    case .authorizing(let prepOrigin), .awaitingProvider(let prepOrigin):
+      if !live.isEmpty {
+        live
+      } else {
+        let origin = prepOrigin == .unknown ? runOrigin : prepOrigin
+        TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
+          .statusText
+      }
+    case .paused(let reason, let waitingForUser):
+      if waitingForUser {
+        "Paused until you respond"
+      } else {
+        reason.isEmpty ? "Paused" : "Paused · \(reason)"
+      }
     case .acting(let target, let detail, _):
       if !live.isEmpty {
         live
@@ -192,10 +208,18 @@ struct AgentCard: View {
   }
 
   private var statusSubtitleAccessibility: String {
-    if case .preparing = phase, liveStatus.isEmpty {
-      let origin = phase.origin == .unknown ? runOrigin : phase.origin
-      return TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
-        .accessibilityLabel
+    switch phase {
+    case .preparing, .authorizing, .awaitingProvider:
+      if liveStatus.isEmpty {
+        let origin = phase.origin == .unknown ? runOrigin : phase.origin
+        return TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
+          .accessibilityLabel
+      }
+    case .paused(let reason, let waitingForUser):
+      return waitingForUser
+        ? "Paused until you respond." : (reason.isEmpty ? "Paused." : "Paused. \(reason)")
+    default:
+      break
     }
     return statusSubtitle
   }
