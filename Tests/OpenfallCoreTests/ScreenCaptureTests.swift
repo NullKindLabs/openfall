@@ -41,6 +41,8 @@ struct ScreenCaptureTests {
 
   private func sampleFrame(
     id: UUID = UUID(),
+    capturedAt: Date = Date(),
+    source: CaptureFrameSource = .still,
     appName: String = "Brave Browser",
     bundleID: String? = "com.brave.Browser",
     windowID: UInt32? = 101,
@@ -53,13 +55,12 @@ struct ScreenCaptureTests {
     height: Int = 480,
     isSensitive: Bool = false,
     targetApproved: Bool = true,
-    capturedAt: Date = Date(),
     taskID: UUID? = nil
   ) -> CapturedFrame {
     CapturedFrame(
       id: id,
       capturedAt: capturedAt,
-      source: .still,
+      source: source,
       targetAppName: appName,
       targetBundleID: bundleID,
       targetWindowID: windowID,
@@ -873,6 +874,715 @@ struct ScreenCaptureTests {
     }
   }
 
+  func capturePolicyModesGateLiveAndLocalReplaySafely() throws {
+    expect(!ObservationMode.accessibility.usesScreenCapture)
+    expect(ObservationMode.screenshot.usesScreenCapture)
+    expect(ObservationMode.live.usesScreenCapture)
+    expect(ObservationMode.adaptive.usesScreenCapture)
+    expect(!ObservationMode.screenshot.streamsLive)
+    expect(ObservationMode.live.streamsLive)
+    expect(ObservationMode.adaptive.streamsLive)
+    expect(!ObservationMode.accessibility.streamsLive)
+
+    expect(ObservationMode.live.requiresContinuousStream)
+    expect(!ObservationMode.adaptive.requiresContinuousStream)
+    expect(!ObservationMode.screenshot.requiresContinuousStream)
+    expect(!ObservationMode.accessibility.requiresContinuousStream)
+
+    expect(ObservationMode.screenshot.allowsStillCapture)
+    expect(ObservationMode.adaptive.allowsStillCapture)
+    expect(!ObservationMode.live.allowsStillCapture)
+    expect(!ObservationMode.accessibility.allowsStillCapture)
+
+    expect(ObservationMode.live.allowsLiveStream)
+    expect(ObservationMode.adaptive.allowsLiveStream)
+    expect(!ObservationMode.screenshot.allowsLiveStream)
+    expect(!ObservationMode.accessibility.allowsLiveStream)
+
+    expect(ObservationMode.live.allowsLocalReplayRecording)
+    expect(ObservationMode.adaptive.allowsLocalReplayRecording)
+    expect(!ObservationMode.screenshot.allowsLocalReplayRecording)
+    expect(!ObservationMode.accessibility.allowsLocalReplayRecording)
+
+    let decoded = try JSONDecoder().decode(CapturePolicy.self, from: Data("{}".utf8))
+    expect(decoded.liveWarmupTimeoutSeconds == 5.0)
+    expect(decoded.liveRetryBackoffSeconds == 3.0)
+    expect(decoded.capturesAudio == false)
+    expect(decoded.allowsVideoUpload == false)
+    expect(decoded.allowsUnseenFrameUpload == false)
+
+    let custom = CapturePolicy(
+      mode: .live,
+      localReplayRecordingEnabled: true,
+      liveWarmupTimeoutSeconds: 7.5,
+      liveRetryBackoffSeconds: 4.25
+    )
+    let roundTrip = try JSONDecoder().decode(CapturePolicy.self, from: JSONEncoder().encode(custom))
+    expect(roundTrip == custom)
+    expect(roundTrip.effectiveLocalReplayRecordingEnabled)
+    expect(roundTrip.capturesAudio == false)
+    expect(roundTrip.allowsVideoUpload == false)
+    expect(roundTrip.allowsUnseenFrameUpload == false)
+
+    let clamped = CapturePolicy(
+      mode: .live,
+      liveWarmupTimeoutSeconds: 0,
+      liveRetryBackoffSeconds: 99
+    )
+    expect(clamped.liveWarmupTimeoutSeconds == 1.0)
+    expect(clamped.liveRetryBackoffSeconds == 60.0)
+    expect(CapturePolicy(mode: .accessibility, localReplayRecordingEnabled: true).effectiveLocalReplayRecordingEnabled == false)
+    expect(CapturePolicy(mode: .screenshot, localReplayRecordingEnabled: true).effectiveLocalReplayRecordingEnabled == false)
+    expect(CapturePolicy(mode: .live, localReplayRecordingEnabled: true).effectiveLocalReplayRecordingEnabled)
+    expect(CapturePolicy(mode: .adaptive, localReplayRecordingEnabled: true).effectiveLocalReplayRecordingEnabled)
+    expect(CapturePolicy(mode: .live, localReplayRecordingEnabled: false).effectiveLocalReplayRecordingEnabled == false)
+
+    expect(LiveObservationRouter.shouldStartContinuousStream(for: CapturePolicy(mode: .live)))
+    expect(
+      LiveObservationRouter.shouldStartContinuousStream(
+        for: CapturePolicy(mode: .live, localReplayRecordingEnabled: false)
+      )
+    )
+    expect(!LiveObservationRouter.shouldStartContinuousStream(for: CapturePolicy(mode: .adaptive)))
+    expect(
+      LiveObservationRouter.shouldStartContinuousStream(
+        for: CapturePolicy(mode: .adaptive, localReplayRecordingEnabled: true)
+      )
+    )
+    expect(
+      !LiveObservationRouter.shouldStartContinuousStream(
+        for: CapturePolicy(mode: .screenshot, localReplayRecordingEnabled: true)
+      )
+    )
+    expect(
+      !LiveObservationRouter.shouldStartContinuousStream(
+        for: CapturePolicy(mode: .accessibility, localReplayRecordingEnabled: true)
+      )
+    )
+
+    let base = CapturePolicy(mode: .live)
+    expect(!base.requiresLiveStreamRestart(comparedTo: base))
+    var changed = base
+    changed.mode = .adaptive
+    expect(changed.requiresLiveStreamRestart(comparedTo: base))
+    changed = base
+    changed.target = .application(bundleID: "com.apple.Notes", appName: "Notes")
+    expect(changed.requiresLiveStreamRestart(comparedTo: base))
+    changed = base
+    changed.exclusions.toggleExcludedWindowID(404)
+    expect(changed.requiresLiveStreamRestart(comparedTo: base))
+    changed = base
+    changed.localReplayRecordingEnabled = true
+    expect(changed.requiresLiveStreamRestart(comparedTo: base))
+    changed = base
+    changed.sampleIntervalSeconds = 2.0
+    expect(changed.requiresLiveStreamRestart(comparedTo: base))
+    changed = base
+    changed.changeThreshold = 0.1
+    expect(changed.requiresLiveStreamRestart(comparedTo: base))
+    changed = base
+    changed.maxBufferedFrames = 4
+    expect(changed.requiresLiveStreamRestart(comparedTo: base))
+    changed = base
+    changed.maxImageDimension = 1024
+    expect(changed.requiresLiveStreamRestart(comparedTo: base))
+    changed = base
+    changed.imageDetail = .high
+    expect(changed.requiresLiveStreamRestart(comparedTo: base))
+    changed = base
+    changed.liveWarmupTimeoutSeconds = 12
+    expect(changed.requiresLiveStreamRestart(comparedTo: base))
+    changed = base
+    changed.maxFrameAgeSeconds = 60
+    changed.liveRetryBackoffSeconds = 10
+    expect(!changed.requiresLiveStreamRestart(comparedTo: base))
+  }
+
+  func changeDetectorRejectsStaleAndOutOfOrderFrames() {
+    var detector = FrameChangeDetector(threshold: 0.05, minimumIntervalSeconds: 1.5)
+    let flatA = VisualFrameSignature(width: 4, height: 4, luma: Array(repeating: 100, count: 16))!
+    let flatB = VisualFrameSignature(width: 4, height: 4, luma: Array(repeating: 180, count: 16))!
+
+    let initial = detector.evaluate(signature: flatA, at: 10.0)
+    expect(initial.shouldSample && initial.decision == .initialFrame)
+    expect(detector.lastEvaluatedAt == 10.0 && detector.lastDelta == 1.0)
+
+    let stale = detector.evaluate(signature: flatB, at: 9.5)
+    expect(!stale.shouldSample && stale.decision == .staleTimestamp && stale.delta == 0)
+    expect(detector.skippedStaleCount == 1)
+    expect(detector.lastSampledAt == 10.0 && detector.lastSampledSignature == flatA)
+
+    let cooldown = detector.evaluate(signature: flatB, at: 10.5)
+    expect(!cooldown.shouldSample && cooldown.decision == .cooldownActive)
+    expect(detector.lastEvaluatedAt == 10.5)
+
+    let backwards = detector.evaluate(signature: flatB, at: 10.25)
+    expect(!backwards.shouldSample && backwards.decision == .staleTimestamp)
+    expect(detector.skippedStaleCount == 2)
+    expect(detector.lastEvaluatedAt == 10.5)
+
+    let changed = detector.evaluate(signature: flatB, at: 12.0)
+    expect(changed.shouldSample && changed.decision == .significantChange)
+    expect(changed.delta > 0.3 && detector.lastDelta == changed.delta)
+    expect(detector.sampledCount == 2)
+
+    let tiny = VisualFrameSignature(width: 4, height: 4, luma: Array(repeating: 181, count: 16))!
+    let idle = detector.evaluate(signature: tiny, at: 13.6)
+    expect(!idle.shouldSample && idle.decision == .unchanged)
+    expect(detector.skippedIdleCount == 1)
+    expect(detector.lastDelta > 0 && detector.lastDelta < 0.05)
+
+    let invalid = detector.evaluate(signature: nil, at: 15.0)
+    expect(!invalid.shouldSample && invalid.decision == .invalidSignature)
+
+    detector.reset()
+    expect(detector.lastSampledSignature == nil && detector.lastSampledAt == nil)
+    expect(detector.lastEvaluatedAt == nil && detector.lastDelta == 0)
+    expect(detector.sampledCount == 0 && detector.skippedIdleCount == 0)
+    expect(detector.skippedCooldownCount == 0 && detector.skippedStaleCount == 0)
+  }
+
+  func boundedBufferDropsStaleFramesInsteadOfResurrectingThem() {
+    let now = Date()
+    let taskID = UUID()
+    let fresh = sampleFrame(capturedAt: now, source: .liveSample, taskID: taskID)
+    let stale = sampleFrame(capturedAt: now.addingTimeInterval(-120), source: .liveSample, taskID: taskID)
+
+    var buffer = BoundedFrameBuffer<CapturedFrame>(capacity: 2)
+    buffer.append(stale)
+    buffer.append(fresh)
+    let taken = buffer.takeLatestIfValid {
+      LiveObservationRouter.isFresh($0, maxAge: 30, now: now)
+    }
+    expect(taken == fresh)
+    expect(buffer.isEmpty)
+    expect(buffer.droppedStaleCount == 0)
+
+    buffer.append(stale)
+    expect(
+      buffer.takeLatestIfValid {
+        LiveObservationRouter.isFresh($0, maxAge: 30, now: now)
+      } == nil
+    )
+    expect(buffer.isEmpty && buffer.droppedStaleCount == 1)
+
+    buffer.append(stale)
+    buffer.append(stale)
+    expect(buffer.takeLatestIfValid { _ in false } == nil)
+    expect(buffer.droppedStaleCount == 3)
+
+    var small = BoundedFrameBuffer<Int>(capacity: 1)
+    small.append(1)
+    small.append(2)
+    expect(small.count == 1 && small.latest == 2 && small.droppedCount == 1)
+  }
+
+  private func targetSnapshot() -> ActiveCaptureTarget {
+    ActiveCaptureTarget(
+      appName: "Brave Browser",
+      bundleID: "com.brave.Browser",
+      pid: 100,
+      windowTitle: "Docs",
+      windowID: 101,
+      scopeKey: "window:101:com.brave.browser"
+    )
+  }
+
+  func liveRouterNeverFallsBackToStillAndExplainsFallbacks() {
+    let taskID = UUID()
+    let now = Date()
+    let policy = CapturePolicy(mode: .live)
+    let target = targetSnapshot()
+    let liveFrame = sampleFrame(capturedAt: now, source: .liveSample, taskID: taskID)
+    let stillFrame = sampleFrame(capturedAt: now, source: .still, taskID: taskID)
+
+    let states: [LiveStreamState] = [
+      .idle,
+      .warming(target: "Brave Browser", startedAt: now, reason: "Connecting"),
+      .active(target: "Brave Browser", sampledFrames: 2, droppedIdleFrames: 5, lastSampledAt: now),
+      .suspended(target: "Brave Browser", reason: "Occluded"),
+      .unavailable(reason: "Permission off"),
+      .pausedSensitive(reason: "Secure input active"),
+    ]
+    for state in states {
+      let plan = LiveObservationRouter.decideAcquisition(
+        policy: policy,
+        preferredSource: .still,
+        liveStreamState: state,
+        bufferedLiveFrame: nil,
+        currentTarget: target,
+        sessionPID: 100,
+        taskID: taskID,
+        allowedApps: ["Brave Browser"],
+        isSensitiveContext: false,
+        isTargetExcluded: false,
+        now: now
+      )
+      switch plan {
+      case .fallbackToAccessibility(let reason):
+        if state.isPausedSensitive {
+          expect(reason == "Secure input active")
+        } else {
+          expect(reason.contains("Accessibility"))
+        }
+      case .captureStill:
+        fatalError("Live mode must never fall back to still screenshot capture")
+      case .useLiveFrame:
+        fatalError("No live frame was buffered")
+      }
+    }
+
+    let usePlan = LiveObservationRouter.decideAcquisition(
+      policy: policy,
+      preferredSource: .liveSample,
+      liveStreamState: .active(
+        target: "Brave Browser", sampledFrames: 1, droppedIdleFrames: 0, lastSampledAt: now
+      ),
+      bufferedLiveFrame: liveFrame,
+      currentTarget: target,
+      sessionPID: 100,
+      taskID: taskID,
+      allowedApps: ["Brave Browser"],
+      isSensitiveContext: false,
+      isTargetExcluded: false,
+      now: now
+    )
+    if case .useLiveFrame(let frame, let note) = usePlan {
+      expect(frame == liveFrame)
+      expect(!note.isEmpty)
+    } else {
+      fatalError("Expected eligible live frame to be used")
+    }
+
+    let wrongSourcePlan = LiveObservationRouter.decideAcquisition(
+      policy: policy,
+      preferredSource: .liveSample,
+      liveStreamState: .active(
+        target: "Brave Browser", sampledFrames: 1, droppedIdleFrames: 0, lastSampledAt: now
+      ),
+      bufferedLiveFrame: stillFrame,
+      currentTarget: target,
+      sessionPID: 100,
+      taskID: taskID,
+      allowedApps: ["Brave Browser"],
+      isSensitiveContext: false,
+      isTargetExcluded: false,
+      now: now
+    )
+    if case .fallbackToAccessibility = wrongSourcePlan {
+      // Expected: Live rejects a still frame and never captures a replacement still.
+    } else {
+      fatalError("Live must ignore still frames and fall back to Accessibility")
+    }
+
+    let sensitivePlan = LiveObservationRouter.decideAcquisition(
+      policy: policy,
+      preferredSource: .liveSample,
+      liveStreamState: .active(
+        target: "Brave Browser", sampledFrames: 1, droppedIdleFrames: 0, lastSampledAt: now
+      ),
+      bufferedLiveFrame: liveFrame,
+      currentTarget: target,
+      sessionPID: 100,
+      taskID: taskID,
+      allowedApps: ["Brave Browser"],
+      isSensitiveContext: true,
+      isTargetExcluded: false,
+      now: now
+    )
+    if case .fallbackToAccessibility(let reason) = sensitivePlan {
+      expect(reason.contains("Secure input"))
+    } else {
+      fatalError("Sensitive context must block live frames")
+    }
+
+    let excludedPlan = LiveObservationRouter.decideAcquisition(
+      policy: policy,
+      preferredSource: .liveSample,
+      liveStreamState: .active(
+        target: "Brave Browser", sampledFrames: 1, droppedIdleFrames: 0, lastSampledAt: now
+      ),
+      bufferedLiveFrame: liveFrame,
+      currentTarget: target,
+      sessionPID: 100,
+      taskID: taskID,
+      allowedApps: ["Brave Browser"],
+      isSensitiveContext: false,
+      isTargetExcluded: true,
+      now: now
+    )
+    if case .fallbackToAccessibility(let reason) = excludedPlan {
+      expect(reason.contains("excluded"))
+    } else {
+      fatalError("Excluded target must block live frames")
+    }
+  }
+
+  func liveStreamStatesAndStatusMappingsAreExplicit() {
+    let now = Date()
+    let idle = LiveStreamState.idle
+    let warming = LiveStreamState.warming(
+      target: "Brave Browser", startedAt: now, reason: "Connecting"
+    )
+    let active = LiveStreamState.active(
+      target: "Brave Browser", sampledFrames: 3, droppedIdleFrames: 7, lastSampledAt: now
+    )
+    let suspended = LiveStreamState.suspended(target: "Brave Browser", reason: "Occluded")
+    let unavailable = LiveStreamState.unavailable(reason: "Permission off")
+    let paused = LiveStreamState.pausedSensitive(reason: "Secure input active")
+
+    expect(!idle.isWarming && !idle.isActive && !idle.isFallbackToAX)
+    expect(warming.isWarming && warming.isFallbackToAX && !warming.isActive)
+    expect(active.isActive && !active.isFallbackToAX)
+    expect(suspended.isSuspended && suspended.isFallbackToAX)
+    expect(unavailable.isUnavailable && unavailable.isFallbackToAX)
+    expect(paused.isPausedSensitive && paused.isFallbackToAX)
+
+    expect(warming.summary.contains("warming"))
+    expect(warming.summary.contains("Accessibility fallback"))
+    expect(active.summary.contains("3 sampled"))
+    expect(suspended.summary.contains("suspended"))
+    expect(suspended.summary.contains("Accessibility fallback"))
+    expect(unavailable.summary.contains("unavailable"))
+    expect(unavailable.summary.contains("Accessibility fallback"))
+    expect(paused.summary == "Secure input active")
+
+    expect(
+      LiveObservationRouter.captureStatus(
+        for: idle, mode: .accessibility, targetLabel: "Brave Browser",
+        isRecording: false, recordingSeconds: 0
+      ) == .accessibilityOnly
+    )
+    if case .armed(let mode, let target) = LiveObservationRouter.captureStatus(
+      for: idle, mode: .live, targetLabel: "Brave Browser", isRecording: false, recordingSeconds: 0
+    ) {
+      expect(mode == .live && target == "Brave Browser")
+    } else {
+      fatalError("Idle live state should map to armed")
+    }
+    if case .live(let target, let sampled, let skipped, let recording, let seconds) =
+      LiveObservationRouter.captureStatus(
+        for: warming, mode: .live, targetLabel: "Brave Browser",
+        isRecording: false, recordingSeconds: 0
+      )
+    {
+      expect(target.contains("warming"))
+      expect(target.contains("Accessibility fallback"))
+      expect(sampled == 0 && skipped == 0 && !recording && seconds == 0)
+    } else {
+      fatalError("Warming should map to live status with explicit warming/fallback text")
+    }
+    if case .live(let target, let sampled, let skipped, let recording, let seconds) =
+      LiveObservationRouter.captureStatus(
+        for: active, mode: .live, targetLabel: "Brave Browser",
+        isRecording: true, recordingSeconds: 12
+      )
+    {
+      expect(target == "Brave Browser")
+      expect(sampled == 3 && skipped == 7 && recording && seconds == 12)
+    } else {
+      fatalError("Active state should map to live status")
+    }
+    if case .pausedSensitive(let reason) = LiveObservationRouter.captureStatus(
+      for: suspended, mode: .live, targetLabel: "Brave Browser",
+      isRecording: false, recordingSeconds: 0
+    ) {
+      expect(reason.contains("suspended") && reason.contains("Accessibility fallback"))
+    } else {
+      fatalError("Suspended state should map to paused status with AX fallback")
+    }
+    if case .failed(let reason) = LiveObservationRouter.captureStatus(
+      for: unavailable, mode: .live, targetLabel: "Brave Browser",
+      isRecording: false, recordingSeconds: 0
+    ) {
+      expect(reason.contains("Live unavailable") && reason.contains("Accessibility fallback"))
+    } else {
+      fatalError("Unavailable state should map to failed status with AX fallback")
+    }
+    expect(
+      LiveObservationRouter.captureStatus(
+        for: paused, mode: .live, targetLabel: "Brave Browser",
+        isRecording: false, recordingSeconds: 0
+      ) == .pausedSensitive(reason: "Secure input active")
+    )
+  }
+
+  func liveFrameEligibilityEnforcesFreshnessTargetsAndExclusions() {
+    let taskID = UUID()
+    let now = Date()
+    let policy = CapturePolicy(mode: .live)
+    let target = targetSnapshot()
+    let allowed: Set<String> = ["Brave Browser", "Notes"]
+    let valid = sampleFrame(capturedAt: now, source: .liveSample, taskID: taskID)
+
+    func eligible(
+      _ frame: CapturedFrame,
+      policy: CapturePolicy = policy,
+      currentTarget: ActiveCaptureTarget? = target,
+      sessionPID: Int32? = 100,
+      taskID expectedTaskID: UUID? = nil,
+      allowedApps: Set<String> = allowed,
+      expectedSource: CaptureFrameSource? = .liveSample,
+      at date: Date = now
+    ) -> Bool {
+      LiveObservationRouter.isFrameEligible(
+        frame,
+        expectedSource: expectedSource,
+        policy: policy,
+        currentTarget: currentTarget,
+        sessionPID: sessionPID,
+        taskID: expectedTaskID ?? taskID,
+        allowedApps: allowedApps,
+        now: date
+      )
+    }
+
+    expect(eligible(valid))
+    expect(!eligible(sampleFrame(capturedAt: now.addingTimeInterval(-31), source: .liveSample, taskID: taskID)))
+    expect(!eligible(sampleFrame(capturedAt: now.addingTimeInterval(6), source: .liveSample, taskID: taskID)))
+    expect(eligible(sampleFrame(capturedAt: now.addingTimeInterval(4), source: .liveSample, taskID: taskID)))
+    expect(!eligible(sampleFrame(capturedAt: now, source: .still, taskID: taskID)))
+    expect(eligible(sampleFrame(capturedAt: now, source: .liveSample, taskID: taskID), expectedSource: nil))
+    expect(!eligible(sampleFrame(capturedAt: now, source: .liveSample, isSensitive: true, taskID: taskID)))
+    expect(!eligible(sampleFrame(capturedAt: now, source: .liveSample, targetApproved: false, taskID: taskID)))
+    expect(!eligible(sampleFrame(capturedAt: now, source: .liveSample, taskID: UUID())))
+    expect(!eligible(sampleFrame(capturedAt: now, source: .liveSample, taskID: nil)))
+    expect(!eligible(valid, allowedApps: ["Notes"]))
+    expect(!eligible(valid, sessionPID: 101))
+    expect(
+      !eligible(
+        sampleFrame(
+          capturedAt: now, source: .liveSample, windowID: 202,
+          scopeKey: "window:202:com.brave.browser", taskID: taskID
+        )
+      )
+    )
+    expect(
+      !eligible(
+        sampleFrame(
+          capturedAt: now, source: .liveSample, appName: "Notes",
+          bundleID: "com.apple.Notes", windowID: 202, scopeKey: "window:202:com.apple.notes",
+          taskID: taskID
+        )
+      )
+    )
+
+    var excludedWindowPolicy = policy
+    excludedWindowPolicy.exclusions.toggleExcludedWindowID(101)
+    expect(!eligible(valid, policy: excludedWindowPolicy))
+
+    var excludedAppPolicy = policy
+    excludedAppPolicy.exclusions.toggleExcludedBundleID("com.brave.Browser")
+    expect(!eligible(valid, policy: excludedAppPolicy))
+
+    // Permitted target transitions accept only frames matching the new bound target.
+    let nextTarget = ActiveCaptureTarget(
+      appName: "Notes",
+      bundleID: "com.apple.Notes",
+      pid: 200,
+      windowTitle: "Draft",
+      windowID: 202,
+      scopeKey: "window:202:com.apple.notes"
+    )
+    let newFrame = sampleFrame(
+      capturedAt: now, source: .liveSample, appName: "Notes", bundleID: "com.apple.Notes",
+      windowID: 202, scopeKey: "window:202:com.apple.notes", taskID: taskID
+    )
+    expect(!eligible(valid, currentTarget: nextTarget, sessionPID: 200))
+    expect(eligible(newFrame, currentTarget: nextTarget, sessionPID: 200))
+
+    // Explicit fixed-window targets bind by window ID and scope even across foreground changes.
+    let fixedWindow = CaptureTargetSelection.window(
+      windowID: 555, appName: "Notes", bundleID: "com.apple.Notes", title: "Draft"
+    )
+    let fixedPolicy = CapturePolicy(mode: .live, target: fixedWindow)
+    let fixedFrame = sampleFrame(
+      capturedAt: now, source: .liveSample, appName: "Notes", bundleID: "com.apple.Notes",
+      windowID: 555, scopeKey: fixedWindow.scopeKey, taskID: taskID
+    )
+    expect(
+      LiveObservationRouter.isFrameEligible(
+        fixedFrame,
+        expectedSource: .liveSample,
+        policy: fixedPolicy,
+        currentTarget: nil,
+        sessionPID: 200,
+        taskID: taskID,
+        allowedApps: [],
+        now: now
+      )
+    )
+    expect(
+      !LiveObservationRouter.isFrameEligible(
+        valid,
+        expectedSource: .liveSample,
+        policy: fixedPolicy,
+        currentTarget: nil,
+        sessionPID: 200,
+        taskID: taskID,
+        allowedApps: [],
+        now: now
+      )
+    )
+  }
+
+  func adaptiveAndScreenshotAcquisitionKeepOwnFallbacks() {
+    let taskID = UUID()
+    let now = Date()
+    let target = targetSnapshot()
+    let liveFrame = sampleFrame(capturedAt: now, source: .liveSample, taskID: taskID)
+    let activeState = LiveStreamState.active(
+      target: "Brave Browser", sampledFrames: 1, droppedIdleFrames: 0, lastSampledAt: now
+    )
+    let warmingState = LiveStreamState.warming(
+      target: "Brave Browser", startedAt: now, reason: "Connecting"
+    )
+
+    func plan(
+      policy: CapturePolicy,
+      preferredSource: CaptureFrameSource,
+      state: LiveStreamState,
+      frame: CapturedFrame? = nil
+    ) -> FrameAcquisitionPlan {
+      LiveObservationRouter.decideAcquisition(
+        policy: policy,
+        preferredSource: preferredSource,
+        liveStreamState: state,
+        bufferedLiveFrame: frame,
+        currentTarget: target,
+        sessionPID: 100,
+        taskID: taskID,
+        allowedApps: ["Brave Browser"],
+        isSensitiveContext: false,
+        isTargetExcluded: false,
+        now: now
+      )
+    }
+
+    let screenshotPolicy = CapturePolicy(mode: .screenshot, localReplayRecordingEnabled: true)
+    expect(!LiveObservationRouter.shouldStartContinuousStream(for: screenshotPolicy))
+    if case .captureStill(let note) = plan(
+      policy: screenshotPolicy,
+      preferredSource: .liveSample,
+      state: activeState,
+      frame: liveFrame
+    ) {
+      expect(!note.isEmpty)
+    } else {
+      fatalError("Screenshot mode must always request on-demand still capture")
+    }
+
+    let adaptivePolicy = CapturePolicy(mode: .adaptive)
+    expect(!LiveObservationRouter.shouldStartContinuousStream(for: adaptivePolicy))
+    if case .captureStill(_) = plan(
+      policy: adaptivePolicy, preferredSource: .still, state: .idle
+    ) {} else {
+      fatalError("Adaptive AX-insufficient path must still capture on demand")
+    }
+    if case .captureStill(_) = plan(
+      policy: adaptivePolicy, preferredSource: .liveSample, state: .idle
+    ) {} else {
+      fatalError("Adaptive without a live stream must still capture on demand")
+    }
+
+    let adaptiveReplay = CapturePolicy(mode: .adaptive, localReplayRecordingEnabled: true)
+    expect(LiveObservationRouter.shouldStartContinuousStream(for: adaptiveReplay))
+    if case .useLiveFrame(let frame, let note) = plan(
+      policy: adaptiveReplay,
+      preferredSource: .liveSample,
+      state: activeState,
+      frame: liveFrame
+    ) {
+      expect(frame == liveFrame && !note.isEmpty)
+    } else {
+      fatalError("Adaptive replay should reuse eligible fresh live samples")
+    }
+    if case .captureStill(_) = plan(
+      policy: adaptiveReplay,
+      preferredSource: .still,
+      state: warmingState
+    ) {} else {
+      fatalError("Adaptive still capture must remain available while live replay is warming")
+    }
+    if case .captureStill(_) = plan(
+      policy: adaptiveReplay,
+      preferredSource: .liveSample,
+      state: warmingState
+    ) {} else {
+      fatalError("Adaptive must retain its on-demand still fallback while live replay is warming")
+    }
+    if case .fallbackToAccessibility(let reason) = plan(
+      policy: adaptiveReplay,
+      preferredSource: .liveSample,
+      state: .pausedSensitive(reason: "Secure input active")
+    ) {
+      expect(reason.contains("Secure input"))
+    } else {
+      fatalError("Sensitive pause must always fall back to Accessibility")
+    }
+
+    if case .fallbackToAccessibility(let reason) = plan(
+      policy: CapturePolicy(mode: .accessibility), preferredSource: .still, state: .idle
+    ) {
+      expect(reason.contains("Accessibility"))
+    } else {
+      fatalError("Accessibility mode must never capture")
+    }
+  }
+
+  func liveWarmupTimeoutBackoffAndFreshnessMathWork() {
+    let now = Date()
+    let livePolicy = CapturePolicy(mode: .live)
+    expect(LiveObservationRouter.canRetryStart(lastFailureAt: nil, policy: livePolicy, now: now))
+    expect(
+      !LiveObservationRouter.canRetryStart(
+        lastFailureAt: now, policy: livePolicy, now: now.addingTimeInterval(2.9)
+      )
+    )
+    expect(
+      LiveObservationRouter.canRetryStart(
+        lastFailureAt: now, policy: livePolicy, now: now.addingTimeInterval(3.0)
+      )
+    )
+    expect(
+      !LiveObservationRouter.canRetryStart(
+        lastFailureAt: now.addingTimeInterval(10), policy: livePolicy, now: now
+      )
+    )
+
+    let warming = LiveStreamState.warming(
+      target: "Brave Browser", startedAt: now, reason: "Connecting"
+    )
+    expect(
+      !LiveObservationRouter.hasWarmupTimedOut(
+        state: warming, timeoutSeconds: 5, now: now.addingTimeInterval(4.9)
+      )
+    )
+    expect(
+      LiveObservationRouter.hasWarmupTimedOut(
+        state: warming, timeoutSeconds: 5, now: now.addingTimeInterval(5.0)
+      )
+    )
+    expect(
+      !LiveObservationRouter.hasWarmupTimedOut(
+        state: .active(
+          target: "Brave Browser", sampledFrames: 1, droppedIdleFrames: 0, lastSampledAt: now
+        ),
+        timeoutSeconds: 5,
+        now: now.addingTimeInterval(100)
+      )
+    )
+
+    let taskID = UUID()
+    let fresh = sampleFrame(capturedAt: now, source: .liveSample, taskID: taskID)
+    expect(LiveObservationRouter.isFresh(fresh, maxAge: 30, now: now))
+    expect(LiveObservationRouter.isFresh(fresh, maxAge: 30, now: now.addingTimeInterval(30)))
+    expect(!LiveObservationRouter.isFresh(fresh, maxAge: 30, now: now.addingTimeInterval(30.1)))
+    expect(
+      !LiveObservationRouter.isFresh(fresh, maxAge: 30, now: now.addingTimeInterval(-5.1))
+    )
+  }
+
   func all() async throws {
     try defaultsAreSafeAccessibilityOnly()
     exclusionsBlockOwnAndSensitiveApps()
@@ -882,6 +1592,14 @@ struct ScreenCaptureTests {
     try catalogParserDetectsVisionOnlyFromExplicitMetadata()
     try requestBuildersEmitProviderSpecificMultimodalShapes()
     replayLayoutAndAdaptationPolicyBehaveSafely()
+    try capturePolicyModesGateLiveAndLocalReplaySafely()
+    changeDetectorRejectsStaleAndOutOfOrderFrames()
+    boundedBufferDropsStaleFramesInsteadOfResurrectingThem()
+    liveRouterNeverFallsBackToStillAndExplainsFallbacks()
+    liveStreamStatesAndStatusMappingsAreExplicit()
+    liveFrameEligibilityEnforcesFreshnessTargetsAndExclusions()
+    adaptiveAndScreenshotAcquisitionKeepOwnFallbacks()
+    liveWarmupTimeoutBackoffAndFreshnessMathWork()
     try await agentLoopTearsDownAndKeepsActionPolicyWithVisualHook()
     try await agentLoopVisualConsentPreventsBypassLoopAndGoalPollution()
   }

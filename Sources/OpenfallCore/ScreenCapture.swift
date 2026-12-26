@@ -32,16 +32,24 @@ public enum ObservationMode: String, CaseIterable, Codable, Identifiable, Sendab
     case .accessibility:
       "Reads window controls and text only. No Screen Recording prompt or pixel capture."
     case .screenshot:
-      "Takes on-demand still captures of your selected target. Uploads only with explicit consent to a vision model."
+      "Takes on-demand still captures of your selected target. No live stream or video recording. Uploads only with explicit consent to a vision model."
     case .live:
-      "Task-scoped ScreenCaptureKit stream with local change detection and bounded frame sampling. Audio is always off."
+      "Continuous task-scoped ScreenCaptureKit stream with local change detection and bounded fresh sampling. Never falls back to still capture; uses Accessibility while warming or unavailable. Audio is always off."
     case .adaptive:
-      "Uses Accessibility first and adds visual capture only when controls are missing or visual context is needed."
+      "Uses Accessibility first and adds still capture only when controls are missing or visual context is needed (or live samples when local replay recording is enabled). Audio is always off."
     }
   }
 
   public var usesScreenCapture: Bool { self != .accessibility }
   public var streamsLive: Bool { self == .live || self == .adaptive }
+  /// True only for Live mode, which runs a continuous task-scoped stream with zero still fallback.
+  public var requiresContinuousStream: Bool { self == .live }
+  /// False for Accessibility and Live modes; Live never falls back to `captureStill`.
+  public var allowsStillCapture: Bool { self == .screenshot || self == .adaptive }
+  /// True for modes that may host a ScreenCaptureKit `SCStream`.
+  public var allowsLiveStream: Bool { self == .live || self == .adaptive }
+  /// True only for modes that host a live stream capable of attaching local-only `SCRecordingOutput`.
+  public var allowsLocalReplayRecording: Bool { self == .live || self == .adaptive }
 }
 
 public enum CaptureTargetKind: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -261,6 +269,10 @@ public struct CapturePolicy: Equatable, Codable, Sendable {
   public var maxImageBytes: Int
   public var imageDetail: VisualImageDetail
   public var maxFrameAgeSeconds: TimeInterval
+  /// Seconds a newly started live stream may stay warming without a complete frame before falling back to AX.
+  public var liveWarmupTimeoutSeconds: TimeInterval
+  /// Minimum seconds between live stream restart attempts after a failure.
+  public var liveRetryBackoffSeconds: TimeInterval
 
   /// Hard-locked off: screen capture never captures system audio or microphone audio.
   public var capturesAudio: Bool { false }
@@ -268,6 +280,10 @@ public struct CapturePolicy: Equatable, Codable, Sendable {
   public var allowsVideoUpload: Bool { false }
   /// Hard-locked off: unseen frames cannot be uploaded without explicit authorization.
   public var allowsUnseenFrameUpload: Bool { false }
+  /// Local MP4 recording only runs in stream-capable modes when explicitly opted in.
+  public var effectiveLocalReplayRecordingEnabled: Bool {
+    localReplayRecordingEnabled && mode.allowsLocalReplayRecording
+  }
 
   public static let accessibilityDefault = CapturePolicy()
 
@@ -285,7 +301,9 @@ public struct CapturePolicy: Equatable, Codable, Sendable {
     maxImageDimension: Int = 1280,
     maxImageBytes: Int = 1_500_000,
     imageDetail: VisualImageDetail = .auto,
-    maxFrameAgeSeconds: TimeInterval = 30
+    maxFrameAgeSeconds: TimeInterval = 30,
+    liveWarmupTimeoutSeconds: TimeInterval = 5.0,
+    liveRetryBackoffSeconds: TimeInterval = 3.0
   ) {
     self.mode = mode
     self.target = target
@@ -301,6 +319,25 @@ public struct CapturePolicy: Equatable, Codable, Sendable {
     self.maxImageBytes = min(max(maxImageBytes, 64_000), 5_000_000)
     self.imageDetail = imageDetail
     self.maxFrameAgeSeconds = min(max(maxFrameAgeSeconds, 5), 120)
+    self.liveWarmupTimeoutSeconds = min(max(liveWarmupTimeoutSeconds, 1.0), 30.0)
+    self.liveRetryBackoffSeconds = min(max(liveRetryBackoffSeconds, 0.5), 60.0)
+  }
+
+  /// True when a change from `previous` requires stopping and rebuilding an active live stream session.
+  public func requiresLiveStreamRestart(comparedTo previous: CapturePolicy) -> Bool {
+    mode != previous.mode
+      || target != previous.target
+      || exclusions != previous.exclusions
+      || effectiveLocalReplayRecordingEnabled != previous.effectiveLocalReplayRecordingEnabled
+      || maxRecordingDurationSeconds != previous.maxRecordingDurationSeconds
+      || maxRecordingBytes != previous.maxRecordingBytes
+      || sampleIntervalSeconds != previous.sampleIntervalSeconds
+      || changeThreshold != previous.changeThreshold
+      || maxBufferedFrames != previous.maxBufferedFrames
+      || maxImageDimension != previous.maxImageDimension
+      || maxImageBytes != previous.maxImageBytes
+      || imageDetail != previous.imageDetail
+      || liveWarmupTimeoutSeconds != previous.liveWarmupTimeoutSeconds
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -308,6 +345,7 @@ public struct CapturePolicy: Equatable, Codable, Sendable {
     case maxRecordingDurationSeconds, maxRecordingBytes, maxReplayStorageBytes
     case sampleIntervalSeconds, changeThreshold, maxBufferedFrames
     case maxImageDimension, maxImageBytes, imageDetail, maxFrameAgeSeconds
+    case liveWarmupTimeoutSeconds, liveRetryBackoffSeconds
   }
 
   public init(from decoder: Decoder) throws {
@@ -326,7 +364,9 @@ public struct CapturePolicy: Equatable, Codable, Sendable {
       maxImageDimension: try c.decodeIfPresent(Int.self, forKey: .maxImageDimension) ?? 1280,
       maxImageBytes: try c.decodeIfPresent(Int.self, forKey: .maxImageBytes) ?? 1_500_000,
       imageDetail: try c.decodeIfPresent(VisualImageDetail.self, forKey: .imageDetail) ?? .auto,
-      maxFrameAgeSeconds: try c.decodeIfPresent(TimeInterval.self, forKey: .maxFrameAgeSeconds) ?? 30
+      maxFrameAgeSeconds: try c.decodeIfPresent(TimeInterval.self, forKey: .maxFrameAgeSeconds) ?? 30,
+      liveWarmupTimeoutSeconds: try c.decodeIfPresent(TimeInterval.self, forKey: .liveWarmupTimeoutSeconds) ?? 5.0,
+      liveRetryBackoffSeconds: try c.decodeIfPresent(TimeInterval.self, forKey: .liveRetryBackoffSeconds) ?? 3.0
     )
   }
 }
@@ -450,6 +490,7 @@ public enum SampleDecision: Equatable, Sendable {
   case unchanged
   case cooldownActive
   case invalidSignature
+  case staleTimestamp
 }
 
 /// Bounded local change detector: skips idle frames and respects minimum sampling interval.
@@ -459,9 +500,12 @@ public struct FrameChangeDetector: Sendable {
 
   public private(set) var lastSampledSignature: VisualFrameSignature?
   public private(set) var lastSampledAt: TimeInterval?
+  public private(set) var lastEvaluatedAt: TimeInterval?
+  public private(set) var lastDelta: Double = 0
   public private(set) var sampledCount = 0
   public private(set) var skippedIdleCount = 0
   public private(set) var skippedCooldownCount = 0
+  public private(set) var skippedStaleCount = 0
 
   public init(threshold: Double = 0.04, minimumIntervalSeconds: TimeInterval = 1.5) {
     self.threshold = min(max(threshold, 0.005), 0.5)
@@ -471,9 +515,12 @@ public struct FrameChangeDetector: Sendable {
   public mutating func reset() {
     lastSampledSignature = nil
     lastSampledAt = nil
+    lastEvaluatedAt = nil
+    lastDelta = 0
     sampledCount = 0
     skippedIdleCount = 0
     skippedCooldownCount = 0
+    skippedStaleCount = 0
   }
 
   public mutating func evaluate(
@@ -486,14 +533,22 @@ public struct FrameChangeDetector: Sendable {
     guard let previous = lastSampledSignature, let lastTime = lastSampledAt else {
       lastSampledSignature = signature
       lastSampledAt = timestamp
+      lastEvaluatedAt = timestamp
+      lastDelta = 1.0
       sampledCount += 1
       return (true, .initialFrame, 1.0)
     }
+    if timestamp < lastTime || (lastEvaluatedAt.map { timestamp < $0 } ?? false) {
+      skippedStaleCount += 1
+      return (false, .staleTimestamp, 0)
+    }
+    lastEvaluatedAt = timestamp
     if timestamp - lastTime < minimumIntervalSeconds {
       skippedCooldownCount += 1
       return (false, .cooldownActive, 0)
     }
     let delta = signature.difference(from: previous)
+    lastDelta = delta
     if delta >= threshold {
       lastSampledSignature = signature
       lastSampledAt = timestamp
@@ -543,6 +598,7 @@ public struct BoundedFrameBuffer<Frame: Sendable>: Sendable {
   public let capacity: Int
   private var items: [Frame] = []
   public private(set) var droppedCount = 0
+  public private(set) var droppedStaleCount = 0
 
   public init(capacity: Int = 2) {
     self.capacity = min(max(capacity, 1), 4)
@@ -566,6 +622,19 @@ public struct BoundedFrameBuffer<Frame: Sendable>: Sendable {
     return last
   }
 
+  /// Takes the newest buffered frame only if it satisfies `predicate`; otherwise clears the buffer
+  /// and increments `droppedStaleCount` so outdated or mismatched frames are never resurrected.
+  public mutating func takeLatestIfValid(where predicate: (Frame) -> Bool) -> Frame? {
+    guard let last = items.last else { return nil }
+    let discarded = items.count
+    items.removeAll(keepingCapacity: false)
+    guard predicate(last) else {
+      droppedStaleCount += discarded
+      return nil
+    }
+    return last
+  }
+
   public mutating func drainAll() -> [Frame] {
     let drained = items
     items.removeAll(keepingCapacity: false)
@@ -583,7 +652,7 @@ public enum CaptureFrameSource: String, Codable, Sendable {
 }
 
 /// Ephemeral in-memory captured frame. Raw image bytes are redacted from logs/descriptions.
-public struct CapturedFrame: Identifiable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+public struct CapturedFrame: Identifiable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
   public let id: UUID
   public let capturedAt: Date
   public let source: CaptureFrameSource
@@ -1114,5 +1183,288 @@ public enum VisualAdaptationPolicy {
     }
 
     return .captureAndAttach(source: preferredSource, reason: "Authorized \(policy.mode.title.lowercased()) capture.")
+  }
+}
+
+/// Truthful sub-state of the continuous live capture stream.
+/// Mapped onto existing `CaptureStatus` cases so UI views stay source-compatible.
+public enum LiveStreamState: Equatable, Sendable {
+  case idle
+  case warming(target: String, startedAt: Date, reason: String)
+  case active(target: String, sampledFrames: Int, droppedIdleFrames: Int, lastSampledAt: Date?)
+  case suspended(target: String, reason: String)
+  case unavailable(reason: String)
+  case pausedSensitive(reason: String)
+
+  public var isWarming: Bool {
+    if case .warming = self { return true }
+    return false
+  }
+
+  public var isActive: Bool {
+    if case .active = self { return true }
+    return false
+  }
+
+  public var isSuspended: Bool {
+    if case .suspended = self { return true }
+    return false
+  }
+
+  public var isUnavailable: Bool {
+    if case .unavailable = self { return true }
+    return false
+  }
+
+  public var isPausedSensitive: Bool {
+    if case .pausedSensitive = self { return true }
+    return false
+  }
+
+  public var isFallbackToAX: Bool {
+    switch self {
+    case .warming, .suspended, .unavailable, .pausedSensitive: true
+    case .idle, .active: false
+    }
+  }
+
+  public var summary: String {
+    switch self {
+    case .idle:
+      "Live stream idle"
+    case .warming(let target, _, let reason):
+      "Live stream warming up for \(target) (\(reason); using Accessibility fallback)"
+    case .active(let target, let sampledFrames, _, _):
+      "Live stream active for \(target) (\(sampledFrames) sampled)"
+    case .suspended(let target, let reason):
+      "Live stream suspended for \(target) (\(reason); using Accessibility fallback)"
+    case .unavailable(let reason):
+      "Live stream unavailable (\(reason); using Accessibility fallback)"
+    case .pausedSensitive(let reason):
+      reason
+    }
+  }
+}
+
+/// Frame acquisition plan separating Live, Adaptive, Screenshot, and Accessibility fallback paths.
+public enum FrameAcquisitionPlan: Equatable, Sendable {
+  case useLiveFrame(CapturedFrame, note: String)
+  case captureStill(note: String)
+  case fallbackToAccessibility(reason: String)
+}
+
+/// Pure router enforcing:
+/// - Live NEVER falls back to `captureStill` (explicit warming/unavailable -> AX fallback).
+/// - Screenshot strictly uses on-demand still capture (never live samples or streams).
+/// - Adaptive stays distinct (AX-first; reuses fresh live samples when available, still capture when AX is insufficient or no stream is running).
+/// - Every live sample is checked for source, freshness, sensitivity, exclusions, and allowed target match.
+public enum LiveObservationRouter {
+  public static func shouldStartContinuousStream(for policy: CapturePolicy) -> Bool {
+    policy.mode == .live || (policy.mode == .adaptive && policy.effectiveLocalReplayRecordingEnabled)
+  }
+
+  public static func isFresh(
+    _ frame: CapturedFrame,
+    maxAge: TimeInterval,
+    now: Date = Date()
+  ) -> Bool {
+    frame.capturedAt <= now.addingTimeInterval(5)
+      && now.timeIntervalSince(frame.capturedAt) <= maxAge
+  }
+
+  public static func hasWarmupTimedOut(
+    state: LiveStreamState,
+    timeoutSeconds: TimeInterval,
+    now: Date = Date()
+  ) -> Bool {
+    guard case .warming(_, let startedAt, _) = state else { return false }
+    return now.timeIntervalSince(startedAt) >= timeoutSeconds
+  }
+
+  public static func canRetryStart(
+    lastFailureAt: Date?,
+    policy: CapturePolicy,
+    now: Date = Date()
+  ) -> Bool {
+    guard let lastFailureAt else { return true }
+    return now.timeIntervalSince(lastFailureAt) >= policy.liveRetryBackoffSeconds
+  }
+
+  public static func isFrameEligible(
+    _ frame: CapturedFrame,
+    expectedSource: CaptureFrameSource?,
+    policy: CapturePolicy,
+    currentTarget: ActiveCaptureTarget?,
+    sessionPID: Int32?,
+    taskID: UUID,
+    allowedApps: Set<String>,
+    now: Date = Date()
+  ) -> Bool {
+    if let expectedSource, frame.source != expectedSource { return false }
+    guard frame.targetApproved else { return false }
+    guard isFresh(frame, maxAge: policy.maxFrameAgeSeconds, now: now) else { return false }
+    guard !frame.isSensitiveContext else { return false }
+    guard !policy.exclusions.isExcludedWindow(
+      windowID: frame.targetWindowID,
+      ownerName: frame.targetAppName,
+      ownerBundleID: frame.targetBundleID
+    ) else { return false }
+    return CaptureTargetTracker.isFrameMatchingTarget(
+      frame: frame,
+      policyTarget: policy.target,
+      currentTarget: currentTarget,
+      sessionPID: sessionPID,
+      taskID: taskID,
+      allowedApps: allowedApps
+    )
+  }
+
+  public static func decideAcquisition(
+    policy: CapturePolicy,
+    preferredSource: CaptureFrameSource,
+    liveStreamState: LiveStreamState,
+    bufferedLiveFrame: CapturedFrame?,
+    currentTarget: ActiveCaptureTarget?,
+    sessionPID: Int32?,
+    taskID: UUID,
+    allowedApps: Set<String>,
+    isSensitiveContext: Bool,
+    isTargetExcluded: Bool,
+    now: Date = Date()
+  ) -> FrameAcquisitionPlan {
+    if policy.mode == .accessibility {
+      return .fallbackToAccessibility(reason: "Accessibility mode is active.")
+    }
+    if isTargetExcluded {
+      return .fallbackToAccessibility(reason: "This app or window is excluded from screen capture.")
+    }
+    if isSensitiveContext {
+      return .fallbackToAccessibility(reason: "Secure input is active; screen capture is paused.")
+    }
+
+    switch policy.mode {
+    case .accessibility:
+      return .fallbackToAccessibility(reason: "Accessibility mode is active.")
+
+    case .screenshot:
+      // Screenshot is strictly on-demand still capture; never consumes a live stream sample.
+      return .captureStill(note: "On-demand still capture.")
+
+    case .live:
+      // Hard invariant: Live mode NEVER falls back to `captureStill`.
+      if let frame = bufferedLiveFrame,
+        isFrameEligible(
+          frame,
+          expectedSource: .liveSample,
+          policy: policy,
+          currentTarget: currentTarget,
+          sessionPID: sessionPID,
+          taskID: taskID,
+          allowedApps: allowedApps,
+          now: now
+        )
+      {
+        return .useLiveFrame(frame, note: "Fresh live stream sample.")
+      }
+      switch liveStreamState {
+      case .warming(let target, _, let reason):
+        return .fallbackToAccessibility(
+          reason: "Live stream is warming up for \(target) (\(reason)); continuing with Accessibility only."
+        )
+      case .suspended(let target, let reason):
+        return .fallbackToAccessibility(
+          reason: "Live stream is suspended for \(target) (\(reason)); continuing with Accessibility only."
+        )
+      case .unavailable(let reason):
+        return .fallbackToAccessibility(
+          reason: "Live stream is unavailable (\(reason)); continuing with Accessibility only."
+        )
+      case .pausedSensitive(let reason):
+        return .fallbackToAccessibility(reason: reason)
+      case .active(let target, _, _, _):
+        return .fallbackToAccessibility(
+          reason: "Live stream is active for \(target) with no new changed frame; continuing with Accessibility only."
+        )
+      case .idle:
+        return .fallbackToAccessibility(
+          reason: "Live stream is not ready yet; continuing with Accessibility only."
+        )
+      }
+
+    case .adaptive:
+      if let frame = bufferedLiveFrame,
+        isFrameEligible(
+          frame,
+          expectedSource: .liveSample,
+          policy: policy,
+          currentTarget: currentTarget,
+          sessionPID: sessionPID,
+          taskID: taskID,
+          allowedApps: allowedApps,
+          now: now
+        )
+      {
+        return .useLiveFrame(frame, note: "Fresh adaptive live stream sample.")
+      }
+      if preferredSource == .still {
+        return .captureStill(
+          note: "Adaptive still capture because Accessibility controls are insufficient."
+        )
+      }
+      if policy.effectiveLocalReplayRecordingEnabled {
+        if case .pausedSensitive(let reason) = liveStreamState {
+          return .fallbackToAccessibility(reason: reason)
+        }
+        // Adaptive remains still-capable: live replay streaming is an enhancement, not a
+        // replacement for on-demand still capture when no fresh live sample is available.
+        return .captureStill(
+          note: "Adaptive on-demand still capture while live replay has no fresh changed frame."
+        )
+      }
+      return .captureStill(
+        note: "Adaptive on-demand still capture because visual context was requested."
+      )
+    }
+  }
+
+  /// Maps `LiveStreamState` onto existing `CaptureStatus` cases without breaking exhaustive UI switches.
+  public static func captureStatus(
+    for state: LiveStreamState,
+    mode: ObservationMode,
+    targetLabel: String,
+    isRecording: Bool,
+    recordingSeconds: Int
+  ) -> CaptureStatus {
+    if mode == .accessibility {
+      return .accessibilityOnly
+    }
+    switch state {
+    case .idle:
+      return .armed(mode: mode, target: targetLabel)
+    case .warming(let target, _, _):
+      return .live(
+        target: "\(target) (warming… · Accessibility fallback)",
+        sampledFrames: 0,
+        droppedIdleFrames: 0,
+        isRecording: isRecording,
+        recordingSeconds: recordingSeconds
+      )
+    case .active(let target, let sampledFrames, let droppedIdleFrames, _):
+      return .live(
+        target: target,
+        sampledFrames: sampledFrames,
+        droppedIdleFrames: droppedIdleFrames,
+        isRecording: isRecording,
+        recordingSeconds: recordingSeconds
+      )
+    case .suspended(let target, let reason):
+      return .pausedSensitive(
+        reason: "Live stream suspended · \(target) · \(reason) · Using Accessibility fallback"
+      )
+    case .unavailable(let reason):
+      return .failed("Live unavailable · \(reason) · Using Accessibility fallback")
+    case .pausedSensitive(let reason):
+      return .pausedSensitive(reason: reason)
+    }
   }
 }

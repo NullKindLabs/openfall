@@ -21,27 +21,55 @@ import OpenfallCore
         consentGeneration &+= 1
         consentStore.revokeAll()
         clearPendingConsent(notifyDismissed: true)
+        resetLiveStreamState()
         scheduleLiveSessionStop(reason: "Switched to Accessibility-only mode.", abortedForSensitivity: false)
         lastAuthorizedConsentGeneration = nil
         lastAuthorizedStateGeneration = nil
+        lastAuthorizedCapturedAt = nil
       } else if policy.mode == .screenshot && oldValue.mode.streamsLive {
         stateGeneration &+= 1
+        if pendingPreviewFrame?.source == .liveSample {
+          clearPendingConsent(notifyDismissed: true)
+        }
+        resetLiveStreamState()
         scheduleLiveSessionStop(reason: "Switched to still Screenshot mode.", abortedForSensitivity: false)
         lastAuthorizedStateGeneration = nil
+        lastAuthorizedCapturedAt = nil
+      } else if policy.mode == .live && oldValue.mode != .live {
+        stateGeneration &+= 1
+        if pendingPreviewFrame?.source == .still {
+          clearPendingConsent(notifyDismissed: true)
+        }
+        resetLiveStreamState()
+        lastAuthorizedStateGeneration = nil
+        lastAuthorizedCapturedAt = nil
+        scheduleLiveSessionStop(reason: "Switched to Live capture mode.", abortedForSensitivity: false)
+        restartLiveStreamIfTaskActive()
+      } else if policy.mode == .adaptive && oldValue.mode == .live && !policy.effectiveLocalReplayRecordingEnabled {
+        stateGeneration &+= 1
+        resetLiveStreamState()
+        lastAuthorizedStateGeneration = nil
+        lastAuthorizedCapturedAt = nil
+        scheduleLiveSessionStop(reason: "Switched to Adaptive mode.", abortedForSensitivity: false)
       } else if policy.target != oldValue.target {
         stateGeneration &+= 1
         consentGeneration &+= 1
         consentStore.revokeNonProviderConsent()
         clearPendingConsent(notifyDismissed: true)
         activeTarget = nil
+        resetLiveStreamState()
         lastAuthorizedConsentGeneration = nil
         lastAuthorizedStateGeneration = nil
+        lastAuthorizedCapturedAt = nil
         if oldValue.mode.streamsLive {
           scheduleLiveSessionStop(reason: "Capture target changed.", abortedForSensitivity: false)
         }
+        restartLiveStreamIfTaskActive()
       } else if policy.exclusions != oldValue.exclusions {
         stateGeneration &+= 1
         lastAuthorizedStateGeneration = nil
+        lastAuthorizedCapturedAt = nil
+        resetLiveStreamState()
         if let frame = pendingPreviewFrame,
           policy.exclusions.isExcludedWindow(
             windowID: frame.targetWindowID,
@@ -52,10 +80,17 @@ import OpenfallCore
           clearPendingConsent(notifyDismissed: true)
         }
         scheduleLiveSessionStop(reason: "Capture exclusions changed.", abortedForSensitivity: false)
-      } else if !policy.localReplayRecordingEnabled && oldValue.localReplayRecordingEnabled {
+        restartLiveStreamIfTaskActive()
+      } else if policy.requiresLiveStreamRestart(comparedTo: oldValue) {
         stateGeneration &+= 1
         lastAuthorizedStateGeneration = nil
-        scheduleLiveSessionStop(reason: "Local replay recording turned off.", abortedForSensitivity: false)
+        lastAuthorizedCapturedAt = nil
+        resetLiveStreamState()
+        let reason = policy.effectiveLocalReplayRecordingEnabled != oldValue.effectiveLocalReplayRecordingEnabled
+          ? (policy.effectiveLocalReplayRecordingEnabled ? "Local replay recording turned on." : "Local replay recording turned off.")
+          : "Capture stream settings changed."
+        scheduleLiveSessionStop(reason: reason, abortedForSensitivity: false)
+        restartLiveStreamIfTaskActive()
       }
       refreshConsentSummary()
       refreshStatus()
@@ -63,6 +98,10 @@ import OpenfallCore
   }
 
   private(set) var status: CaptureStatus = .accessibilityOnly
+  private(set) var liveStreamState: LiveStreamState = .idle
+  private(set) var droppedStaleFrames: Int = 0
+  private(set) var droppedBufferFrames: Int = 0
+  private(set) var lastLiveFrameAt: Date?
   private(set) var permissionGranted: Bool = false
   private(set) var availableDisplays: [CaptureDisplayOption] = []
   private(set) var availableApps: [CaptureAppOption] = []
@@ -96,6 +135,8 @@ import OpenfallCore
   @ObservationIgnored private var pendingPreviewGeneration: UInt64?
   @ObservationIgnored private var lastAuthorizedConsentGeneration: UInt64?
   @ObservationIgnored private var lastAuthorizedStateGeneration: UInt64?
+  @ObservationIgnored private var lastAuthorizedCapturedAt: Date?
+  @ObservationIgnored private var lastLiveStreamFailureAt: Date?
   @ObservationIgnored private var pendingStopTask: Task<Void, Never>?
   @ObservationIgnored private var terminateObserver: NSObjectProtocol?
   #if canImport(ScreenCaptureKit)
@@ -128,6 +169,11 @@ import OpenfallCore
     let granted = ScreenCaptureService.preflightPermission()
     if granted != permissionGranted {
       permissionGranted = granted
+      if granted && liveStreamState.isUnavailable {
+        resetLiveStreamState()
+      } else if !granted && policy.mode.streamsLive && !liveStreamState.isPausedSensitive {
+        liveStreamState = .unavailable(reason: "Screen Recording permission is off")
+      }
       refreshStatus()
     }
   }
@@ -310,6 +356,7 @@ import OpenfallCore
     stateGeneration &+= 1
     lastAuthorizedConsentGeneration = nil
     lastAuthorizedStateGeneration = nil
+    lastAuthorizedCapturedAt = nil
     consentStore.revokeAll()
     clearPendingConsent(notifyDismissed: true)
     refreshConsentSummary()
@@ -320,6 +367,7 @@ import OpenfallCore
     consentStore.revokeAccount(account)
     if pendingConsentSelection?.account == account {
       lastAuthorizedConsentGeneration = nil
+      lastAuthorizedCapturedAt = nil
       clearPendingConsent(notifyDismissed: true)
     }
     refreshConsentSummary()
@@ -388,6 +436,8 @@ import OpenfallCore
     consentGeneration &+= 1
     lastAuthorizedConsentGeneration = nil
     lastAuthorizedStateGeneration = nil
+    lastAuthorizedCapturedAt = nil
+    resetLiveStreamState()
     consentStore.revokeNonProviderConsent()
     clearPendingConsent(notifyDismissed: true)
     scheduleLiveSessionStop(reason: "Replaced by a new task.", abortedForSensitivity: false)
@@ -418,20 +468,96 @@ import OpenfallCore
       return
     }
     guard permissionGranted else {
+      liveStreamState = .unavailable(reason: "Screen Recording permission is off")
       status = .permissionDenied("Screen Recording off · Using Accessibility only")
       onStatusMessage?("Screen Recording off · Using Accessibility only")
       return
     }
 
     // Start task-scoped live stream only when Live/Adaptive streaming is enabled and target is allowed/explicit.
-    if policy.mode == .live || (policy.mode == .adaptive && policy.localReplayRecordingEnabled) {
+    if LiveObservationRouter.shouldStartContinuousStream(for: policy) {
+      #if canImport(ScreenCaptureKit)
+        // A front-task target is resolved on the first observation turn when no app was supplied.
+        if policy.target == .frontTaskWindow && activeTarget == nil {
+          refreshStatus()
+          return
+        }
+        let warmingTarget = activeTarget?.appName ?? policy.target.displayLabel
+        liveStreamState = .warming(target: warmingTarget, startedAt: Date(), reason: "Starting stream")
+        status = LiveObservationRouter.captureStatus(
+          for: liveStreamState,
+          mode: policy.mode,
+          targetLabel: warmingTarget,
+          isRecording: policy.effectiveLocalReplayRecordingEnabled,
+          recordingSeconds: 0
+        )
+        onStatusMessage?(status.label)
+        let gen = stateGeneration
+        Task { [weak self] in
+          await self?.startLiveStreamIfNeeded(taskID: taskID, generation: gen)
+        }
+      #else
+        liveStreamState = .unavailable(reason: "ScreenCaptureKit is unavailable on this platform")
+        status = LiveObservationRouter.captureStatus(
+          for: liveStreamState,
+          mode: policy.mode,
+          targetLabel: policy.target.displayLabel,
+          isRecording: false,
+          recordingSeconds: 0
+        )
+        onStatusMessage?(status.label)
+      #endif
+    } else {
+      refreshStatus()
+    }
+  }
+
+  private func resetLiveStreamState() {
+    liveStreamState = .idle
+    lastLiveStreamFailureAt = nil
+    lastLiveFrameAt = nil
+    droppedStaleFrames = 0
+    droppedBufferFrames = 0
+  }
+
+  private func restartLiveStreamIfTaskActive() {
+    guard let taskID = activeTaskID,
+      permissionGranted,
+      LiveObservationRouter.shouldStartContinuousStream(for: policy)
+    else { return }
+    #if canImport(ScreenCaptureKit)
+      // Wait for the next observation turn to resolve an unbound front-task target instead
+      // of failing the restart and entering retry backoff.
+      if policy.target == .frontTaskWindow && activeTarget == nil {
+        liveStreamState = .idle
+        refreshStatus()
+        return
+      }
+      let warmingTarget = activeTarget?.appName ?? policy.target.displayLabel
+      liveStreamState = .warming(target: warmingTarget, startedAt: Date(), reason: "Restarting stream")
+      status = LiveObservationRouter.captureStatus(
+        for: liveStreamState,
+        mode: policy.mode,
+        targetLabel: warmingTarget,
+        isRecording: policy.effectiveLocalReplayRecordingEnabled,
+        recordingSeconds: 0
+      )
+      onStatusMessage?(status.label)
       let gen = stateGeneration
       Task { [weak self] in
         await self?.startLiveStreamIfNeeded(taskID: taskID, generation: gen)
       }
-    } else {
-      refreshStatus()
-    }
+    #else
+      liveStreamState = .unavailable(reason: "ScreenCaptureKit is unavailable on this platform")
+      status = LiveObservationRouter.captureStatus(
+        for: liveStreamState,
+        mode: policy.mode,
+        targetLabel: policy.target.displayLabel,
+        isRecording: false,
+        recordingSeconds: 0
+      )
+      onStatusMessage?(status.label)
+    #endif
   }
 
   #if canImport(ScreenCaptureKit)
@@ -446,10 +572,11 @@ import OpenfallCore
         liveSession == nil,
         !Task.isCancelled,
         policy.mode.usesScreenCapture,
-        policy.mode == .live || (policy.mode == .adaptive && policy.localReplayRecordingEnabled)
+        LiveObservationRouter.shouldStartContinuousStream(for: policy)
       else { return }
 
       guard !ScreenCaptureService.isSecureInputActive() else {
+        liveStreamState = .pausedSensitive(reason: "Secure input active")
         status = .pausedSensitive(reason: "Secure input active")
         onStatusMessage?(status.label)
         return
@@ -476,7 +603,7 @@ import OpenfallCore
           liveSession == nil,
           !Task.isCancelled,
           policy.mode.usesScreenCapture,
-          policy.mode == .live || (policy.mode == .adaptive && policy.localReplayRecordingEnabled),
+          LiveObservationRouter.shouldStartContinuousStream(for: policy),
           !ScreenCaptureService.isSecureInputActive()
         else { return }
 
@@ -485,20 +612,23 @@ import OpenfallCore
           ownerName: resolved.meta.targetAppName,
           ownerBundleID: resolved.meta.targetBundleID
         ) else {
+          liveStreamState = .pausedSensitive(reason: "\(resolved.meta.targetAppName) is excluded")
           status = .pausedSensitive(reason: "\(resolved.meta.targetAppName) is excluded")
           onStatusMessage?(status.label)
           return
         }
 
         guard resolved.meta.targetApproved else {
-          status = .accessibilityOnly
-          onStatusMessage?("")
+          liveStreamState = .unavailable(reason: "Active target is not approved for this task")
+          refreshStatus()
           return
         }
 
         let instanceID = UUID()
-        // Only the label crosses into onStats. SCContentFilter stays out of the callback.
+        // Only the label crosses into callbacks. SCContentFilter stays out of them.
         let targetLabel = resolved.meta.targetLabel
+        let modeSnapshot = policy.mode
+        let recordingSnapshot = policy.effectiveLocalReplayRecordingEnabled
         let session = LiveCaptureSession(
           policy: policy,
           meta: resolved.meta,
@@ -508,14 +638,86 @@ import OpenfallCore
           onStats: { [weak self] stats in
             Task { @MainActor [weak self] in
               guard let self, self.activeTaskID == taskID, self.liveSessionID == instanceID else { return }
-              self.status = .live(
-                target: targetLabel,
-                sampledFrames: stats.sampledFrames,
-                droppedIdleFrames: stats.droppedIdleFrames,
+              self.droppedStaleFrames = stats.droppedStaleFrames
+              self.droppedBufferFrames = stats.droppedBufferFrames
+              if let sampledAt = stats.lastSampledAt {
+                self.lastLiveFrameAt = sampledAt
+              }
+              if stats.hasFrameForCurrentEpoch && stats.sampledFrames > 0
+                && !self.liveStreamState.isPausedSensitive
+              {
+                self.lastLiveStreamFailureAt = nil
+                self.lastError = nil
+                self.liveStreamState = .active(
+                  target: targetLabel,
+                  sampledFrames: stats.sampledFrames,
+                  droppedIdleFrames: stats.droppedIdleFrames,
+                  lastSampledAt: stats.lastSampledAt
+                )
+              } else if !self.liveStreamState.isSuspended && !self.liveStreamState.isPausedSensitive {
+                let startedAt: Date
+                if case .warming(_, let existing, _) = self.liveStreamState {
+                  startedAt = existing
+                } else {
+                  startedAt = Date()
+                }
+                self.liveStreamState = .warming(
+                  target: targetLabel,
+                  startedAt: startedAt,
+                  reason: "Waiting for first frame"
+                )
+              }
+              self.status = LiveObservationRouter.captureStatus(
+                for: self.liveStreamState,
+                mode: modeSnapshot,
+                targetLabel: targetLabel,
                 isRecording: stats.isRecording,
                 recordingSeconds: stats.recordingSeconds
               )
               self.onStatusMessage?(self.status.label)
+            }
+          },
+          onEvent: { [weak self] event in
+            Task { @MainActor [weak self] in
+              guard let self, self.activeTaskID == taskID, self.liveSessionID == instanceID else { return }
+              switch event {
+              case .signalIdle, .signalBlank:
+                break
+              case .suspended(let reason):
+                self.liveStreamState = .suspended(target: targetLabel, reason: reason)
+                self.status = LiveObservationRouter.captureStatus(
+                  for: self.liveStreamState,
+                  mode: modeSnapshot,
+                  targetLabel: targetLabel,
+                  isRecording: recordingSnapshot,
+                  recordingSeconds: 0
+                )
+                self.onStatusMessage?(self.status.label)
+              case .sensitiveAbort(let reason):
+                self.stateGeneration &+= 1
+                self.lastAuthorizedStateGeneration = nil
+                self.lastAuthorizedCapturedAt = nil
+                self.clearPendingConsent(notifyDismissed: true)
+                self.liveSession = nil
+                self.liveSessionID = nil
+                self.liveStreamState = .pausedSensitive(reason: reason)
+                self.status = .pausedSensitive(reason: reason)
+                self.onStatusMessage?(self.status.label)
+              case .stopped(let reason):
+                self.liveSession = nil
+                self.liveSessionID = nil
+                self.lastLiveStreamFailureAt = Date()
+                self.lastError = reason
+                self.liveStreamState = .unavailable(reason: reason)
+                self.status = LiveObservationRouter.captureStatus(
+                  for: self.liveStreamState,
+                  mode: modeSnapshot,
+                  targetLabel: targetLabel,
+                  isRecording: false,
+                  recordingSeconds: 0
+                )
+                self.onStatusMessage?(self.status.label)
+              }
             }
           },
           onError: { [weak self] message in
@@ -524,8 +726,20 @@ import OpenfallCore
               self.liveSession = nil
               self.liveSessionID = nil
               self.lastError = message
-              self.status = .failed(message)
-              self.onStatusMessage?(message)
+              if self.liveStreamState.isPausedSensitive {
+                self.status = .pausedSensitive(reason: message)
+              } else {
+                self.lastLiveStreamFailureAt = Date()
+                self.liveStreamState = .unavailable(reason: message)
+                self.status = LiveObservationRouter.captureStatus(
+                  for: self.liveStreamState,
+                  mode: modeSnapshot,
+                  targetLabel: targetLabel,
+                  isRecording: false,
+                  recordingSeconds: 0
+                )
+              }
+              self.onStatusMessage?(self.status.label)
             }
           },
           onReplayFinished: { [weak self] record in
@@ -550,6 +764,15 @@ import OpenfallCore
             scopeKey: resolved.meta.targetScopeKey
           )
         }
+        liveStreamState = .warming(target: targetLabel, startedAt: Date(), reason: "Connecting stream")
+        status = LiveObservationRouter.captureStatus(
+          for: liveStreamState,
+          mode: modeSnapshot,
+          targetLabel: targetLabel,
+          isRecording: recordingSnapshot,
+          recordingSeconds: 0
+        )
+        onStatusMessage?(status.label)
         try session.configure(filter: resolved.filter, width: resolved.width, height: resolved.height)
         try await session.start()
         guard activeTaskID == taskID, stateGeneration == generation, liveSessionID == instanceID, !Task.isCancelled else {
@@ -560,22 +783,54 @@ import OpenfallCore
           }
           return
         }
-        status = .live(
-          target: targetLabel,
-          sampledFrames: 0,
-          droppedIdleFrames: 0,
-          isRecording: policy.localReplayRecordingEnabled,
-          recordingSeconds: 0
-        )
-        onStatusMessage?(status.label)
+        // Remain in `.warming` until the first `.complete` frame arrives for this epoch.
+        if !liveStreamState.isActive && !liveStreamState.isSuspended && !liveStreamState.isPausedSensitive {
+          let startedAt: Date
+          if case .warming(_, let existing, _) = liveStreamState {
+            startedAt = existing
+          } else {
+            startedAt = Date()
+          }
+          liveStreamState = .warming(target: targetLabel, startedAt: startedAt, reason: "Waiting for first frame")
+          status = LiveObservationRouter.captureStatus(
+            for: liveStreamState,
+            mode: modeSnapshot,
+            targetLabel: targetLabel,
+            isRecording: recordingSnapshot,
+            recordingSeconds: 0
+          )
+          onStatusMessage?(status.label)
+        }
       } catch ScreenCaptureServiceError.targetExcluded(let name) {
         guard activeTaskID == taskID, stateGeneration == generation else { return }
+        liveSession = nil
+        liveSessionID = nil
+        liveStreamState = .pausedSensitive(reason: "\(name) is excluded")
         status = .pausedSensitive(reason: "\(name) is excluded")
         onStatusMessage?(status.label)
       } catch ScreenCaptureServiceError.permissionDenied {
         guard activeTaskID == taskID, stateGeneration == generation else { return }
         permissionGranted = false
-        status = .permissionDenied("Screen Recording off · Using Accessibility only")
+        liveSession = nil
+        liveSessionID = nil
+        liveStreamState = .unavailable(reason: "Screen Recording permission is off")
+        status = .permissionDenied("Screen Recording off · Using Accessibility fallback")
+        onStatusMessage?(status.label)
+      } catch ScreenCaptureServiceError.targetNotFound(let label) {
+        guard activeTaskID == taskID, stateGeneration == generation else { return }
+        liveSession = nil
+        liveSessionID = nil
+        lastLiveStreamFailureAt = Date()
+        let reason = "Target not found: \(label)"
+        lastError = reason
+        liveStreamState = .unavailable(reason: reason)
+        status = LiveObservationRouter.captureStatus(
+          for: liveStreamState,
+          mode: policy.mode,
+          targetLabel: label,
+          isRecording: false,
+          recordingSeconds: 0
+        )
         onStatusMessage?(status.label)
       } catch is CancellationError {
         return
@@ -583,8 +838,16 @@ import OpenfallCore
         guard activeTaskID == taskID, stateGeneration == generation else { return }
         liveSession = nil
         liveSessionID = nil
+        lastLiveStreamFailureAt = Date()
         lastError = error.localizedDescription
-        status = .failed("Capture error · Using Accessibility fallback")
+        liveStreamState = .unavailable(reason: error.localizedDescription)
+        status = LiveObservationRouter.captureStatus(
+          for: liveStreamState,
+          mode: policy.mode,
+          targetLabel: policy.target.displayLabel,
+          isRecording: false,
+          recordingSeconds: 0
+        )
         onStatusMessage?(status.label)
       }
     }
@@ -596,6 +859,47 @@ import OpenfallCore
     #if canImport(ScreenCaptureKit)
       guard permissionGranted else {
         status = .permissionDenied("Grant Screen Recording access first.")
+        return
+      }
+      // Hard invariant: Live mode NEVER calls `captureStill`.
+      if policy.mode == .live {
+        guard !ScreenCaptureService.isSecureInputActive() else {
+          liveStreamState = .pausedSensitive(reason: "Secure input active")
+          status = .pausedSensitive(reason: "Secure input active")
+          return
+        }
+        guard let taskID = activeTaskID,
+          let session = liveSession,
+          session.taskID == taskID,
+          let sampled = session.takeLatestFreshFrame(maxAge: policy.maxFrameAgeSeconds),
+          LiveObservationRouter.isFrameEligible(
+            sampled,
+            expectedSource: .liveSample,
+            policy: policy,
+            currentTarget: activeTarget ?? ActiveCaptureTarget(
+              appName: policy.target.displayLabel,
+              windowTitle: nil,
+              windowID: nil,
+              scopeKey: policy.target.scopeKey
+            ),
+            sessionPID: session.meta.targetPID,
+            taskID: taskID,
+            allowedApps: activeAllowedApps
+          )
+        else {
+          let message = "Live mode never falls back to still capture. \(liveStreamState.summary). Switch to Screenshot mode for an on-demand still preview."
+          lastError = message
+          onStatusMessage?(message)
+          return
+        }
+        pendingPreviewFrame = sampled
+        pendingConsentTaskID = taskID
+        pendingConsentSelection = currentSelection()
+        pendingConsentRequestID = nil
+        pendingPreviewGeneration = stateGeneration
+        pendingConsentReason = "Live frame preview ready. Nothing is sent until you approve."
+        showsConsentSheet = true
+        lastError = nil
         return
       }
       let gen = stateGeneration
@@ -617,7 +921,7 @@ import OpenfallCore
           stateGeneration == gen,
           activeTaskID == taskID,
           policy == policySnapshot,
-          policy.mode.usesScreenCapture,
+          policy.mode.allowsStillCapture,
           !ScreenCaptureService.isSecureInputActive(),
           !policy.exclusions.isExcludedWindow(
             windowID: result.frame.targetWindowID,
@@ -652,6 +956,8 @@ import OpenfallCore
     consentGeneration &+= 1
     lastAuthorizedConsentGeneration = nil
     lastAuthorizedStateGeneration = nil
+    lastAuthorizedCapturedAt = nil
+    resetLiveStreamState()
     let finishedTaskID = activeTaskID
     activeTaskID = nil
     activeTarget = nil
@@ -704,6 +1010,8 @@ import OpenfallCore
     consentGeneration &+= 1
     lastAuthorizedConsentGeneration = nil
     lastAuthorizedStateGeneration = nil
+    lastAuthorizedCapturedAt = nil
+    resetLiveStreamState()
     let finishedTaskID = activeTaskID
     activeTaskID = nil
     activeTarget = nil
@@ -914,6 +1222,8 @@ import OpenfallCore
     if isTargetExcluded || isSensitive {
       stateGeneration &+= 1
       lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastLiveStreamFailureAt = nil
       clearPendingConsent(notifyDismissed: true)
       await stopLiveSession(reason: "Sensitive or excluded target became active.", abortedForSensitivity: true)
       if policySnapshot.target == .frontTaskWindow {
@@ -924,6 +1234,7 @@ import OpenfallCore
         : hasSecureField
           ? "Password or secure field is visible; screen capture is paused."
           : "Secure input is active; screen capture is paused."
+      liveStreamState = .pausedSensitive(reason: reason)
       status = .pausedSensitive(reason: reason)
       onStatusMessage?(status.label)
       return .noteOnly(reason)
@@ -934,10 +1245,12 @@ import OpenfallCore
       consentGeneration &+= 1
       lastAuthorizedConsentGeneration = nil
       lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
       clearPendingConsent(notifyDismissed: true)
       consentStore.revokeNonProviderConsent()
       await stopLiveSession(reason: "Active app is not authorized for this task.", abortedForSensitivity: false)
       activeTarget = nil
+      resetLiveStreamState()
       refreshConsentSummary()
       refreshStatus()
       return .noteOnly("Current window is not authorized for visual capture; continuing with Accessibility only.")
@@ -948,6 +1261,8 @@ import OpenfallCore
       consentGeneration &+= 1
       lastAuthorizedConsentGeneration = nil
       lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      resetLiveStreamState()
       clearPendingConsent(notifyDismissed: true)
       consentStore.revokeNonProviderConsent()
       await stopLiveSession(reason: "Capture target changed.", abortedForSensitivity: false)
@@ -959,9 +1274,25 @@ import OpenfallCore
     } else if targetChange == .windowContentChanged {
       stateGeneration &+= 1
       lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
       clearPendingConsent(notifyDismissed: true)
       #if canImport(ScreenCaptureKit)
-        liveSession?.clearBufferedFrames()
+        if let session = liveSession {
+          session.clearBufferedFrames()
+          liveStreamState = .warming(
+            target: session.meta.targetLabel,
+            startedAt: Date(),
+            reason: "Refreshing after window navigation"
+          )
+          status = LiveObservationRouter.captureStatus(
+            for: liveStreamState,
+            mode: policySnapshot.mode,
+            targetLabel: session.meta.targetLabel,
+            isRecording: policySnapshot.effectiveLocalReplayRecordingEnabled,
+            recordingSeconds: 0
+          )
+          onStatusMessage?(status.label)
+        }
       #endif
       activeTarget = currentTarget
     } else if policySnapshot.target == .frontTaskWindow {
@@ -974,19 +1305,31 @@ import OpenfallCore
 
     let gen = stateGeneration
 
-    #if canImport(ScreenCaptureKit)
-      if policySnapshot.target == .frontTaskWindow,
-        liveSession == nil,
-        isTargetAuthorized,
-        permissionGranted,
-        policySnapshot.mode == .live || (policySnapshot.mode == .adaptive && policySnapshot.localReplayRecordingEnabled)
-      {
-        await startLiveStreamIfNeeded(taskID: taskID, generation: gen, preResolved: preResolved)
-        guard activeTaskID == taskID, stateGeneration == gen, !Task.isCancelled else {
-          return .noteOnly("Task or target changed; skipping stale visual context.")
+    if LiveObservationRouter.shouldStartContinuousStream(for: policySnapshot),
+      isTargetAuthorized,
+      permissionGranted
+    {
+      #if canImport(ScreenCaptureKit)
+        if liveSession == nil,
+          LiveObservationRouter.canRetryStart(lastFailureAt: lastLiveStreamFailureAt, policy: policySnapshot)
+        {
+          await startLiveStreamIfNeeded(taskID: taskID, generation: gen, preResolved: preResolved)
+          guard activeTaskID == taskID, stateGeneration == gen, !Task.isCancelled else {
+            return .noteOnly("Task or target changed; skipping stale visual context.")
+          }
         }
-      }
-    #endif
+      #else
+        liveStreamState = .unavailable(reason: "ScreenCaptureKit is unavailable on this platform")
+        status = LiveObservationRouter.captureStatus(
+          for: liveStreamState,
+          mode: policySnapshot.mode,
+          targetLabel: currentTarget.appName,
+          isRecording: false,
+          recordingSeconds: 0
+        )
+        onStatusMessage?(status.label)
+      #endif
+    }
 
     let planningScopeKey = currentTarget.scopeKey ?? policySnapshot.target.scopeKey
     let hasVision = selection.map { $0.model.isVerified && $0.model.capabilities.supportsImageInput } ?? false
@@ -1015,23 +1358,29 @@ import OpenfallCore
     case .pauseSensitive(let reason):
       stateGeneration &+= 1
       lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
       clearPendingConsent(notifyDismissed: true)
       await stopLiveSession(reason: reason, abortedForSensitivity: true)
+      liveStreamState = .pausedSensitive(reason: reason)
       status = .pausedSensitive(reason: reason)
       onStatusMessage?(status.label)
       return .noteOnly(reason)
     case .askUser(let question, _):
       return .askUser(question)
-    case .captureLocalOnly(_, let reason):
+    case .captureLocalOnly(let preferredSource, let reason):
       #if canImport(ScreenCaptureKit)
-        if permissionGranted,
-          let frame = await captureBestFrame(
+        if permissionGranted {
+          let acquired = await acquireFrame(
+            preferredSource: preferredSource,
             taskID: taskID,
             expectedGeneration: gen,
             expectedTarget: currentTarget,
-            allowedApps: allowedApps
+            allowedApps: allowedApps,
+            policySnapshot: policySnapshot
           )
-        {
+          guard let frame = acquired.frame else {
+            return .noteOnly(acquired.fallbackReason ?? reason)
+          }
           guard activeTaskID == taskID,
             stateGeneration == gen,
             !Task.isCancelled,
@@ -1065,19 +1414,33 @@ import OpenfallCore
         }
       #endif
       return .noteOnly(reason)
-    case .captureAndAttach(_, let reason):
+    case .captureAndAttach(let preferredSource, let reason):
       guard let selection else {
         return .noteOnly("No model selected for visual capture; continuing with Accessibility only.")
       }
-      // If the user granted one-time consent for the exact previewed frame, send THAT frame
-      // instead of capturing a newer unseen frame.
+      // If the user just approved the exact previewed frame (either one-time or task/provider
+      // consent from the preview sheet), send THAT previewed frame instead of discarding it
+      // or falling back to an unseen capture.
+      let expectedSource: CaptureFrameSource? = {
+        switch policySnapshot.mode {
+        case .live: .liveSample
+        case .screenshot: .still
+        case .adaptive, .accessibility: nil
+        }
+      }()
       let approvedPendingFrame: CapturedFrame? = {
         guard let pending = pendingPreviewFrame,
           pendingPreviewGeneration == gen,
-          consentStore.matchesOnce(frame: pending, selection: selection, taskID: taskID),
-          CaptureTargetTracker.isFrameMatchingTarget(
-            frame: pending,
-            policyTarget: policySnapshot.target,
+          consentStore.matchesOnce(frame: pending, selection: selection, taskID: taskID)
+            || consentStore.matchesTaskOrProvider(
+              selection: selection,
+              taskID: taskID,
+              targetScopeKey: pending.targetScopeKey
+            ),
+          LiveObservationRouter.isFrameEligible(
+            pending,
+            expectedSource: expectedSource,
+            policy: policySnapshot,
             currentTarget: currentTarget,
             sessionPID: currentTarget.pid,
             taskID: taskID,
@@ -1087,18 +1450,27 @@ import OpenfallCore
         return pending
       }()
       let frame: CapturedFrame?
+      let fallbackReason: String?
       if let approvedPendingFrame {
         frame = approvedPendingFrame
+        fallbackReason = nil
       } else {
         #if canImport(ScreenCaptureKit)
-          frame = await captureBestFrame(
+          let acquired = await acquireFrame(
+            preferredSource: preferredSource,
             taskID: taskID,
             expectedGeneration: gen,
             expectedTarget: currentTarget,
-            allowedApps: allowedApps
+            allowedApps: allowedApps,
+            policySnapshot: policySnapshot
           )
+          frame = acquired.frame
+          fallbackReason = acquired.fallbackReason
         #else
           frame = nil
+          fallbackReason = policySnapshot.mode == .live
+            ? "Live stream is unavailable (ScreenCaptureKit is unavailable on this platform); continuing with Accessibility only."
+            : "No visual frame was available; continuing with Accessibility only."
         #endif
       }
       guard activeTaskID == taskID,
@@ -1110,7 +1482,7 @@ import OpenfallCore
         return .noteOnly("Capture cancelled, revoked, or target changed before upload; continuing with Accessibility only.")
       }
       guard let frame else {
-        return .noteOnly("No new visual frame was available; continuing with Accessibility only.")
+        return .noteOnly(fallbackReason ?? "No new visual frame was available; continuing with Accessibility only.")
       }
       let verdict = VisualUploadGate.authorize(
         frame: frame,
@@ -1126,6 +1498,7 @@ import OpenfallCore
         clearPendingConsent(notifyDismissed: false)
         lastAuthorizedConsentGeneration = consentGeneration
         lastAuthorizedStateGeneration = stateGeneration
+        lastAuthorizedCapturedAt = frame.capturedAt
         return .attached(authorized, note: reason)
       case .failure(let denial):
         if case .consentRequired(let message) = denial {
@@ -1167,6 +1540,19 @@ import OpenfallCore
       lastAuthorizedConsentGeneration == consentGeneration,
       lastAuthorizedStateGeneration == stateGeneration
     else { return false }
+
+    if policy.mode == .live && frame.source != .liveSample {
+      return false
+    }
+    if policy.mode == .screenshot && frame.source != .still {
+      return false
+    }
+    if let capturedAt = lastAuthorizedCapturedAt {
+      let now = Date()
+      guard capturedAt <= now.addingTimeInterval(5),
+        now.timeIntervalSince(capturedAt) <= policy.maxFrameAgeSeconds
+      else { return false }
+    }
 
     if policy.target == .frontTaskWindow {
       guard CaptureTargetTracker.isAppAllowed(screen.app, allowedApps: allowedApps) else {
@@ -1234,86 +1620,102 @@ import OpenfallCore
   }
 
   #if canImport(ScreenCaptureKit)
-    private func captureBestFrame(
+    private func acquireFrame(
+      preferredSource: CaptureFrameSource,
       taskID: UUID,
       expectedGeneration: UInt64,
       expectedTarget: ActiveCaptureTarget,
-      allowedApps: Set<String>
-    ) async -> CapturedFrame? {
+      allowedApps: Set<String>,
+      policySnapshot: CapturePolicy
+    ) async -> (frame: CapturedFrame?, fallbackReason: String?) {
       guard activeTaskID == taskID,
         stateGeneration == expectedGeneration,
-        !Task.isCancelled,
-        !ScreenCaptureService.isSecureInputActive()
-      else { return nil }
-
-      if let session = liveSession,
-        session.taskID == taskID,
-        let sampled = session.takeLatestFrame()
-      {
-        if CaptureTargetTracker.isFrameMatchingTarget(
-          frame: sampled,
-          policyTarget: policy.target,
-          currentTarget: expectedTarget,
-          sessionPID: session.meta.targetPID,
-          taskID: taskID,
-          allowedApps: allowedApps
-        ),
-          !policy.exclusions.isExcludedWindow(
-            windowID: sampled.targetWindowID,
-            ownerName: sampled.targetAppName,
-            ownerBundleID: sampled.targetBundleID
-          ),
-          !ScreenCaptureService.isSecureInputActive()
-        {
-          return sampled
-        }
+        !Task.isCancelled
+      else {
+        return (nil, "Task or target changed; skipping visual capture.")
       }
 
-      let policySnapshot = policy
-      status = .capturingStill(target: policySnapshot.target.displayLabel)
-      onStatusMessage?(status.label)
-      do {
-        let result = try await ScreenCaptureService.captureStill(
-          policy: policySnapshot,
-          frontTaskAppName: expectedTarget.appName,
-          frontTaskBundleID: expectedTarget.bundleID,
-          frontTaskPID: expectedTarget.pid,
-          frontTaskWindowTitle: expectedTarget.windowTitle,
-          allowedTaskApps: allowedApps,
-          taskID: taskID
-        )
-        guard activeTaskID == taskID,
-          stateGeneration == expectedGeneration,
-          !Task.isCancelled,
-          policy == policySnapshot,
-          !ScreenCaptureService.isSecureInputActive(),
-          !policy.exclusions.isExcludedWindow(
-            windowID: result.frame.targetWindowID,
-            ownerName: result.frame.targetAppName,
-            ownerBundleID: result.frame.targetBundleID
-          ),
-          CaptureTargetTracker.isFrameMatchingTarget(
-            frame: result.frame,
-            policyTarget: policySnapshot.target,
-            currentTarget: expectedTarget,
-            sessionPID: result.meta.targetPID,
-            taskID: taskID,
-            allowedApps: allowedApps
-          )
-        else {
-          refreshStatus()
-          return nil
+      let isSensitiveNow = ScreenCaptureService.isSecureInputActive()
+      let isExcludedNow = CaptureTargetTracker.isTargetExcluded(
+        policy: policySnapshot,
+        screenApp: expectedTarget.appName,
+        screenBundleID: expectedTarget.bundleID,
+        resolvedWindowID: expectedTarget.windowID
+      )
+
+      let activeSession = liveSession.flatMap { $0.taskID == taskID ? $0 : nil }
+      let bufferedFrame = policySnapshot.mode.allowsLiveStream
+        ? activeSession?.takeLatestFreshFrame(maxAge: policySnapshot.maxFrameAgeSeconds)
+        : nil
+
+      let acquisition = LiveObservationRouter.decideAcquisition(
+        policy: policySnapshot,
+        preferredSource: preferredSource,
+        liveStreamState: liveStreamState,
+        bufferedLiveFrame: bufferedFrame,
+        currentTarget: expectedTarget,
+        sessionPID: activeSession?.meta.targetPID,
+        taskID: taskID,
+        allowedApps: allowedApps,
+        isSensitiveContext: isSensitiveNow,
+        isTargetExcluded: isExcludedNow
+      )
+
+      switch acquisition {
+      case .useLiveFrame(let frame, _):
+        return (frame, nil)
+
+      case .fallbackToAccessibility(let reason):
+        return (nil, reason)
+
+      case .captureStill:
+        // Defense in depth: Live mode can never reach `captureStill`.
+        guard policySnapshot.mode.allowsStillCapture else {
+          return (nil, "Live mode never falls back to still capture; continuing with Accessibility only.")
         }
-        refreshStatus()
-        return result.frame
-      } catch is CancellationError {
-        refreshStatus()
-        return nil
-      } catch {
-        guard activeTaskID == taskID, stateGeneration == expectedGeneration else { return nil }
-        lastError = error.localizedDescription
-        status = .failed(error.localizedDescription)
-        return nil
+        status = .capturingStill(target: policySnapshot.target.displayLabel)
+        onStatusMessage?(status.label)
+        do {
+          let result = try await ScreenCaptureService.captureStill(
+            policy: policySnapshot,
+            frontTaskAppName: expectedTarget.appName,
+            frontTaskBundleID: expectedTarget.bundleID,
+            frontTaskPID: expectedTarget.pid,
+            frontTaskWindowTitle: expectedTarget.windowTitle,
+            allowedTaskApps: allowedApps,
+            taskID: taskID
+          )
+          guard activeTaskID == taskID,
+            stateGeneration == expectedGeneration,
+            !Task.isCancelled,
+            policy == policySnapshot,
+            !ScreenCaptureService.isSecureInputActive(),
+            LiveObservationRouter.isFrameEligible(
+              result.frame,
+              expectedSource: .still,
+              policy: policySnapshot,
+              currentTarget: expectedTarget,
+              sessionPID: result.meta.targetPID,
+              taskID: taskID,
+              allowedApps: allowedApps
+            )
+          else {
+            refreshStatus()
+            return (nil, "Captured still frame became stale or mismatched; continuing with Accessibility only.")
+          }
+          refreshStatus()
+          return (result.frame, nil)
+        } catch is CancellationError {
+          refreshStatus()
+          return (nil, "Visual capture cancelled; continuing with Accessibility only.")
+        } catch {
+          guard activeTaskID == taskID, stateGeneration == expectedGeneration else {
+            return (nil, "Task or target changed; skipping visual capture.")
+          }
+          lastError = error.localizedDescription
+          status = .failed(error.localizedDescription)
+          return (nil, "Still capture failed (\(error.localizedDescription)); continuing with Accessibility only.")
+        }
       }
     }
   #endif
@@ -1346,8 +1748,24 @@ import OpenfallCore
       return
     }
     #if canImport(ScreenCaptureKit)
-      if liveSession != nil { return }
+      if liveSession != nil && liveStreamState.isActive { return }
     #endif
+    if policy.mode == .live || (policy.mode == .adaptive && policy.effectiveLocalReplayRecordingEnabled) {
+      switch liveStreamState {
+      case .idle:
+        break
+      case .warming, .active, .suspended, .unavailable, .pausedSensitive:
+        let targetLabel = activeTarget?.appName ?? policy.target.displayLabel
+        status = LiveObservationRouter.captureStatus(
+          for: liveStreamState,
+          mode: policy.mode,
+          targetLabel: targetLabel,
+          isRecording: policy.effectiveLocalReplayRecordingEnabled,
+          recordingSeconds: 0
+        )
+        return
+      }
+    }
     status = .armed(mode: policy.mode, target: policy.target.displayLabel)
   }
 
