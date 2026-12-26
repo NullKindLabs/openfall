@@ -178,7 +178,7 @@ enum KeyStore {
     bar.stopAgent = { [agent] in agent.loop.stop("Stopped by voice.") }
     bar.onInstant = { [weak self] in self?.record($0, .done, $1, origin: .localCommand) }
     bar.agentOrigin = { [weak self] in self?.lastRunOrigin ?? .unknown }
-    bar.microphonePermission = { [weak self] in self?.microphoneStatus ?? .notDetermined }
+    bar.microphonePermissionOverride = { [weak self] in self?.microphoneStatus ?? .notDetermined }
     bar.aiSummary = { [weak self] in
       guard let self else { return "AI · Remote text" }
       return self.providers.hasActiveCredential

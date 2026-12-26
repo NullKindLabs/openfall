@@ -17,7 +17,7 @@ final class VoiceSession {
   private(set) var phase: Phase = .idle
   var message = ""
 
-  var canRecord: Bool { injectedTranscriber != nil || speech.isReady }
+  var canRecord: Bool { injectedTranscriber != nil || speechStatusSummary.isReady }
   var speechStatusSummary: SpeechStatusSummary {
     SpeechStatusSummary.from(
       readiness: .from(speech.readiness, selectedModelName: speech.selectedModel?.displayName),
@@ -64,7 +64,7 @@ final class VoiceSession {
 
   func start(onFinal: @escaping @MainActor (String, UUID) -> Void) {
     guard !isActive else { return }
-    if injectedTranscriber == nil, !speech.isReady {
+    if injectedTranscriber == nil, !speechStatusSummary.isReady {
       let summary = speechStatusSummary
       message = summary.unavailableMessage
       phase = .idle

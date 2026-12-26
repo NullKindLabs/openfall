@@ -45,12 +45,15 @@ import SwiftUI
   @ObservationIgnored var aiSummary: () -> String = { "AI · Remote text" }
   /// Optional override for the footer speech label; defaults to `speechStatusSummary.footerLabel`.
   @ObservationIgnored var speechSummary: (() -> String)?
-  /// Optional readiness/permission overrides for deterministic tests.
-  @ObservationIgnored var speechReadinessOverride: (() -> SpeechReadinessSnapshot)?
-  @ObservationIgnored var isSpeechRefreshingOverride: (() -> Bool)?
+  /// Supplies app-level microphone permission state (kept in sync with `AppModel.checkPermissions()`).
   @ObservationIgnored var microphonePermissionOverride: (() -> MicrophonePermissionState)?
-  @ObservationIgnored var micIsCapturingOverride: (() -> Bool)?
-  @ObservationIgnored var micIsStartingOverride: (() -> Bool)?
+  #if DEBUG
+    /// Test-only readiness/capture hooks used by `BarSmoke` and `HomeSmoke`.
+    @ObservationIgnored var speechReadinessOverride: (() -> SpeechReadinessSnapshot)?
+    @ObservationIgnored var isSpeechRefreshingOverride: (() -> Bool)?
+    @ObservationIgnored var micIsCapturingOverride: (() -> Bool)?
+    @ObservationIgnored var micIsStartingOverride: (() -> Bool)?
+  #endif
   /// Origin of the current or most recent agent run (captured before `AgentController` clears selection).
   @ObservationIgnored var agentOrigin: () -> TaskOrigin = { .unknown }
   @ObservationIgnored var openAISettings: (() -> Void)?
@@ -80,7 +83,7 @@ import SwiftUI
   /// Waiting for a spoken answer to the agent's question.
   var isAnswering: Bool {
     hasQuestion && isVoiceReady
-      && (isOpen ? isActivelyListening : wasSpoken && listensForName && (isCheck || isMicCapturing))
+      && (isOpen ? isActivelyListening : wasSpoken && listensForName && isEffectivelyCapturing)
   }
   private var hasQuestion = false
   @ObservationIgnored var answerAgent: ((String) -> Void)?
@@ -89,7 +92,9 @@ import SwiftUI
   @ObservationIgnored private var wasSummoned = false
 
   var currentSpeechReadiness: SpeechReadinessSnapshot {
-    if let speechReadinessOverride { return speechReadinessOverride() }
+    #if DEBUG
+      if let speechReadinessOverride { return speechReadinessOverride() }
+    #endif
     return .from(mic.speech.readiness, selectedModelName: mic.speech.selectedModel?.displayName)
   }
 
@@ -100,7 +105,11 @@ import SwiftUI
   }
 
   var speechStatusSummary: SpeechStatusSummary {
-    let refreshing = isSpeechRefreshingOverride?() ?? mic.speech.isRefreshing
+    #if DEBUG
+      let refreshing = isSpeechRefreshingOverride?() ?? mic.speech.isRefreshing
+    #else
+      let refreshing = mic.speech.isRefreshing
+    #endif
     return SpeechStatusSummary.from(
       readiness: currentSpeechReadiness,
       isRefreshing: refreshing,
@@ -110,21 +119,47 @@ import SwiftUI
 
   var isVoiceReady: Bool { speechStatusSummary.isReady }
 
-  private var isMicCapturing: Bool { micIsCapturingOverride?() ?? mic.isCapturing }
-  private var isMicStartingRaw: Bool { micIsStartingOverride?() ?? mic.isStartingAudio }
+  private var isEffectivelyCapturing: Bool {
+    #if DEBUG
+      if let micIsCapturingOverride { return micIsCapturingOverride() }
+    #endif
+    return isCheck || mic.isCapturing
+  }
 
   /// True only while permission request or `AVAudioEngine` startup is in progress (never live yet).
   var isStartingMicrophone: Bool {
-    guard isOpen, isListening, isVoiceReady, !isCheck else { return false }
-    return isMicStartingRaw && !isMicCapturing
+    guard isOpen, isListening, isVoiceReady else { return false }
+    #if DEBUG
+      if let micIsStartingOverride { return micIsStartingOverride() && !isEffectivelyCapturing }
+    #endif
+    guard !isCheck else { return false }
+    return mic.isStartingAudio && !mic.isCapturing
   }
 
   /// True only when speech is ready, microphone access isn't blocked, and audio is genuinely capturing
   /// (or in synthetic `--check-bar` mode with ready speech).
   var isActivelyListening: Bool {
     guard isOpen, isListening, isVoiceReady else { return false }
-    return isCheck || isMicCapturing
+    return isEffectivelyCapturing
   }
+
+  #if DEBUG
+    /// Injects deterministic speech readiness and simulated microphone capture state in smoke tests.
+    func setVoiceTestState(
+      readiness: SpeechReadinessSnapshot? = nil,
+      isRefreshing: Bool = false,
+      micPermission: MicrophonePermissionState = .authorized,
+      isCapturing: Bool = true,
+      isStarting: Bool = false
+    ) {
+      speechReadinessOverride = readiness.map { snapshot in { snapshot } }
+      isSpeechRefreshingOverride = { isRefreshing }
+      microphonePermissionOverride = { micPermission }
+      micIsCapturingOverride = { isCapturing }
+      micIsStartingOverride = { isStarting }
+      syncVoiceReadiness()
+    }
+  #endif
 
   var voiceAvailability: VoiceAvailability {
     let summary = speechStatusSummary
@@ -250,6 +285,7 @@ import SwiftUI
     text = ""
     lastRequest = ""
     voiceUnavailableNotice = false
+    lastUnavailableMessage = ""
     messageNeedsAISettings = false
     opened = nil
     mic.forget()
@@ -427,11 +463,18 @@ import SwiftUI
 
   /// Reconciles live listening state immediately after speech refresh or permission changes.
   func syncVoiceReadiness() {
-    if !isVoiceReady, isListening {
-      isListening = false
-      wantsVoice = false
-      mic.forget()
-    } else if isVoiceReady, voiceUnavailableNotice {
+    let summary = speechStatusSummary
+    if !summary.isReady {
+      if isListening {
+        isListening = false
+        wantsVoice = false
+        mic.forget()
+      }
+      if voiceUnavailableNotice, !lastUnavailableMessage.isEmpty, message == lastUnavailableMessage {
+        message = summary.unavailableMessage
+        lastUnavailableMessage = summary.unavailableMessage
+      }
+    } else if voiceUnavailableNotice {
       voiceUnavailableNotice = false
       if !lastUnavailableMessage.isEmpty, message == lastUnavailableMessage {
         message = ""
@@ -470,6 +513,7 @@ import SwiftUI
       return
     }
     voiceUnavailableNotice = false
+    lastUnavailableMessage = ""
     messageNeedsAISettings = false
     isListening = true
     wantsVoice = true
@@ -676,6 +720,7 @@ import SwiftUI
       return
     }
     voiceUnavailableNotice = false
+    lastUnavailableMessage = ""
     messageNeedsAISettings = false
     lastRequest = request
     let app = NSWorkspace.shared.frontmostApplication

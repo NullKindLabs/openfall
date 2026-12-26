@@ -484,6 +484,39 @@ do {
   let scrubbed = FailureDiagnostics.sanitize(huge, maxLength: 80)
   check(scrubbed.count == 80, "sanitize bounds length to maxLength")
   check(!scrubbed.contains("\n") && !scrubbed.contains("\u{07}"), "sanitize strips newlines and control chars")
+
+  // Local command / permission errors stay visible even when ambient noise sets isSpeaking = true.
+  let readyAuthorized = SpeechStatusSummary.from(
+    readiness: .ready(installedCount: 1, activeModelID: "whisper-small-q5_1", modelDisplayName: "Whisper Small"),
+    isRefreshing: false,
+    micStatus: .authorized
+  )
+  for stickyMessage in [
+    "No browser is available.",
+    "No installed app is called \"Ghost\".",
+    "Calendar is not available.",
+    "Access is blocked.",
+    "Microphone is restricted.",
+  ] {
+    let resolved = QuickBarHintResolver.resolve(
+      QuickBarHintInput(
+        message: stickyMessage,
+        isStarting: false,
+        isTranscribing: false,
+        isSpeaking: true,
+        isActivelyListening: true,
+        isStartingAudio: false,
+        hasText: false,
+        taskKind: .none,
+        speechSummary: readyAuthorized,
+        micStatus: .authorized,
+        voiceUnavailableNotice: false,
+        messageNeedsAISettings: false
+      )
+    )
+    check(resolved.text == stickyMessage, "ambient noise never hides sticky error: \(stickyMessage)")
+    check(!containsIgnoringCase(resolved.text, "listening"), "sticky error never replaced by Listening: \(stickyMessage)")
+  }
 }
 
 print("WindwakeStatusTests: \(passed) passed, \(failed) failed")
