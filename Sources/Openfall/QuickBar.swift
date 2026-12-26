@@ -4,6 +4,41 @@ import Carbon.HIToolbox
 import OpenfallCore
 import SwiftUI
 
+/// Contextual guard for voice clauses. Normal complete final requests always pass through; only
+/// early partials wait when a buffered turn/spelling is pending or the clause is a lone name or
+/// spelled-letter fragment. The production helper and executable UI tests share this exact logic.
+enum VoiceStableClausePolicy {
+  enum Stage {
+    case finalRequest
+    case earlyPartial
+  }
+
+  static func shouldDefer(
+    _ raw: String,
+    stage: Stage,
+    hasPendingVoiceTurnOrSpelling: Bool
+  ) -> Bool {
+    switch stage {
+    case .finalRequest:
+      return false
+    case .earlyPartial:
+      if hasPendingVoiceTurnOrSpelling { return true }
+      return isLoneWordOrSpellingFragment(raw)
+    }
+  }
+
+  static func isLoneWordOrSpellingFragment(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    let words = trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
+      .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
+      .map(String.init)
+    guard !words.isEmpty else { return false }
+    if words.count == 1 { return true }
+    return words.allSatisfy { $0.count == 1 }
+  }
+}
+
 /// The compact Windwake Airflow overlay that ⌥Space opens over any app, and the ear for the wake phrase.
 /// Non-activating so it never steals frontmost focus merely to display progress; stays in sync with
 /// `AgentLoop` so there is one state source and no duplicate bars.
@@ -1047,8 +1082,9 @@ import SwiftUI
       : safety
     let safeExecutionAllowed = resolvedSafety == .safeClause
       && allowExecution
-      && !hasPendingVoiceTurnOrSpelling
-      && !Self.isBareNameWithoutCommand(trimmed)
+      && !VoiceStableClausePolicy.shouldDefer(
+        trimmed, stage: .earlyPartial,
+        hasPendingVoiceTurnOrSpelling: hasPendingVoiceTurnOrSpelling)
       && acceptsVoiceSafeClauses
       && !isVisualConsentPending
       && !hasQuestion
@@ -1118,6 +1154,9 @@ import SwiftUI
         pathway: .stableClause,
         host: voiceDirectiveHostState
       )
+      let deferStableClause = VoiceStableClausePolicy.shouldDefer(
+        clause.text, stage: .earlyPartial,
+        hasPendingVoiceTurnOrSpelling: hasPendingVoiceTurnOrSpelling)
 
       switch decision.intent {
       case .local(let command):
@@ -1138,9 +1177,7 @@ import SwiftUI
           clause.text, id: clause.id, safety: .partialOnly, allowExecution: false)
         message = reason.message
       case .appendClause:
-        let pendingTurnOrSpelling = hasPendingVoiceTurnOrSpelling
-        let bareName = Self.isBareNameWithoutCommand(clause.text)
-        let displayOnly = pendingTurnOrSpelling || bareName
+        let displayOnly = deferStableClause
         if isTaskActive {
           updatePartialTranscript(
             clause.text, id: clause.id,
@@ -1166,9 +1203,7 @@ import SwiftUI
           }
         }
       case .correction:
-        let pendingTurnOrSpelling = hasPendingVoiceTurnOrSpelling
-        let bareName = Self.isBareNameWithoutCommand(clause.text)
-        let displayOnly = pendingTurnOrSpelling || bareName
+        let displayOnly = deferStableClause
         if isTaskActive {
           updatePartialTranscript(
             clause.text, id: clause.id,
@@ -1359,47 +1394,6 @@ import SwiftUI
     case .risky, .uncertain, .incomplete: return true
     default: return false
     }
-  }
-
-  /// Command verbs and explicit correction/question words that make a short spoken clause an
-  /// actionable instruction instead of a bare name or dangling spelling fragment.
-  private static let explicitVoiceCommandWords: Set<String> = [
-    "actually", "add", "answer", "apply", "ask", "book", "browse", "buy", "call", "cancel",
-    "change", "check", "choose", "click", "close", "compare", "compose", "compute", "continue",
-    "copy", "correction", "create", "delete", "dismiss", "download", "drag", "edit", "email",
-    "enable", "explain", "export", "fill", "find", "fix", "focus", "follow", "give", "go",
-    "google", "hide", "how", "install", "instead", "keep", "launch", "list", "look", "make",
-    "maximize", "mean", "meant", "message", "minimize", "move", "navigate", "new", "note",
-    "open", "paste", "pause", "play", "post", "press", "print", "publish", "rather", "read",
-    "reload", "remind", "remember", "remove", "rename", "repeat", "replace", "reply", "reset",
-    "resume", "run", "save", "say", "schedule", "scratch", "scroll", "search", "select", "send",
-    "set", "share", "show", "shut", "start", "stop", "submit", "summarize", "switch", "take",
-    "tap", "tell", "translate", "turn", "type", "undo", "update", "upload", "use", "visit",
-    "wait", "what", "when", "where", "who", "why", "write",
-  ]
-
-  /// True for a lone name or spelling fragment with no explicit command verb ("Devansh.",
-  /// "D-E-V-A-N-S-H.", "Devansh Sharma"). Those wait for the final turn instead of steering.
-  private static func isBareNameWithoutCommand(_ raw: String) -> Bool {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return false }
-    let words = normalizedVoiceWords(trimmed)
-    guard !words.isEmpty else { return false }
-    if words.contains(where: { explicitVoiceCommandWords.contains($0) }) { return false }
-    if words.contains(where: { word in word.contains(where: { $0.isNumber }) }) { return false }
-    if words.count <= 2 { return true }
-    if words.allSatisfy({ $0.count == 1 }) { return true }
-    let letterTokens = trimmed.split {
-      !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’"
-    }
-    if letterTokens.count <= 3,
-      letterTokens.allSatisfy({ token in
-        token.first.map { $0.isUppercase } ?? false
-      })
-    {
-      return true
-    }
-    return false
   }
 
   /// Complete, explicitly safe text with no control characters, stop command, or approval phrase.
@@ -2060,11 +2054,6 @@ import SwiftUI
           setVoiceDraft(nameOutcome.text)
           message = "Check what I heard before running."
           mic.forget()
-          return
-        }
-        if Self.isBareNameWithoutCommand(resolved) {
-          setVoiceDraft(nameOutcome.text)
-          message = VoiceDirectiveHoldReason.ambiguous.message
           return
         }
         if busy {
