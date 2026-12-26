@@ -157,11 +157,58 @@ import Foundation
       "profile: isPatient ? .patient : .balanced",
       "handledSafeClauseIDs",
       "handleFinalTranscript",
+      "var isIntentionalVoiceInput: Bool",
+      "var acceptsVoiceSafeClauses: Bool",
+      "requiresVoiceReview",
+      "func earlyDispatchSafeLocalAction",
+      "func earlyLocalActionRoute",
+      "isCompleteExplicitlySafeClause",
+      "remainingTextAfterHandledClauses",
+      "strippingLeadingContinuationConnectors",
+      "claimSafeClauseExecution",
+      "claimEarlyDispatchedClause",
+      "earlyDispatchedActionKeys",
+      "allowExecution",
+      "final.isRetracted",
+      "final.isCorrection",
+      "final.duplicateSuppressed",
+      "final.emittedClauseIDs",
+      "final.safety != .safe",
+      "self.text.isEmpty || wasSpoken",
+      "BusyInstructionRouter.isApprovalPhrase",
+      "BusyInstructionRouter.isStopPhrase",
     ] {
       check(quickBar.contains(token), "QuickBar wires \(token)")
     }
     check(!quickBar.contains("Self.working"), "QuickBar no longer uses old static say-stop copy")
     check(!quickBar.contains("say “stop”") && !quickBar.contains("say \"stop\""), "QuickBar has no old say-stop working message")
+    check(quickBar.contains("!isVisualConsentPending") && quickBar.contains("!hasQuestion"),
+      "QuickBar blocks safe-clause execution during visual consent and questions")
+    check(quickBar.contains("isOpen && isListening && wantsVoice && isActivelyListening && !isDismissedWhileActive"),
+      "QuickBar requires intentional foreground voice input, never ambient wake-only speech")
+    check(quickBar.contains("case .suppress(let notice):") && quickBar.contains("case .replace(let replacement):"),
+      "QuickBar final dedup suppresses handled/duplicate/retracted final text and routes only the remainder")
+    if let start = quickBar.range(of: "func earlyDispatchSafeLocalAction"),
+      let end = quickBar.range(
+        of: "func recordSpeechLatency", range: start.upperBound..<quickBar.endIndex)
+    {
+      let earlyPath = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(!earlyPath.contains("mic.forget") && !earlyPath.contains("listenAgain"),
+        "early local action preserves in-flight microphone/utterance tracking")
+      check(!earlyPath.contains("releaseKeyboard") && !earlyPath.contains("pauseStart"),
+        "early local action does not dismiss, undock, or cancel the active start state")
+      check(!earlyPath.contains("submit()"),
+        "early local action never re-enters submit or drops remaining clauses")
+      check(earlyPath.contains("acceptsVoiceSafeClauses") && earlyPath.contains("!isTaskActive")
+        && earlyPath.contains("!isConfirming") && earlyPath.contains("!isAsking")
+        && earlyPath.contains("!isVisualConsentPending"),
+        "early local action rechecks intentional non-busy state at the dispatch boundary")
+      check(earlyPath.contains("claimEarlyDispatchedClause(id)")
+        && earlyPath.contains("earlyDispatchedActionKeys.contains(key)"),
+        "early local action dedups clause IDs and repeated action text")
+    } else {
+      check(false, "QuickBar keeps the early local-action dispatch path inspectable")
+    }
     check(quickBar.contains("isConfirming") && quickBar.contains("isAsking"), "QuickBar distinguishes approval from questions")
     check(quickBar.contains("let resolvedSafety = safety == .safeClause && (isConfirming || isAsking || safeClauseHandler == nil)"),
       "QuickBar blocks safe-clause routing during confirmation/question or without handler")
@@ -194,6 +241,11 @@ import Foundation
       "result = agent.correct(\n        instruction, source: source, requireCompleteClause: requireCompleteClause)",
       "bar.safeClauseHandler =",
       "self.agent.appendClause(",
+      "self.bar.acceptsVoiceSafeClauses",
+      "case .accepted, .ignoredDuplicate:",
+      "case .ignoredInactive:",
+      "return self.bar.earlyDispatchSafeLocalAction(text: text, id: id)",
+      "!self.bar.isConfirming, !self.bar.isAsking, !self.bar.isVisualConsentPending",
       "bar.cancelInFlightRequests =",
       "EphemeralHTTPTransport",
       "cancelAll()",
@@ -210,6 +262,12 @@ import Foundation
       check(appModel.contains(token), "AppModel wires \(token)")
     }
     check(!appModel.contains("// - bar.steerAgent"), "AppModel no longer leaves steering as an unwired TODO")
+    check(!appModel.contains("guard let self, self.agent.loop.state.isActive else { return false }"),
+      "AppModel safeClauseHandler no longer rejects idle early local actions")
+    check(appModel.components(separatedBy: "return self.bar.earlyDispatchSafeLocalAction(text: text, id: id)").count == 3,
+      "AppModel handles both idle early dispatch and the ignoredInactive busy-state race")
+    check(appModel.contains("guard !self.bar.isConfirming, !self.bar.isAsking, !self.bar.isVisualConsentPending"),
+      "AppModel refuses safe-clause execution during approvals, questions, or visual consent")
 
     // HomeWindow: retains Airflow look and exposes contextual input/strips/dismiss vs stop.
     let home = stripComments(source("Sources/Openfall/HomeWindow.swift"))

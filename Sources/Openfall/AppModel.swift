@@ -199,13 +199,25 @@ enum KeyStore {
       )
     }
     bar.safeClauseHandler = { [weak self] text, id in
-      guard let self, self.agent.loop.state.isActive else { return false }
-      switch self.agent.appendClause(
-        text, id: id, source: .voice, requireCompleteClause: true)
-      {
-      case .accepted: return true
-      case .ignoredDuplicate, .ignoredInactive, .rejected: return false
+      guard let self, self.bar.acceptsVoiceSafeClauses else { return false }
+      guard !self.bar.isConfirming, !self.bar.isAsking, !self.bar.isVisualConsentPending else {
+        return false
       }
+      if self.agent.loop.state.isActive {
+        switch self.agent.appendClause(
+          text, id: id, source: .voice, requireCompleteClause: true)
+        {
+        case .accepted, .ignoredDuplicate:
+          return true
+        case .ignoredInactive:
+          // Busy-state race: the task ended between the state check and append. A complete safe
+          // local action may still dispatch early; other text stays for the final transcript.
+          return self.bar.earlyDispatchSafeLocalAction(text: text, id: id)
+        case .rejected:
+          return false
+        }
+      }
+      return self.bar.earlyDispatchSafeLocalAction(text: text, id: id)
     }
     bar.pendingConsentSummary = { [weak self] in
       guard let self else { return nil }

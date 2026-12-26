@@ -120,13 +120,31 @@ import SwiftUI
   @ObservationIgnored private var lastStartDelayMs: Int?
   @ObservationIgnored private var redirectBaselineApplied: Int?
   @ObservationIgnored private var stopHooksHandledByCaller = false
+  private struct HandledSafeClause {
+    let id: UUID
+    let text: String
+  }
   private enum FinalTextDecision {
-    case suppress
+    case suppress(message: String?)
     case replace(String)
   }
   @ObservationIgnored private var handledSafeClauseIDs: Set<UUID> = []
+  @ObservationIgnored private var handledSafeClauses: [HandledSafeClause] = []
   @ObservationIgnored private var activePartialUtteranceID: UUID?
   @ObservationIgnored private var pendingFinalTextDecision: FinalTextDecision?
+  /// Stable clause IDs already offered to the display/execution path (bounded).
+  @ObservationIgnored private var seenStableClauseIDs: Set<UUID> = []
+  @ObservationIgnored private var seenStableClauseOrder: [UUID] = []
+  /// Safe clause IDs already claimed for handler execution (bounded, survives utterance resets).
+  @ObservationIgnored private var claimedSafeClauseIDs: Set<UUID> = []
+  @ObservationIgnored private var claimedSafeClauseOrder: [UUID] = []
+  /// Early local-action dedup and the single early candidate for the current utterance.
+  @ObservationIgnored private var earlyActionEvaluatedUtteranceID: UUID?
+  @ObservationIgnored private var earlyCandidateClauseID: UUID?
+  @ObservationIgnored private var earlyDispatchedClauseIDs: Set<UUID> = []
+  @ObservationIgnored private var earlyDispatchedClauseOrder: [UUID] = []
+  @ObservationIgnored private var earlyDispatchedActionKeys: Set<String> = []
+  @ObservationIgnored private var earlyActionNoticeToken: UUID?
   /// Waiting for a spoken answer to the agent's question.
   var isAnswering: Bool {
     hasQuestion && isVoiceReady
@@ -188,6 +206,19 @@ import SwiftUI
   var isActivelyListening: Bool {
     guard isOpen, isListening, isVoiceReady else { return false }
     return isEffectivelyCapturing
+  }
+
+  /// Foreground, intentionally opened voice input. Ambient wake-name listening and a dismissed
+  /// overlay are deliberately excluded so stable clauses never execute in the background.
+  var isIntentionalVoiceInput: Bool {
+    isOpen && isListening && wantsVoice && isActivelyListening && !isDismissedWhileActive
+  }
+
+  /// Verified safe clauses may route only to an intentional foreground request, never while a
+  /// countdown, confirmation, question, or visual-consent prompt owns the interaction.
+  var acceptsVoiceSafeClauses: Bool {
+    isIntentionalVoiceInput && !isStarting && !isConfirming && !isAsking
+      && !isVisualConsentPending && !hasQuestion
   }
 
   #if DEBUG
@@ -383,6 +414,17 @@ import SwiftUI
     open(docked: isHomeShown && NSApp.isActive && AppDelegate.window?.isKeyWindow == true)
   }
 
+  private func resetVoiceUtteranceTracking() {
+    handledSafeClauseIDs.removeAll()
+    handledSafeClauses.removeAll()
+    activePartialUtteranceID = nil
+    pendingFinalTextDecision = nil
+    earlyActionEvaluatedUtteranceID = nil
+    earlyCandidateClauseID = nil
+    earlyDispatchedActionKeys.removeAll()
+    earlyActionNoticeToken = nil
+  }
+
   /// `docked` uses the main window instead of the floating bar, for as long as it is in front.
   func open(docked: Bool = false, listens: Bool = true) {
     guard !isOpen else { return }
@@ -390,6 +432,7 @@ import SwiftUI
     isOpen = true
     isDocked = docked
     isDismissedWhileActive = false
+    resetVoiceUtteranceTracking()
     text = ""
     message = busy ? workingMessage : ""
     voiceUnavailableNotice = false
@@ -418,6 +461,7 @@ import SwiftUI
     isDocked = false
     isDismissedWhileActive = isTaskActive
     partialTranscript = nil
+    resetVoiceUtteranceTracking()
     mic.forget()
     updateMic()
     if !isTaskActive {
@@ -483,6 +527,7 @@ import SwiftUI
     text = ""
     lastRequest = ""
     partialTranscript = nil
+    resetVoiceUtteranceTracking()
     busyNotice = ""
     activeRedirect = nil
     redirectBaselineApplied = nil
@@ -835,7 +880,8 @@ import SwiftUI
   func updatePartialTranscript(
     _ raw: String,
     id: UUID = UUID(),
-    safety: VoiceClauseSafety = .partialOnly
+    safety: VoiceClauseSafety = .partialOnly,
+    allowExecution: Bool = true
   ) {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
@@ -858,16 +904,29 @@ import SwiftUI
     let resolvedSafety = safety == .safeClause && (isConfirming || isAsking || safeClauseHandler == nil)
       ? .partialOnly
       : safety
+    let safeExecutionAllowed = resolvedSafety == .safeClause
+      && allowExecution
+      && acceptsVoiceSafeClauses
+      && !isVisualConsentPending
+      && !hasQuestion
+      && Self.isCompleteExplicitlySafeClause(trimmed)
     partialTranscript = PartialTranscriptState(
       id: id,
       text: FailureDiagnostics.sanitize(trimmed, maxLength: 240),
       isFinal: resolvedSafety == .finalTranscript,
       safety: resolvedSafety
     )
-    if resolvedSafety == .safeClause, let safeClauseHandler {
+    if resolvedSafety == .safeClause, safeExecutionAllowed,
+      claimSafeClauseExecution(id), let safeClauseHandler
+    {
       if safeClauseHandler(trimmed, id) {
         handledSafeClauseIDs.insert(id)
-        message = "Running safe step…"
+        if !handledSafeClauses.contains(where: { $0.id == id }) {
+          handledSafeClauses.append(HandledSafeClause(id: id, text: trimmed))
+        }
+        if message.isEmpty || message == "Running safe step…" {
+          message = "Running safe step…"
+        }
       }
     }
   }
@@ -888,13 +947,28 @@ import SwiftUI
   }
 
   /// Routes stabilized safe clauses through the optional handler; other clauses stay display-only.
+  /// Inactive foreground input may dispatch only the utterance's first complete safe local action.
   func applyStableClauses(_ clauses: [SpeechStableClause]) {
     for clause in clauses {
-      guard !clause.isRetracted, !clause.isCorrection else { continue }
       guard !handledSafeClauseIDs.contains(clause.id) else { continue }
+      guard markStableClauseSeen(clause.id) else { continue }
+      if !clause.isFinal, earlyActionEvaluatedUtteranceID != clause.utteranceID {
+        earlyActionEvaluatedUtteranceID = clause.utteranceID
+        earlyCandidateClauseID = clause.id
+      }
+      guard !clause.isRetracted, !clause.isCorrection else { continue }
       guard clause.isSafeToAct, case .safe = clause.safety else { continue }
       let safety: VoiceClauseSafety = clause.isFinal ? .finalTranscript : .safeClause
-      updatePartialTranscript(clause.text, id: clause.id, safety: safety)
+      let allowExecution: Bool
+      if clause.isFinal {
+        allowExecution = false
+      } else if isTaskActive {
+        allowExecution = true
+      } else {
+        allowExecution = earlyCandidateClauseID == clause.id && acceptsVoiceSafeClauses
+      }
+      updatePartialTranscript(
+        clause.text, id: clause.id, safety: safety, allowExecution: allowExecution)
     }
   }
 
@@ -908,7 +982,11 @@ import SwiftUI
     {
       activePartialUtteranceID = utteranceID
       handledSafeClauseIDs.removeAll()
+      handledSafeClauses.removeAll()
       pendingFinalTextDecision = nil
+      earlyActionEvaluatedUtteranceID = nil
+      earlyCandidateClauseID = nil
+      earlyDispatchedActionKeys.removeAll()
     }
     if let display = outcome.display { applyPartialDisplay(display) }
     applyStableClauses(outcome.stableClauses)
@@ -919,31 +997,55 @@ import SwiftUI
   func applyFinalOutcome(_ outcome: SpeechFinalOutcome) {
     clearPartialTranscript()
     pendingFinalTextDecision = nil
-    let handledAny = !handledSafeClauseIDs.isEmpty
-    let handled = handledSafeClauseIDs
+    let handled = handledSafeClauses
+    let handledAny = !handled.isEmpty || !handledSafeClauseIDs.isEmpty
     handledSafeClauseIDs.removeAll()
+    handledSafeClauses.removeAll()
     activePartialUtteranceID = nil
-    guard handledAny, let final = outcome.final else {
+    earlyActionEvaluatedUtteranceID = nil
+    earlyCandidateClauseID = nil
+    earlyDispatchedActionKeys.removeAll()
+    guard let final = outcome.final else {
       if handledAny, message == "Running safe step…" { message = workingMessage }
       return
     }
-    let covered = !final.emittedClauseIDs.isEmpty
-      && final.emittedClauseIDs.allSatisfy { handled.contains($0) }
-    if final.isRetracted || final.isCorrection || final.isUncertain || final.safety != .safe {
-      // The final pass revised, retracted, or questioned earlier clauses: submit the full final
-      // text through the normal final path, never silently dropping the correction.
-      pendingFinalTextDecision = .replace(final.text)
+    if !handledAny {
+      if final.isRetracted {
+        pendingFinalTextDecision = .suppress(message: "Cancelled. What next?")
+        return
+      }
+      if final.duplicateSuppressed, final.emittedClauseIDs.isEmpty,
+        final.safety == .safe, !final.isCorrection, !final.isUncertain
+      {
+        pendingFinalTextDecision = .suppress(message: "That was already handled.")
+        return
+      }
       return
     }
-    guard covered else {
-      // Some stable clauses were not handled (for example while approval/question blocks steering):
-      // keep the complete final transcript rather than losing unhandled words.
-      pendingFinalTextDecision = .replace(final.text)
+    if final.isRetracted {
+      pendingFinalTextDecision = .suppress(message: "Cancelled. The first step already ran.")
       return
     }
-    let tail = final.uncommittedTail.trimmingCharacters(in: .whitespacesAndNewlines)
-    if final.duplicateSuppressed || tail.isEmpty {
-      pendingFinalTextDecision = .suppress
+    if final.isCorrection {
+      pendingFinalTextDecision = .suppress(
+        message: "Heard a correction. The first step already ran; check before running more.")
+      return
+    }
+    if final.isUncertain || final.safety != .safe {
+      pendingFinalTextDecision = .suppress(message: "Check what I heard before running.")
+      return
+    }
+    guard
+      let remaining = Self.remainingTextAfterHandledClauses(
+        final.text, fallbackTail: final.uncommittedTail, handled: handled)
+    else {
+      pendingFinalTextDecision = .suppress(
+        message: "Heard a revision. Check what I heard before running.")
+      return
+    }
+    let tail = Self.strippingLeadingContinuationConnectors(remaining)
+    if tail.isEmpty {
+      pendingFinalTextDecision = .suppress(message: nil)
     } else {
       pendingFinalTextDecision = .replace(tail)
     }
@@ -953,6 +1055,246 @@ import SwiftUI
   /// applies any safe-clause dedup decision prepared by `applyFinalOutcome`.
   private func handleFinalTranscript(_ text: String) {
     heard(text)
+  }
+
+  private func markStableClauseSeen(_ id: UUID) -> Bool {
+    guard !seenStableClauseIDs.contains(id) else { return false }
+    seenStableClauseIDs.insert(id)
+    seenStableClauseOrder.append(id)
+    if seenStableClauseOrder.count > 512 {
+      seenStableClauseIDs.remove(seenStableClauseOrder.removeFirst())
+    }
+    return true
+  }
+
+  private func claimSafeClauseExecution(_ id: UUID) -> Bool {
+    guard !claimedSafeClauseIDs.contains(id) else { return false }
+    claimedSafeClauseIDs.insert(id)
+    claimedSafeClauseOrder.append(id)
+    if claimedSafeClauseOrder.count > 512 {
+      claimedSafeClauseIDs.remove(claimedSafeClauseOrder.removeFirst())
+    }
+    return true
+  }
+
+  private func claimEarlyDispatchedClause(_ id: UUID) -> Bool {
+    guard !earlyDispatchedClauseIDs.contains(id) else { return false }
+    earlyDispatchedClauseIDs.insert(id)
+    earlyDispatchedClauseOrder.append(id)
+    if earlyDispatchedClauseOrder.count > 512 {
+      earlyDispatchedClauseIDs.remove(earlyDispatchedClauseOrder.removeFirst())
+    }
+    return true
+  }
+
+  private static let voiceBidiControls: Set<UInt32> = [
+    0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069,
+  ]
+
+  private static func requiresVoiceReview(_ text: String) -> Bool {
+    switch SpeechClauseSafetyClassifier.classify(text, isUncertain: false, isFinal: true) {
+    case .risky, .uncertain: return true
+    default: return false
+    }
+  }
+
+  /// Complete, explicitly safe text with no control characters, stop command, or approval phrase.
+  private static func isCompleteExplicitlySafeClause(_ trimmed: String) -> Bool {
+    guard !trimmed.isEmpty, trimmed.count <= 1000, !trimmed.contains(where: { $0.isNewline }),
+      !BusyInstructionRouter.isStopPhrase(trimmed),
+      !BusyInstructionRouter.isApprovalPhrase(trimmed),
+      SpokenRequest.judge(trimmed) == .complete
+    else { return false }
+    for scalar in trimmed.unicodeScalars {
+      if CharacterSet.controlCharacters.contains(scalar)
+        || voiceBidiControls.contains(scalar.value)
+      {
+        return false
+      }
+    }
+    guard case .safe = SpeechClauseSafetyClassifier.classify(
+      trimmed, isUncertain: false, isFinal: false)
+    else { return false }
+    return true
+  }
+
+  private static func normalizedVoiceWords(_ text: String) -> [String] {
+    text.lowercased().replacingOccurrences(of: "’", with: "'")
+      .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
+      .map(String.init)
+  }
+
+  private static func dropLeadingVoiceWords(_ count: Int, from text: String) -> String {
+    guard count > 0 else { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var remaining = count
+    var index = text.startIndex
+    var inWord = false
+    while index < text.endIndex && remaining > 0 {
+      let ch = text[index]
+      let isWord = ch.isLetter || ch.isNumber || ch == "'" || ch == "’"
+      if isWord {
+        if !inWord { inWord = true }
+      } else if inWord {
+        inWord = false
+        remaining -= 1
+      }
+      index = text.index(after: index)
+    }
+    if inWord && remaining == 1 { return "" }
+    while index < text.endIndex && (text[index].isWhitespace || ",;:.!?".contains(text[index])) {
+      index = text.index(after: index)
+    }
+    return String(text[index...]).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// Removes clauses already handled from the final transcript so a later tail can route once.
+  /// Returns nil when the final text no longer starts with the handled clause, which is safer to
+  /// review than risk repeating a side effect.
+  private static func stripHandledClausePrefix(
+    _ text: String, handled: [HandledSafeClause]
+  ) -> String? {
+    var remaining = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    for clause in handled {
+      let clauseWords = normalizedVoiceWords(clause.text)
+      guard !clauseWords.isEmpty else { continue }
+      let words = normalizedVoiceWords(remaining)
+      guard words.count >= clauseWords.count,
+        Array(words.prefix(clauseWords.count)) == clauseWords
+      else { return nil }
+      remaining = dropLeadingVoiceWords(clauseWords.count, from: remaining)
+    }
+    return remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// Removes clauses already handled from the final transcript so a later tail can route once.
+  /// Returns nil when a revised final cannot be aligned with what already ran (safer to review).
+  private static func remainingTextAfterHandledClauses(
+    _ text: String, fallbackTail: String, handled: [HandledSafeClause]
+  ) -> String? {
+    if let stripped = stripHandledClausePrefix(text, handled: handled) {
+      return stripped
+    }
+    let tail = fallbackTail.trimmingCharacters(in: .whitespacesAndNewlines)
+    return tail.isEmpty ? nil : tail
+  }
+
+  private static func strippingLeadingContinuationConnectors(_ text: String) -> String {
+    var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let pattern = #"(?i)^(?:[\s,;:.!?]*(?:and|then|also|so|plus)\b[\s,;:.!?]*)+"#
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return value }
+    let ns = value as NSString
+    let fullRange = NSRange(location: 0, length: ns.length)
+    if let match = regex.firstMatch(in: value, range: fullRange),
+      let swiftRange = Range(match.range, in: value)
+    {
+      let stripped = value[swiftRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+      if !stripped.isEmpty { value = String(stripped) }
+    }
+    return value
+  }
+
+  private static func earlyActionKey(for route: BarRoute) -> String {
+    switch route {
+    case .open(let app): "open:\(app.lowercased())"
+    case .result(let answer): "result:\(answer.lowercased())"
+    case .search(let query): "search:\(query.lowercased())"
+    case .site(let site): "site:\(site.url.absoluteString.lowercased())"
+    case .agent: "agent"
+    }
+  }
+
+  /// Complete explicitly safe text that routes to a reversible local action (never `.agent`).
+  private func earlyLocalActionRoute(for trimmed: String) -> BarRoute? {
+    guard Self.isCompleteExplicitlySafeClause(trimmed) else { return nil }
+    let routed = route(trimmed)
+    switch routed {
+    case .open, .result, .search, .site: return routed
+    case .agent: return nil
+    }
+  }
+
+  /// Early first-action dispatch for a stable, complete, explicitly safe reversible local action.
+  /// Only active intentional foreground input qualifies. The utterance, microphone, draft, and
+  /// partial transcript are left untouched so remaining clauses and the final transcript still route.
+  @discardableResult
+  func earlyDispatchSafeLocalAction(text raw: String, id: UUID) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard acceptsVoiceSafeClauses, !isTaskActive, !isConfirming, !isAsking,
+      !isVisualConsentPending, !hasQuestion
+    else { return false }
+    guard self.text.isEmpty || wasSpoken else { return false }
+    guard claimEarlyDispatchedClause(id) else { return false }
+    guard let route = earlyLocalActionRoute(for: trimmed) else { return false }
+    let key = Self.earlyActionKey(for: route)
+    guard !earlyDispatchedActionKeys.contains(key) else { return false }
+    earlyDispatchedActionKeys.insert(key)
+    runEarlyLocalAction(request: trimmed, route: route)
+    return true
+  }
+
+  private func runEarlyLocalAction(request: String, route: BarRoute) {
+    lastLocalOutcomeOrigin = .localCommand
+    let started = ContinuousClock.now
+    let routeLabel = Self.routeLabel(for: route, origin: currentAgentOrigin)
+    let perf = PerformanceFeedback(
+      routeLabel: routeLabel,
+      isPatient: false,
+      isActive: true,
+      sttMs: pendingSTTMs,
+      dispatchDelayMs: 0
+    )
+    let perfID = perf.requestID
+    performance = perf
+    runStartedAt = started
+    let noticeToken = UUID()
+    earlyActionNoticeToken = noticeToken
+    switch route {
+    case .result(let answer):
+      let elapsed = Self.elapsedMilliseconds(since: started)
+      performance?.firstFeedbackMs = elapsed
+      finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
+      onInstant?(request, answer)
+      message = answer
+      earlyActionNoticeToken = nil
+    case .open, .search, .site:
+      message = "Opening…"
+      let frontApp = NSWorkspace.shared.frontmostApplication
+      let front = frontApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        ? nil : frontApp
+      Task { @MainActor [weak self] in
+        do {
+          guard let self else { return }
+          try await self.perform(route, front)
+          let elapsed = Self.elapsedMilliseconds(since: started)
+          if self.performance?.requestID == perfID {
+            self.performance?.firstFeedbackMs = elapsed
+            self.finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
+          }
+          if self.earlyActionNoticeToken == noticeToken {
+            if self.isOpen, self.message == "Opening…" {
+              self.message = "Done. What next?"
+            }
+            self.earlyActionNoticeToken = nil
+          }
+          self.onInstant?(request, "Opened")
+        } catch {
+          guard let self else { return }
+          if self.performance?.requestID == perfID {
+            self.finalizePerformance(outcomeLabel: "failed", active: false, requestID: perfID)
+          }
+          let safe = FailureDiagnostics.sanitize(error.localizedDescription)
+          self.onInstant?(request, safe)
+          if self.earlyActionNoticeToken == noticeToken {
+            if self.isOpen, self.message == "Opening…" {
+              self.message = safe
+            }
+            self.earlyActionNoticeToken = nil
+          }
+        }
+      }
+    case .agent:
+      break
+    }
   }
 
   /// Records measured speech-to-text latency for the upcoming or active request.
@@ -981,10 +1323,15 @@ import SwiftUI
     if let decision = pendingFinalTextDecision {
       pendingFinalTextDecision = nil
       switch decision {
-      case .suppress:
-        if message == "Running safe step…" { message = workingMessage }
+      case .suppress(let notice):
+        if let notice, !notice.isEmpty {
+          message = notice
+        } else if message == "Running safe step…" {
+          message = workingMessage
+        }
         return
       case .replace(let replacement):
+        earlyActionNoticeToken = nil
         spoken = replacement
       }
     }
@@ -1035,6 +1382,13 @@ import SwiftUI
       message = reason
       mic.forget()
     case .preview, .draft:
+      if Self.requiresVoiceReview(words) {
+        // Risky/uncertain final speech is reviewed as a draft and never auto-started.
+        text = words
+        message = "Check what I heard before running."
+        mic.forget()
+        return
+      }
       text = words
       message = state == .unfinished ? "Go on, I’m listening…" : ""
       if state != .unfinished {
@@ -1225,6 +1579,7 @@ import SwiftUI
     countdown = nil
     isStarting = false
     lastStartDelayMs = nil
+    earlyActionNoticeToken = nil
   }
 
   /// Commits a pending spoken countdown immediately without waiting out the grace timer.
@@ -1307,6 +1662,7 @@ import SwiftUI
     lastUnavailableMessage = ""
     messageNeedsAISettings = false
     partialTranscript = nil
+    resetVoiceUtteranceTracking()
     wasSpoken = false
     opened = nil
     pauseStart()
