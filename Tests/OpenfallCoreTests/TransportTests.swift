@@ -873,7 +873,7 @@ struct TransportTests {
     stubs.append(contentsOf: Array(repeating: freshStub, count: 4))
     TransportTestURLProtocol.reset(stubs)
 
-    let oldBuffered = Task { try await transport.data(for: request) }
+    let oldBuffered = Task { _ = try await transport.data(for: request) }
     let oldStream = Task {
       let (_, lines) = try await transport.streamLines(for: request)
       for try await _ in lines {}
