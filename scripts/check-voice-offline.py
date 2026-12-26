@@ -301,6 +301,15 @@ def test_static_invariants() -> None:
         and "extension SpeechReadinessSnapshot" not in strip_swift_comments((ROOT / "Sources/Openfall/TaskPhase.swift").read_text(encoding="utf-8")),
         "VoiceSession.swift owns standalone status adapter extensions without duplicates",
     )
+    quick_bar_code = strip_swift_comments((ROOT / "Sources/Openfall/QuickBar.swift").read_text(encoding="utf-8"))
+    check(
+        re.search(r"\bmic\.speech\b", quick_bar_code) is None
+        and "mic.speechReadinessSnapshot" in quick_bar_code
+        and "mic.isSpeechRefreshing" in quick_bar_code
+        and "var speechReadinessSnapshot: SpeechReadinessSnapshot" in mic_code
+        and "var isSpeechRefreshing: Bool" in mic_code,
+        "QuickBar.swift reads speech readiness via narrow MicListener accessors without accessing private mic.speech",
+    )
 
     check("struct SpeechSettingsSection" in view and "struct SpeechModelPicker" in view, "SpeechSettingsView exports settings section and compact picker")
     check("OPENCODE_API_KEY" not in local_speech and "OPENAI_API_KEY" not in local_speech, "LocalSpeech.swift does not reference AI provider keys")

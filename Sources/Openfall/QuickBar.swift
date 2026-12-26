@@ -95,7 +95,7 @@ import SwiftUI
     #if DEBUG
       if let speechReadinessOverride { return speechReadinessOverride() }
     #endif
-    return .from(mic.speech.readiness, selectedModelName: mic.speech.selectedModel?.displayName)
+    return mic.speechReadinessSnapshot
   }
 
   var currentMicPermission: MicrophonePermissionState {
@@ -106,9 +106,9 @@ import SwiftUI
 
   var speechStatusSummary: SpeechStatusSummary {
     #if DEBUG
-      let refreshing = isSpeechRefreshingOverride?() ?? mic.speech.isRefreshing
+      let refreshing = isSpeechRefreshingOverride?() ?? mic.isSpeechRefreshing
     #else
-      let refreshing = mic.speech.isRefreshing
+      let refreshing = mic.isSpeechRefreshing
     #endif
     return SpeechStatusSummary.from(
       readiness: currentSpeechReadiness,

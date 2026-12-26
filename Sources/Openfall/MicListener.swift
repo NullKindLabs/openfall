@@ -32,6 +32,16 @@ import OpenfallCore
 
   @ObservationIgnored private let speech: LocalSpeechService
   @ObservationIgnored private let injectedTranscriber: (any SpeechTranscribing)?
+
+  /// Narrow read-only speech readiness snapshot so callers never need access to `speech`.
+  var speechReadinessSnapshot: SpeechReadinessSnapshot {
+    .from(speech.readiness, selectedModelName: speech.selectedModel?.displayName)
+  }
+
+  /// Narrow read-only speech refresh flag so callers never need access to `speech`.
+  var isSpeechRefreshing: Bool {
+    speech.isRefreshing
+  }
   @ObservationIgnored private var kept: [Float] = []
   @ObservationIgnored private var waiting: [Float] = []
   @ObservationIgnored private var generation = 0
@@ -55,8 +65,8 @@ import OpenfallCore
     guard !isOn else { return }
     if injectedTranscriber == nil, !speech.isReady {
       let summary = SpeechStatusSummary.from(
-        readiness: .from(speech.readiness, selectedModelName: speech.selectedModel?.displayName),
-        isRefreshing: speech.isRefreshing,
+        readiness: speechReadinessSnapshot,
+        isRefreshing: isSpeechRefreshing,
         micStatus: MicrophonePermissionState.from(AVCaptureDevice.authorizationStatus(for: .audio))
       )
       lastProblem = summary.unavailableMessage
