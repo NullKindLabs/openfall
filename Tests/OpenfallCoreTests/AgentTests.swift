@@ -265,6 +265,28 @@ actor AgentCancelAwareBrain: AgentBrain {
   }
 }
 
+/// Async gate used to hold credential loading while phase assertions run.
+actor AgentTestGate {
+  private var isOpen = false
+  private var waiters: [CheckedContinuation<Void, Never>] = []
+  private(set) var waitCount = 0
+
+  func wait() async {
+    waitCount += 1
+    if isOpen { return }
+    await withCheckedContinuation { continuation in
+      waiters.append(continuation)
+    }
+  }
+
+  func open() {
+    isOpen = true
+    let pending = waiters
+    waiters = []
+    for waiter in pending { waiter.resume() }
+  }
+}
+
 /// A static screen where actions never change what is visible, for dedupe tests.
 @MainActor final class AgentStaticRiskWorld: AgentWorld {
   let app = "Static"
@@ -365,6 +387,26 @@ struct AgentTests {
   private func isRefuse(_ verdict: AgentPolicy.Verdict) -> Bool {
     if case .refuse = verdict { return true }
     return false
+  }
+
+  private func completionSelection() -> ModelSelection {
+    let account = ProviderAccountRef.openCodeDefault(provider: .go)
+    let model = ModelDescriptor(
+      id: "agent-test-model",
+      displayName: "Agent Test Model",
+      provider: .go,
+      transport: .chatCompletions,
+      capabilities: ModelCapabilities(isVerified: true)
+    )
+    return ModelSelection(account: account, model: model)
+  }
+
+  private func completionBody(_ step: String, tokens: Int) throws -> String {
+    let payload: [String: Any] = [
+      "choices": [["message": ["content": step]]],
+      "usage": ["total_tokens": tokens],
+    ]
+    return String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
   }
 
   private func waitUntil(
@@ -2038,6 +2080,7 @@ struct AgentTests {
     }
     expect(loop.directives.count == 3)
     expect(loop.directives.map(\.text) == Array(clauses.suffix(3)))
+    expect(loop.sessionSnapshot.appliedDirectiveIDs == loop.directives.map(\.id))
     expect(loop.sessionSnapshot.contextStats.droppedDirectiveCount >= 2)
     expect(loop.sessionSnapshot.contextStats.notesCount == 2)
     expect(loop.sessionSnapshot.contextStats.droppedNotesCount >= 1)
@@ -2179,11 +2222,473 @@ struct AgentTests {
     expect(loop.goal == "" && loop.log.isEmpty && loop.directives.isEmpty)
   }
 
+  func followUpClausesPreservePlanProgressWithoutStarvingInference() async throws {
+    // Repeated follow-up clauses during a delayed inference call must coalesce without
+    // cancelling it or discarding the valid action plan it returns.
+    let world = AgentTestWorld(app: "Notes")
+    let brain = AgentCancelAwareBrain(
+      replies: [
+        try json(["do": "click", "id": 1]),
+        try json(["do": "answer", "text": "Notes updated."]),
+      ],
+      delay: .milliseconds(120),
+      tokens: 5)
+    let loop = AgentLoop(world: world)
+    loop.start(goal: "Create a note", granted: ["Notes"], brain: brain)
+    try await waitUntil("delayed planning started") { await brain.callCount == 1 }
+    let first = UUID()
+    let second = UUID()
+    let third = UUID()
+    guard case .accepted(let firstID, let firstRevision, let firstInterrupted) =
+      loop.appendClause("Also add a title", id: first, source: .typed)
+    else {
+      expect(false)
+      return
+    }
+    expect(firstID == first && firstRevision == 1 && !firstInterrupted)
+    guard case .accepted(let secondID, let secondRevision, let secondInterrupted) =
+      loop.appendClause("Also check the date", id: second, source: .typed)
+    else {
+      expect(false)
+      return
+    }
+    expect(secondID == second && secondRevision == 2 && !secondInterrupted)
+    guard case .accepted(let thirdID, let thirdRevision, let thirdInterrupted) =
+      loop.appendClause("Keep it concise", id: third, source: .typed)
+    else {
+      expect(false)
+      return
+    }
+    expect(thirdID == third && thirdRevision == 3 && !thirdInterrupted)
+    let inFlight = loop.sessionSnapshot
+    expect(inFlight.queuedDirectiveCount == 3)
+    expect(inFlight.appliedDirectiveCount == 0)
+    expect(inFlight.appliedDirectiveIDs.isEmpty)
+    try await waitForState(loop, "finished after coalesced additions") {
+      $0 == .finished("Notes updated.")
+    }
+    expect(world.performed == [.click(1)])
+    expect(world.notesNewCount == 1)
+    expect(loop.tokens == 10)
+    expect(loop.discardedPlanCount == 0)
+    expect(await brain.callCount == 2)
+    expect(await brain.cancelled == 0)
+    let applied = loop.sessionSnapshot
+    expect(applied.appliedDirectiveCount == 3)
+    expect(applied.appliedDirectiveIDs == [first, second, third])
+    expect(applied.queuedDirectiveCount == 0)
+    expect(applied.hasAppliedDirective(second))
+    expect(!applied.hasAppliedDirective(UUID()))
+    expect(loop.effectiveGoal.contains("Also add a title"))
+    expect(loop.effectiveGoal.contains("Also check the date"))
+    expect(loop.effectiveGoal.contains("Keep it concise"))
+    let prompts = await brain.prompts
+    expect(prompts.count == 2)
+    expect(!prompts[0].contains("Also add a title"))
+    expect(prompts[1].contains("[r1 ADDED via typed] Also add a title"))
+    expect(prompts[1].contains("[r2 ADDED via typed] Also check the date"))
+    expect(prompts[1].contains("[r3 ADDED via typed] Keep it concise"))
+
+    // A pure addition arriving during a planned multi-step batch keeps the remaining valid steps.
+    let batchWorld = AgentTestWorld(app: "Notes")
+    batchWorld.performDelay = .milliseconds(120)
+    let batchBrain = AgentScriptedBrain(replies: [
+      try json([
+        "steps": [
+          ["do": "type", "id": 2, "text": "alpha"],
+          ["do": "click", "id": 1],
+        ]
+      ]),
+      try json(["do": "answer", "text": "Batch done."]),
+    ])
+    let batchLoop = AgentLoop(world: batchWorld)
+    batchLoop.start(goal: "Write a note", granted: ["Notes"], brain: batchBrain)
+    try await waitForState(batchLoop, "acting in planned batch") { $0 == .acting }
+    let batchAddition = UUID()
+    guard case .accepted(_, _, let batchInterrupted) =
+      batchLoop.appendClause("Include the word beta.", id: batchAddition, source: .typed)
+    else {
+      expect(false)
+      return
+    }
+    expect(!batchInterrupted)
+    try await waitForState(batchLoop, "finished batch after addition") {
+      $0 == .finished("Batch done.")
+    }
+    expect(batchWorld.notesNewCount == 1)
+    expect(batchWorld.notesText == "alpha")
+    expect(
+      batchWorld.performed == [
+        .type(id: 2, text: "alpha", submit: false), .click(1),
+      ])
+    expect(batchLoop.discardedPlanCount == 0)
+    expect(batchLoop.tokens == 14)
+    expect(batchLoop.sessionSnapshot.appliedDirectiveIDs == [batchAddition])
+    let batchPrompts = await batchBrain.prompts
+    expect(batchPrompts.count == 2)
+    expect(!batchPrompts[0].contains("Include the word beta."))
+    expect(batchPrompts[1].contains("[r1 ADDED via typed] Include the word beta."))
+
+    // Repeated additions during a terminal delayed answer coalesce into one replan and never
+    // cancel or starve the provider call.
+    let answerWorld = AgentTestWorld(app: "Mail")
+    let answerBrain = AgentCancelAwareBrain(
+      replies: [
+        try json(["do": "answer", "text": "Old answer."]),
+        try json(["do": "answer", "text": "Combined answer."]),
+      ],
+      delay: .milliseconds(110),
+      tokens: 6)
+    let answerLoop = AgentLoop(world: answerWorld)
+    answerLoop.start(goal: "Check mail", granted: ["Mail"], brain: answerBrain)
+    try await waitUntil("answer planning started") { await answerBrain.callCount == 1 }
+    let fourth = UUID()
+    let fifth = UUID()
+    guard case .accepted(_, _, let fourthInterrupted) =
+      answerLoop.appendClause("First addition", id: fourth, source: .typed),
+      case .accepted(_, _, let fifthInterrupted) =
+        answerLoop.appendClause("Second addition", id: fifth, source: .typed)
+    else {
+      expect(false)
+      return
+    }
+    expect(!fourthInterrupted && !fifthInterrupted)
+    try await waitForState(answerLoop, "finished after combined answer") {
+      $0 == .finished("Combined answer.")
+    }
+    expect(await answerBrain.cancelled == 0)
+    expect(await answerBrain.callCount == 2)
+    expect(answerLoop.tokens == 6)
+    expect(answerLoop.sessionSnapshot.appliedDirectiveIDs == [fourth, fifth])
+    expect(answerLoop.sessionSnapshot.discardedPlanCount >= 1)
+    let answerPrompts = await answerBrain.prompts
+    expect(answerPrompts.count == 2)
+    expect(answerPrompts[1].contains("[r1 ADDED via typed] First addition"))
+    expect(answerPrompts[1].contains("[r2 ADDED via typed] Second addition"))
+  }
+
+  func correctionsCancelDelayedProviderAndInvalidateStaleApprovals() async throws {
+    // A real ProviderBrain call is cancelled while awaiting the provider, its late action can
+    // never run, and the replacement plan includes the correction.
+    let actionJSON = try json(["do": "click", "id": 10])
+    let correctedJSON = try json(["do": "answer", "text": "Corrected provider plan."])
+    let transport = FakeHTTPTransport(responses: [
+      .json(try completionBody(actionJSON, tokens: 7), delay: .milliseconds(180)),
+      .json(try completionBody(correctedJSON, tokens: 4)),
+    ])
+    let world = AgentTestWorld(app: "Mail")
+    let brain = ProviderBrain(
+      selection: completionSelection(),
+      transport: transport,
+      credentialProvider: { .apiKey("agent-test-key") }
+    )
+    let loop = AgentLoop(world: world)
+    loop.start(goal: "Send the message", granted: ["Mail"], brain: brain)
+    try await waitUntil("provider request in flight") {
+      await transport.requests.count == 1 && loop.sessionSnapshot.phase == .awaitingProvider
+    }
+    let before = loop.sessionSnapshot
+    let correctionID = UUID()
+    let result = loop.correct(
+      "Actually do not send; just answer.", id: correctionID, source: .typed)
+    guard case .accepted(let acceptedID, let revision, let interrupted) = result else {
+      expect(false)
+      return
+    }
+    expect(acceptedID == correctionID && revision == 1 && interrupted)
+    expect(loop.sessionSnapshot.phase == .thinking)
+    try await waitForState(loop, "finished corrected provider plan") {
+      $0 == .finished("Corrected provider plan.")
+    }
+    expect(world.performed.isEmpty)
+    expect(world.mailSentCount == 0)
+    expect(loop.log.isEmpty)
+    expect(loop.tokens == 4)
+    expect(loop.sessionSnapshot.planGeneration > before.planGeneration)
+    expect(loop.sessionSnapshot.appliedDirectiveIDs == [correctionID])
+    expect(loop.sessionSnapshot.appliedDirectiveCount == 1)
+    expect(loop.sessionSnapshot.discardedPlanCount >= 1)
+    let requests = await transport.requests
+    expect(requests.count == 2)
+    let firstBody = String(decoding: try require(requests[0].httpBody), as: UTF8.self)
+    let secondBody = String(decoding: try require(requests[1].httpBody), as: UTF8.self)
+    expect(firstBody.contains("GOAL: Send the message"))
+    expect(!firstBody.contains("Actually do not send"))
+    expect(secondBody.contains("Actually do not send; just answer."))
+    expect(secondBody.contains("USER UPDATES"))
+
+    // An approval resolved while paused is stale after a correction: it must not execute and
+    // the corrected plan replaces it.
+    let staleWorld = AgentTestWorld(app: "Mail")
+    let staleBrain = AgentScriptedBrain(replies: [
+      try json(["do": "click", "id": 10]),
+      try json(["do": "answer", "text": "Did not send."]),
+    ])
+    let staleLoop = AgentLoop(world: staleWorld)
+    staleLoop.start(goal: "Send the message", granted: ["Mail"], brain: staleBrain)
+    try await waitForState(staleLoop, "confirming before pause") {
+      if case .confirming = $0 { return true }
+      return false
+    }
+    guard let oldApprovalID = staleLoop.pendingConfirmationID else {
+      expect(false)
+      return
+    }
+    expect(staleLoop.pause("Hold approval"))
+    expect(staleLoop.respond(id: oldApprovalID, approved: true))
+    expect(staleLoop.sessionSnapshot.phase == .paused(reason: "Hold approval", waitingForUser: false))
+    let staleCorrectionID = UUID()
+    let staleCorrection = staleLoop.correct("Actually do not send; just answer.", id: staleCorrectionID)
+    guard case .accepted(let staleID, let staleRevision, let staleInterrupted) = staleCorrection else {
+      expect(false)
+      return
+    }
+    expect(staleID == staleCorrectionID && staleRevision == 1 && !staleInterrupted)
+    let pausedSnapshot = staleLoop.sessionSnapshot
+    expect(pausedSnapshot.appliedDirectiveIDs == [staleCorrectionID])
+    expect(pausedSnapshot.queuedDirectiveCount == 0)
+    expect(staleLoop.resume())
+    try await waitForState(staleLoop, "finished after stale approval") {
+      $0 == .finished("Did not send.")
+    }
+    expect(staleWorld.performed.isEmpty)
+    expect(staleWorld.mailSentCount == 0)
+    expect(staleLoop.log.count == 1)
+    guard case .failed(let staleReason)? = staleLoop.log.first?.outcome else {
+      expect(false)
+      return
+    }
+    expect(staleReason.contains("Superseded by correction"))
+    let stalePrompts = await staleBrain.prompts
+    expect(stalePrompts.count == 2)
+    expect(stalePrompts[1].contains("Actually do not send; just answer."))
+
+    // A correction that changes the task still requires a fresh approval for a risky action;
+    // the superseded confirmation ID can never approve the new plan.
+    let freshWorld = AgentTestWorld(app: "Mail")
+    let freshBrain = AgentScriptedBrain(replies: [
+      try json(["do": "click", "id": 10]),
+      try json(["do": "click", "id": 10]),
+      try json(["do": "answer", "text": "Sent after fresh approval."]),
+    ])
+    let freshLoop = AgentLoop(world: freshWorld)
+    freshLoop.start(goal: "Send the message", granted: ["Mail"], brain: freshBrain)
+    try await waitForState(freshLoop, "first confirming") {
+      if case .confirming = $0 { return true }
+      return false
+    }
+    guard let supersededID = freshLoop.pendingConfirmationID else {
+      expect(false)
+      return
+    }
+    guard case .accepted(_, let freshRevision, let freshInterrupted) =
+      freshLoop.correct("Send it again now.")
+    else {
+      expect(false)
+      return
+    }
+    expect(freshRevision == 1 && !freshInterrupted)
+    try await waitUntil("fresh confirmation") {
+      if case .confirming = freshLoop.state, let id = freshLoop.pendingConfirmationID,
+        id != supersededID
+      {
+        return true
+      }
+      return false
+    }
+    guard let freshID = freshLoop.pendingConfirmationID, freshID != supersededID else {
+      expect(false)
+      return
+    }
+    expect(!freshLoop.respond(id: supersededID, approved: true))
+    expect(freshWorld.performed.isEmpty)
+    expect(freshLoop.respond(id: freshID, approved: true))
+    try await waitForState(freshLoop, "finished after fresh approval") {
+      $0 == .finished("Sent after fresh approval.")
+    }
+    expect(freshWorld.performed == [.click(10)])
+    expect(freshWorld.mailSentCount == 1)
+    expect(freshLoop.log.count == 2)
+    expect(freshLoop.log.last?.outcome == .done)
+  }
+
+  func snapshotAppliedDirectiveIDsAndProviderPhases() async throws {
+    // Exact applied directive IDs appear only when applied; corrections retain prior IDs too.
+    let idWorld = AgentTestWorld(app: "Mail")
+    let idBrain = AgentCancelAwareBrain(
+      replies: [
+        try json(["do": "answer", "text": "IDs done."]),
+        try json(["do": "answer", "text": "IDs done."]),
+      ],
+      delay: .milliseconds(100))
+    let idLoop = AgentLoop(world: idWorld)
+    idLoop.start(goal: "Check mail", granted: ["Mail"], brain: idBrain)
+    try await waitUntil("id planning started") { await idBrain.callCount == 1 }
+    expect(idLoop.pause("Hold for IDs"))
+    let appendID = UUID()
+    guard case .accepted = idLoop.appendClause("Add detail", id: appendID)
+    else {
+      expect(false)
+      return
+    }
+    let afterAppend = idLoop.sessionSnapshot
+    expect(afterAppend.appliedDirectiveCount == 1)
+    expect(afterAppend.appliedDirectiveIDs == [appendID])
+    expect(afterAppend.queuedDirectiveCount == 0)
+    expect(afterAppend.hasAppliedDirective(appendID))
+    expect(!afterAppend.hasAppliedDirective(UUID()))
+    let correctionID = UUID()
+    guard case .accepted = idLoop.correct("Replace detail", id: correctionID)
+    else {
+      expect(false)
+      return
+    }
+    let afterCorrection = idLoop.sessionSnapshot
+    expect(afterCorrection.appliedDirectiveCount == 2)
+    expect(afterCorrection.appliedDirectiveIDs == [appendID, correctionID])
+    expect(afterCorrection.effectiveGoal == "Replace detail")
+    expect(afterCorrection.hasAppliedDirective(correctionID))
+    expect(idLoop.resume())
+    try await waitForState(idLoop, "finished ID task") { $0 == .finished("IDs done.") }
+    expect(idLoop.sessionSnapshot.appliedDirectiveIDs == [appendID, correctionID])
+
+    let queuedWorld = AgentTestWorld(app: "Mail")
+    let queuedBrain = AgentScriptedBrain(replies: [
+      try json(["do": "ask", "text": "Which account?"]),
+      try json(["do": "answer", "text": "Queued ID done."]),
+    ])
+    let queuedLoop = AgentLoop(world: queuedWorld)
+    queuedLoop.start(goal: "Check mail", granted: ["Mail"], brain: queuedBrain)
+    try await waitForState(queuedLoop, "asking before queued ID") {
+      if case .asking = $0 { return true }
+      return false
+    }
+    let queuedID = UUID()
+    guard case .accepted = queuedLoop.appendClause("Use the work account", id: queuedID)
+    else {
+      expect(false)
+      return
+    }
+    let waiting = queuedLoop.sessionSnapshot
+    expect(waiting.queuedDirectiveCount == 1)
+    expect(waiting.appliedDirectiveCount == 0)
+    expect(waiting.appliedDirectiveIDs.isEmpty)
+    expect(!waiting.hasAppliedDirective(queuedID))
+    queuedLoop.answer("Work")
+    try await waitForState(queuedLoop, "finished queued ID task") {
+      $0 == .finished("Queued ID done.")
+    }
+    expect(queuedLoop.sessionSnapshot.appliedDirectiveIDs == [queuedID])
+    expect(queuedLoop.sessionSnapshot.hasAppliedDirective(queuedID))
+
+    // ProviderBrain reports credential loading distinctly from awaiting the provider reply.
+    let gate = AgentTestGate()
+    let answerJSON = try json(["do": "answer", "text": "Provider finished."])
+    let transport = FakeHTTPTransport(responses: [
+      .json(try completionBody(answerJSON, tokens: 9), delay: .milliseconds(120))
+    ])
+    let brain = ProviderBrain(
+      selection: completionSelection(),
+      transport: transport,
+      credentialProvider: {
+        await gate.wait()
+        return .apiKey("agent-test-key")
+      }
+    )
+    let loop = AgentLoop(world: AgentTestWorld())
+    var phases: [AgentSessionPhase] = []
+    loop.onSessionChange = { phases.append($0.phase) }
+    loop.start(goal: "Answer through provider", granted: ["Brave Browser"], brain: brain)
+    try await waitUntil("credential loading phase") {
+      loop.sessionSnapshot.phase == .loadingCredentials
+    }
+    expect(loop.state == .thinking)
+    expect(loop.sessionSnapshot.loopState == .thinking)
+    expect(await gate.waitCount == 1)
+    await gate.open()
+    try await waitUntil("awaiting provider phase") {
+      loop.sessionSnapshot.phase == .awaitingProvider
+    }
+    expect(loop.state == .thinking)
+    try await waitForState(loop, "provider answer finished") {
+      $0 == .finished("Provider finished.")
+    }
+    expect(loop.tokens == 9)
+    expect(loop.sessionSnapshot.phase == .finished("Provider finished."))
+    guard let credentialIndex = phases.firstIndex(of: .loadingCredentials),
+      let awaitingIndex = phases.firstIndex(of: .awaitingProvider)
+    else {
+      expect(false)
+      return
+    }
+    expect(credentialIndex < awaitingIndex)
+    expect(phases.last == .finished("Provider finished."))
+
+    // Stop is immediate while credentials are loading and never reaches the transport.
+    let stopGate = AgentTestGate()
+    let stopTransport = FakeHTTPTransport(responses: [])
+    let stopBrain = ProviderBrain(
+      selection: completionSelection(),
+      transport: stopTransport,
+      credentialProvider: {
+        await stopGate.wait()
+        return .apiKey("agent-test-key")
+      }
+    )
+    let stopWorld = AgentTestWorld(app: "Mail")
+    let stopLoop = AgentLoop(world: stopWorld)
+    stopLoop.start(goal: "Wait forever", granted: ["Mail"], brain: stopBrain)
+    try await waitUntil("loading before stop") {
+      stopLoop.sessionSnapshot.phase == .loadingCredentials
+    }
+    stopLoop.stop("Stopped now.")
+    expect(stopLoop.state == .stopped("Stopped now."))
+    expect(stopLoop.sessionSnapshot.phase == .stopped("Stopped now."))
+    expect(stopLoop.activeSessionID == nil)
+    await stopGate.open()
+    try await Task.sleep(for: .milliseconds(80))
+    expect(stopLoop.state == .stopped("Stopped now."))
+    expect(stopLoop.sessionSnapshot.phase == .stopped("Stopped now."))
+    expect(stopLoop.tokens == 0)
+    expect(stopWorld.performed.isEmpty)
+    let stopRequests = await stopTransport.requests
+    expect(stopRequests.isEmpty)
+
+    // Stop during a delayed provider response cancels it with zero late side effects.
+    let pendingTransport = FakeHTTPTransport(responses: [
+      .json(try completionBody(try json(["do": "click", "id": 10]), tokens: 7), delay: .milliseconds(180))
+    ])
+    let pendingWorld = AgentTestWorld(app: "Mail")
+    let pendingBrain = ProviderBrain(
+      selection: completionSelection(),
+      transport: pendingTransport,
+      credentialProvider: { .apiKey("agent-test-key") }
+    )
+    let pendingLoop = AgentLoop(world: pendingWorld)
+    pendingLoop.start(goal: "Send the message", granted: ["Mail"], brain: pendingBrain)
+    try await waitUntil("provider wait before stop") {
+      let requestCount = await pendingTransport.requests.count
+      return pendingLoop.sessionSnapshot.phase == .awaitingProvider && requestCount == 1
+    }
+    pendingLoop.stop("Stopped during provider wait.")
+    expect(pendingLoop.state == .stopped("Stopped during provider wait."))
+    expect(pendingLoop.sessionSnapshot.phase == .stopped("Stopped during provider wait."))
+    try await Task.sleep(for: .milliseconds(220))
+    expect(pendingLoop.state == .stopped("Stopped during provider wait."))
+    expect(pendingWorld.performed.isEmpty)
+    expect(pendingWorld.mailSentCount == 0)
+    expect(pendingLoop.tokens == 0)
+    expect(pendingLoop.sessionSnapshot.phase == .stopped("Stopped during provider wait."))
+  }
+
   func all() async throws {
     try await steeringValidationAndDeduplication()
     try await correctionInterruptsPlanningAndSupersedesStalePrompts()
     try await correctionPromptMarksOldDirectivesAndFailsClosedPolicy()
     try await appendClauseQueuesWithoutInterruptingOrDroppingPrompts()
+    try await followUpClausesPreservePlanProgressWithoutStarvingInference()
+    try await correctionsCancelDelayedProviderAndInvalidateStaleApprovals()
+    try await snapshotAppliedDirectiveIDsAndProviderPhases()
     try await pauseResumeStopsAtSafeBoundariesAndPreservesPrompts()
     try await duplicateSideEffectsAndStaleActionResultsAreDiscarded()
     try await visualConsentSurvivesCorrectionPauseAndDecline()

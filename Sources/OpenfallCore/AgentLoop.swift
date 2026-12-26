@@ -22,7 +22,21 @@ public struct ProviderBrain: VisualAgentBrain {
   }
 
   public func reply(system: String, user: String) async throws -> (String, tokens: Int) {
+    try await reply(system: system, user: user, onStage: { _ in })
+  }
+
+  public func reply(
+    system: String,
+    user: String,
+    onStage: @escaping @Sendable (AgentInferenceStage) async -> Void
+  ) async throws -> (String, tokens: Int) {
+    try Task.checkCancellation()
+    await onStage(.loadingCredentials)
+    try Task.checkCancellation()
     let credential = try await credentialProvider()
+    try Task.checkCancellation()
+    await onStage(.awaitingProvider)
+    try Task.checkCancellation()
     return try await ProviderInference.complete(
       system: system,
       user: user,
@@ -38,6 +52,16 @@ public struct ProviderBrain: VisualAgentBrain {
     user: String,
     visualFrame: AuthorizedVisualFrame
   ) async throws -> (String, tokens: Int) {
+    try await reply(
+      system: system, user: user, visualFrame: visualFrame, onStage: { _ in })
+  }
+
+  public func reply(
+    system: String,
+    user: String,
+    visualFrame: AuthorizedVisualFrame,
+    onStage: @escaping @Sendable (AgentInferenceStage) async -> Void
+  ) async throws -> (String, tokens: Int) {
     try Task.checkCancellation()
     guard visualFrame.account == selection.account,
       visualFrame.provider == selection.provider,
@@ -47,7 +71,11 @@ public struct ProviderBrain: VisualAgentBrain {
         "Authorized frame does not match the active account, provider, or model."
       )
     }
+    await onStage(.loadingCredentials)
+    try Task.checkCancellation()
     let credential = try await credentialProvider()
+    try Task.checkCancellation()
+    await onStage(.awaitingProvider)
     try Task.checkCancellation()
     return try await ProviderInference.complete(
       system: system,
@@ -100,6 +128,17 @@ public struct OpenCodeBrain: AgentBrain {
       sessionID: sessionID,
       transport: transport
     )
+  }
+
+  public func reply(
+    system: String,
+    user: String,
+    onStage: @escaping @Sendable (AgentInferenceStage) async -> Void
+  ) async throws -> (String, tokens: Int) {
+    try Task.checkCancellation()
+    await onStage(.awaitingProvider)
+    try Task.checkCancellation()
+    return try await reply(system: system, user: user)
   }
 
   public func prepare() async {
@@ -379,7 +418,12 @@ public enum AgentPrompt {
     }
     switch state {
     case .idle: return .idle
-    case .thinking: return .thinking
+    case .thinking:
+      switch inferenceStage {
+      case .loadingCredentials: return .loadingCredentials
+      case .awaitingProvider: return .awaitingProvider
+      case nil: return .thinking
+      }
     case .acting: return .acting
     case .confirming(let step, let reason):
       return .confirming(id: pendingConfirmationID ?? activeTaskID, step: step, reason: reason)
@@ -411,6 +455,7 @@ public enum AgentPrompt {
       pendingVisualConsentID: pendingVisualConsentID,
       queuedDirectiveCount: pendingDirectives.count,
       appliedDirectiveCount: directives.count,
+      appliedDirectiveIDs: directives.map(\.id),
       discardedPlanCount: discardedPlanCount,
       skippedDuplicateCount: skippedDuplicateCount,
       contextStats: contextStats,
@@ -443,6 +488,7 @@ public enum AgentPrompt {
   @ObservationIgnored private var activeActionRun: Int?
   @ObservationIgnored private var activePlan: ActivePlan?
   @ObservationIgnored private var visualPreparationRun: Int?
+  @ObservationIgnored private var inferenceStage: AgentInferenceStage?
   @ObservationIgnored private var pausedDirectiveResetPending = false
   @ObservationIgnored private var lastNotifiedSession: AgentSessionSnapshot?
   /// True when a caller explicitly owns the session boundary via `beginSession`/`endSession`.
@@ -556,6 +602,7 @@ public enum AgentPrompt {
     isPerformingAction = false
     activeActionRun = nil
     visualPreparationRun = nil
+    inferenceStage = nil
     pausedDirectiveResetPending = false
     pendingConfirmationID = nil
     pendingQuestionID = nil
@@ -654,15 +701,16 @@ public enum AgentPrompt {
       let allowedApps = grantedApps.filter { !AgentPolicy.isBlocked(app: $0) }
       queuedDirectives.append((directive: directive, grantedApps: allowedApps))
       pendingDirectives.append(directive)
-      // Both clauses and corrections await a safe boundary. A correction also interrupts
-      // in-flight planning and supersedes stale unexecuted prompts below.
-      needsImmediateReplan = true
 
       var interruptedPlanning = false
       var supersededConfirmation: CheckedContinuation<ConfirmationOutcome, Never>?
       var supersededQuestion: CheckedContinuation<QuestionOutcome, Never>?
 
       if kind == .correction {
+        // A correction invalidates every stale plan/approval/question. An append-only clause
+        // never interrupts inference or discards valid plan progress; it is applied at the next
+        // safe boundary and included in subsequent planning prompts.
+        needsImmediateReplan = true
         correctionEpoch &+= 1
         // Discard a stale unexecuted action approval (never a visual consent prompt).
         if let waiting = confirmation {
@@ -677,9 +725,7 @@ public enum AgentPrompt {
           supersededQuestion = waiting.continuation
         }
         // Invalidate in-flight planning even if it is still inside the visual preparation hook.
-        if activePlan != nil || visualPreparationRun != nil {
-          interruptedPlanning = interruptActivePlan(countAsDiscarded: true)
-        }
+        interruptedPlanning = interruptActivePlan(countAsDiscarded: true)
       }
 
       // If not waiting on a preserved prompt or mid-action, reflect the directive in context
@@ -721,6 +767,7 @@ public enum AgentPrompt {
     if activePlan != nil || visualPreparationRun != nil {
       _ = interruptActivePlan(countAsDiscarded: true)
     }
+    inferenceStage = nil
     notifySessionChange()
     return true
   }
@@ -762,6 +809,7 @@ public enum AgentPrompt {
     isPerformingAction = false
     activeActionRun = nil
     visualPreparationRun = nil
+    inferenceStage = nil
     pausedDirectiveResetPending = false
     queuedDirectives = []
     pendingDirectives = []
@@ -797,6 +845,7 @@ public enum AgentPrompt {
     isPerformingAction = false
     activeActionRun = nil
     visualPreparationRun = nil
+    inferenceStage = nil
     pausedDirectiveResetPending = false
     correctionEpoch = 0
     planGeneration = 0
@@ -888,6 +937,7 @@ public enum AgentPrompt {
       }
       if item.directive.kind == .correction {
         context.appendHistory("User correction applied [r\(item.directive.revision)]: \(item.directive.text)")
+        pausedDirectiveResetPending = true
       } else {
         context.appendHistory("User added instruction [r\(item.directive.revision)]: \(item.directive.text)")
       }
@@ -896,7 +946,6 @@ public enum AgentPrompt {
     effectiveGoal = context.effectiveGoal
     goal = effectiveGoal
     contextStats = context.stats(pendingDirectiveCount: 0)
-    pausedDirectiveResetPending = true
   }
 
   private func release() {
@@ -931,6 +980,7 @@ public enum AgentPrompt {
   @discardableResult
   private func interruptActivePlan(countAsDiscarded: Bool) -> Bool {
     planGeneration &+= 1
+    inferenceStage = nil
     guard let current = activePlan else { return false }
     activePlan = nil
     if countAsDiscarded { discardedPlanCount += 1 }
@@ -944,7 +994,24 @@ public enum AgentPrompt {
       return
     }
     activePlan = nil
+    if inferenceStage != nil {
+      inferenceStage = nil
+      notifySessionChange()
+    }
     current.continuation?.resume(returning: outcome)
+  }
+
+  private func reportInferenceStage(
+    _ stage: AgentInferenceStage,
+    run: Int,
+    generation: UInt64
+  ) {
+    guard isCurrent(run), generation == planGeneration,
+      let current = activePlan, current.runID == run, current.generation == generation
+    else { return }
+    guard inferenceStage != stage else { return }
+    inferenceStage = stage
+    notifySessionChange()
   }
 
   private func executeBrainCall(
@@ -956,11 +1023,17 @@ public enum AgentPrompt {
     user: String
   ) async -> PlanOutcome {
     await withCheckedContinuation { continuation in
+      let hasPendingCorrection = queuedDirectives.contains {
+        $0.directive.kind == .correction
+      }
       guard isCurrent(run), generation == planGeneration, !needsImmediateReplan,
-        queuedDirectives.isEmpty, !isPaused
+        !hasPendingCorrection, !isPaused
       else {
         continuation.resume(returning: .interrupted)
         return
+      }
+      let onStage: @Sendable (AgentInferenceStage) async -> Void = { [weak self] stage in
+        await self?.reportInferenceStage(stage, run: run, generation: generation)
       }
       let childTask = Task { [weak self] in
         let outcome: PlanOutcome
@@ -970,10 +1043,11 @@ public enum AgentPrompt {
             result = try await visualBrain.reply(
               system: system,
               user: user,
-              visualFrame: visualFrame
+              visualFrame: visualFrame,
+              onStage: onStage
             )
           } else {
-            result = try await brain.reply(system: system, user: user)
+            result = try await brain.reply(system: system, user: user, onStage: onStage)
           }
           if Task.isCancelled {
             outcome = .interrupted
@@ -1098,17 +1172,22 @@ public enum AgentPrompt {
     func seconds(since start: ContinuousClock.Instant) -> Double {
       (clock.now - start) / .seconds(1)
     }
+    func hasPendingCorrection() -> Bool {
+      needsImmediateReplan
+        || queuedDirectives.contains(where: { $0.directive.kind == .correction })
+    }
     func isStalePlanning(_ generation: UInt64) -> Bool {
-      generation != self.planGeneration || self.needsImmediateReplan
-        || !self.queuedDirectives.isEmpty || self.isPaused || self.needsReobserve
+      generation != self.planGeneration || hasPendingCorrection()
+        || self.isPaused || self.needsReobserve
     }
     func discardStalePlanning() {
       self.discardedPlanCount += 1
       self.notifySessionChange()
     }
     func drainPendingDirectives(resetStepBudget: inout Int) -> Bool {
-      let alreadyAppliedWhilePaused = pausedDirectiveResetPending
-      guard !queuedDirectives.isEmpty || needsImmediateReplan || alreadyAppliedWhilePaused else {
+      let correctionAppliedWhilePaused = pausedDirectiveResetPending
+      let hadReplanRequest = needsImmediateReplan
+      guard !queuedDirectives.isEmpty || hadReplanRequest || correctionAppliedWhilePaused else {
         return false
       }
       let items = queuedDirectives
@@ -1117,6 +1196,7 @@ public enum AgentPrompt {
       needsImmediateReplan = false
       pausedDirectiveResetPending = false
       var applied = false
+      var appliedCorrection = false
       if !items.isEmpty {
         for item in items {
           context.apply(item.directive)
@@ -1124,6 +1204,7 @@ public enum AgentPrompt {
             activeGranted.insert(app)
           }
           if item.directive.kind == .correction {
+            appliedCorrection = true
             context.appendHistory("User correction applied [r\(item.directive.revision)]: \(item.directive.text)")
           } else {
             context.appendHistory("User added instruction [r\(item.directive.revision)]: \(item.directive.text)")
@@ -1134,7 +1215,9 @@ public enum AgentPrompt {
         self.goal = effectiveGoal
         applied = true
       }
-      if applied || alreadyAppliedWhilePaused {
+      // Pure added clauses preserve valid plan progress, retry state, and the step budget.
+      // Only a true correction (or an earlier paused correction) invalidates stale progress.
+      if appliedCorrection || correctionAppliedWhilePaused || (hadReplanRequest && !applied) {
         planned = []
         typed = nil
         attempts.removeAll()
@@ -1143,7 +1226,7 @@ public enum AgentPrompt {
       }
       contextStats = context.stats(pendingDirectiveCount: 0)
       if applied { notifySessionChange() }
-      return applied || alreadyAppliedWhilePaused
+      return applied || correctionAppliedWhilePaused
     }
 
     // The connection opens while the screen is read, so that the first question does not wait for it.
@@ -1367,6 +1450,13 @@ public enum AgentPrompt {
                 }
               }
             }
+            // Apply any pure additions that arrived during visual preparation so this prompt
+            // includes them. A correction invalidates this generation and is drained on replan.
+            _ = drainPendingDirectives(resetStepBudget: &stepsSinceDirective)
+            if isStalePlanning(generation) {
+              discardStalePlanning()
+              continue
+            }
             let promptUser = context.buildUserPrompt(
               screen: visible,
               renderedScreen: text,
@@ -1374,6 +1464,7 @@ public enum AgentPrompt {
               transientObservationNote: visualNote
             )
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+            let appliedDirectiveRevisionAtPrompt = directives.last?.revision ?? 0
             let planOutcome: PlanOutcome
             if let candidateFrame = authorizedFrame,
               let visualBrain = brain as? any VisualAgentBrain
@@ -1428,8 +1519,8 @@ public enum AgentPrompt {
             thinkTime += seconds(since: began)
             recordedThink = true
 
-            let raw: String
             let used: Int
+            let parsedReply: (steps: [AgentStep], note: String?)
             switch planOutcome {
             case .interrupted:
               timings.append(String(format: "model %.1f (interrupted)", seconds(since: began)))
@@ -1450,15 +1541,33 @@ public enum AgentPrompt {
                 discardStalePlanning()
                 continue
               }
-              raw = replyRaw
+              // Pure additions received while inference was in flight are applied without
+              // cancelling or restarting it. Valid non-terminal action plans stay usable.
+              _ = drainPendingDirectives(resetStepBudget: &stepsSinceDirective)
+              let hasNewAdditions =
+                (directives.last?.revision ?? 0) > appliedDirectiveRevisionAtPrompt
+              let replyParsed: (steps: [AgentStep], note: String?)
+              do {
+                replyParsed = try AgentPrompt.parseAll(replyRaw)
+              } catch {
+                tokens += replyTokens
+                throw error
+              }
+              if hasNewAdditions, replyParsed.steps.count == 1,
+                case .answer = replyParsed.steps[0]
+              {
+                // The terminal answer predates the new clause; replan so it can be reflected.
+                discardStalePlanning()
+                continue
+              }
               used = replyTokens
+              parsedReply = replyParsed
             }
 
             tokens += used
-            let parsed = try AgentPrompt.parseAll(raw)
-            if let note = parsed.note { context.appendNote("NOTE: " + note) }
+            if let note = parsedReply.note { context.appendNote("NOTE: " + note) }
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
-            var candidate = parsed.steps[0]
+            var candidate = parsedReply.steps[0]
             if case .open(let name) = candidate {
               guard let app = world.resolveApp(name) else {
                 throw Problem("No installed app is called \"\(ScreenState.clean(name, 60))\".")
@@ -1466,7 +1575,7 @@ public enum AgentPrompt {
               candidate = .open(app)
             }
             step = candidate
-            planned = Array(parsed.steps.dropFirst())
+            planned = Array(parsedReply.steps.dropFirst())
             plannedGeneration = generation
             plannedNextBatchIndex = 1
           } catch let problem as Problem {
@@ -1787,12 +1896,13 @@ public enum AgentPrompt {
           seen.insert(nextText)
         }
         contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
-        // Drop remaining planned steps if steering arrived, session paused, step failed, or screen changed.
+        // Pure added clauses preserve valid planned progress; a correction, pause, failure, or
+        // changed screen drops the rest of the batch.
+        let stalePlan = isStalePlanning(plannedGeneration)
         if !planned.isEmpty,
-          problem != nil || needsImmediateReplan || !queuedDirectives.isEmpty || isPaused
-            || !next.hasSameControls(as: screen)
+          problem != nil || stalePlan || !next.hasSameControls(as: screen)
         {
-          if problem == nil, !needsImmediateReplan, queuedDirectives.isEmpty, !isPaused {
+          if problem == nil, !stalePlan {
             context.appendHistory(
               "Not done, because the screen changed: \(planned.count) more planned")
           }

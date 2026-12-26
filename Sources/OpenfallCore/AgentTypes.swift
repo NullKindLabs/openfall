@@ -277,15 +277,46 @@ public enum AgentStep: Equatable, Sendable {
   func perform(_ step: AgentStep, on screen: ScreenState) async throws
 }
 
+/// Coarse wait stage reported while a brain is preparing an inference reply.
+public enum AgentInferenceStage: Equatable, Sendable {
+  /// Waiting for credentials or an OAuth token refresh before the provider request starts.
+  case loadingCredentials
+  /// Credentials are ready; waiting for the provider to produce a reply.
+  case awaitingProvider
+}
+
 /// Chooses the next step from a prompt. Tests use a scripted one.
 public protocol AgentBrain: Sendable {
   func reply(system: String, user: String) async throws -> (String, tokens: Int)
   /// Called when a task starts, while the screen is read, to open the connection. Sends nothing of
   /// the task.
   func prepare() async
+  /// Reports coarse wait stages while replying when the brain supports them.
+  func reply(
+    system: String,
+    user: String,
+    onStage: @escaping @Sendable (AgentInferenceStage) async -> Void
+  ) async throws -> (String, tokens: Int)
 }
 extension AgentBrain {
   public func prepare() async {}
+  public func reply(
+    system: String,
+    user: String,
+    onStage: @escaping @Sendable (AgentInferenceStage) async -> Void
+  ) async throws -> (String, tokens: Int) {
+    try await reply(system: system, user: user)
+  }
+}
+extension VisualAgentBrain {
+  public func reply(
+    system: String,
+    user: String,
+    visualFrame: AuthorizedVisualFrame,
+    onStage: @escaping @Sendable (AgentInferenceStage) async -> Void
+  ) async throws -> (String, tokens: Int) {
+    try await reply(system: system, user: user, visualFrame: visualFrame)
+  }
 }
 
 /// Where a steering directive or clause originated.
@@ -346,6 +377,10 @@ public enum AgentCommandResult: Equatable, Sendable {
 public enum AgentSessionPhase: Equatable, Sendable {
   case idle
   case thinking
+  /// Waiting for credential resolution or refresh before contacting the provider.
+  case loadingCredentials
+  /// Credentials are available and the provider reply is pending.
+  case awaitingProvider
   case acting
   case paused(reason: String, waitingForUser: Bool)
   case confirming(id: UUID, step: String, reason: String)
@@ -355,7 +390,8 @@ public enum AgentSessionPhase: Equatable, Sendable {
 
   public var isActive: Bool {
     switch self {
-    case .thinking, .acting, .paused, .confirming, .asking: true
+    case .thinking, .loadingCredentials, .awaitingProvider, .acting, .paused, .confirming, .asking:
+      true
     case .idle, .finished, .stopped: false
     }
   }
@@ -443,6 +479,9 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
   public let pendingVisualConsentID: UUID?
   public let queuedDirectiveCount: Int
   public let appliedDirectiveCount: Int
+  /// Exact IDs of the applied directives retained in the session context, in application order.
+  /// UI should match its own directive ID here instead of inferring completion from count changes.
+  public let appliedDirectiveIDs: [UUID]
   public let discardedPlanCount: Int
   public let skippedDuplicateCount: Int
   public let contextStats: AgentContextStats
@@ -464,6 +503,7 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
     pendingVisualConsentID: UUID?,
     queuedDirectiveCount: Int,
     appliedDirectiveCount: Int,
+    appliedDirectiveIDs: [UUID] = [],
     discardedPlanCount: Int,
     skippedDuplicateCount: Int,
     contextStats: AgentContextStats,
@@ -484,11 +524,17 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
     self.pendingVisualConsentID = pendingVisualConsentID
     self.queuedDirectiveCount = queuedDirectiveCount
     self.appliedDirectiveCount = appliedDirectiveCount
+    self.appliedDirectiveIDs = appliedDirectiveIDs
     self.discardedPlanCount = discardedPlanCount
     self.skippedDuplicateCount = skippedDuplicateCount
     self.contextStats = contextStats
     self.baseGoal = baseGoal
     self.effectiveGoal = effectiveGoal
     self.grantedApps = grantedApps
+  }
+
+  /// True when the exact directive `id` has been applied and is retained in the session context.
+  public func hasAppliedDirective(_ id: UUID) -> Bool {
+    appliedDirectiveIDs.contains(id)
   }
 }
