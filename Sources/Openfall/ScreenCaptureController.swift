@@ -288,6 +288,10 @@ import OpenfallCore
 
   /// Binds scoped session consent to the real app/agent session ID. Never grants or creates consent.
   func beginVisualSession(id: UUID) {
+    if activeSessionID == id {
+      refreshStatus()
+      return
+    }
     if let previous = activeSessionID, previous != id {
       endVisualSession(id: previous)
     } else if let record = consentStore.current(),
@@ -312,8 +316,16 @@ import OpenfallCore
   }
 
   /// Ends the active session: expires only matching `.session` consent, preserves explicit `.provider`
-  /// opt-in, invalidates in-flight uploads/previews, and stops live capture.
+  /// opt-in, invalidates in-flight uploads/previews, and stops live capture. Stale ids are ignored so
+  /// late async task cleanup cannot disturb a newer session.
   func endVisualSession(id: UUID) {
+    let consentMatchesSession: Bool = {
+      guard case .session(let currentID, _, _, _, _, _) = consentStore.current()?.scope else {
+        return false
+      }
+      return currentID == id
+    }()
+    guard activeSessionID == id || consentMatchesSession else { return }
     if activeSessionID == id { activeSessionID = nil }
     visualConsentPromptTracker.resetAll()
     if expireVisualSession(id, reason: .sessionEnded) {
@@ -352,12 +364,21 @@ import OpenfallCore
     sessionID: UUID? = nil,
     approveCurrentDisplay: Bool = false
   ) -> Bool {
-    guard let sessionID = sessionID ?? activeSessionID else {
+    guard let activeID = activeSessionID, sessionID == nil || sessionID == activeID else {
       lastError = "No active session for session-scoped visual sharing."
       return false
     }
+    let targetSessionID = activeID
     guard let selection = pendingConsentSelection ?? currentSelection() else {
       lastError = "Select a verified vision-capable model before approving session visual sharing."
+      return false
+    }
+    if let current = currentSelection(),
+      current.account != selection.account || current.provider != selection.provider
+        || current.modelID != selection.modelID
+    {
+      _ = expireConsentIfSelectionChanged(selection: selection)
+      lastError = "AI provider, account, or model changed. Review visual sharing again."
       return false
     }
     if let frame = pendingPreviewFrame,
@@ -368,7 +389,7 @@ import OpenfallCore
       return false
     }
     let result = grantSessionVisualConsent(
-      sessionID: sessionID,
+      sessionID: targetSessionID,
       selection: selection,
       approvedApps: approvedApps,
       approveCurrentDisplay: approveCurrentDisplay
@@ -669,6 +690,21 @@ import OpenfallCore
 
   private func refreshConsentSummary() {
     consentSummary = consentStore.current()?.summary ?? "Remote visual upload off"
+  }
+
+  /// Invalidates in-flight authorization snapshots, pending prompts, and tracker state after a
+  /// provider/account/model selection change even when no active grant existed yet.
+  func invalidateVisualConsentAfterProviderSelectionChange() {
+    consentGeneration &+= 1
+    lastAuthorizedConsentGeneration = nil
+    lastAuthorizedStateGeneration = nil
+    lastAuthorizedCapturedAt = nil
+    lastAuthorizedConsumedOnce = false
+    lastAuthorizedOnceFrameID = nil
+    visualConsentPromptTracker.resetAll()
+    clearPendingConsent(notifyDismissed: true)
+    refreshConsentSummary()
+    refreshStatus()
   }
 
   /// Defensively expires all consent bound to a stale provider/account/model selection.

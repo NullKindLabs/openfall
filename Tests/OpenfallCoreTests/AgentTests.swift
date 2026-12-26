@@ -304,9 +304,19 @@ actor AgentCancelAwareBrain: AgentBrain {
   private(set) var confirmCalls = 0
   private(set) var declinedTaskIDs: [UUID] = []
   private(set) var endedTaskIDs: [UUID] = []
+  private(set) var begunSessionIDs: [UUID] = []
+  private(set) var endedSessionIDs: [UUID] = []
 
   init(_ outcomes: [VisualHookOutcome]) {
     self.outcomes = outcomes
+  }
+
+  func beginVisualSession(id: UUID) {
+    begunSessionIDs.append(id)
+  }
+
+  func endVisualSession(id: UUID) {
+    endedSessionIDs.append(id)
   }
 
   func prepareVisualContext(
@@ -1852,6 +1862,128 @@ struct AgentTests {
     expect(!declinedPrompts[0].contains("Should not re-prompt"))
   }
 
+  func sessionLifecycleIsExplicitBoundedAndNeverAutoGrants() async throws {
+    // Explicit session spans multiple tasks with one stable UUID until ended.
+    let world = AgentTestWorld()
+    let hook = AgentFakeVisualHook([.none])
+    let loop = AgentLoop(world: world)
+    loop.captureHook = hook
+    let explicitID = loop.beginSession()
+    expect(loop.activeSessionID == explicitID)
+    expect(loop.sessionSnapshot.sessionID == explicitID)
+    expect(hook.begunSessionIDs == [explicitID])
+    expect(hook.endedSessionIDs.isEmpty)
+
+    let firstBrain = AgentScriptedBrain(replies: [
+      try json(["do": "answer", "text": "First task done."]),
+    ])
+    loop.start(goal: "First task", granted: ["Brave Browser"], brain: firstBrain)
+    let firstTaskID = loop.activeTaskID
+    expect(firstTaskID != explicitID)
+    try await waitForState(loop, "first explicit task finished") {
+      $0 == .finished("First task done.")
+    }
+    expect(loop.activeSessionID == explicitID)
+    expect(loop.sessionSnapshot.sessionID == explicitID)
+    expect(hook.begunSessionIDs == [explicitID])
+    expect(hook.endedSessionIDs.isEmpty)
+
+    let secondBrain = AgentScriptedBrain(replies: [
+      try json(["do": "answer", "text": "Second task done."]),
+    ])
+    loop.start(goal: "Second task", granted: ["Brave Browser"], brain: secondBrain)
+    let secondTaskID = loop.activeTaskID
+    expect(secondTaskID != firstTaskID)
+    expect(loop.activeSessionID == explicitID)
+    expect(hook.begunSessionIDs == [explicitID])
+    try await waitForState(loop, "second explicit task finished") {
+      $0 == .finished("Second task done.")
+    }
+    expect(loop.activeSessionID == explicitID)
+    expect(hook.endedSessionIDs.isEmpty)
+
+    // Stale end IDs cannot close the active session; repeated end is idempotent.
+    loop.endSession(id: UUID())
+    expect(loop.activeSessionID == explicitID)
+    expect(hook.endedSessionIDs.isEmpty)
+    loop.endSession()
+    expect(loop.activeSessionID == nil)
+    expect(loop.sessionSnapshot.sessionID == nil)
+    expect(hook.endedSessionIDs == [explicitID])
+    loop.endSession()
+    loop.endSession(id: explicitID)
+    expect(hook.endedSessionIDs == [explicitID])
+
+    // Replacing a session ends the prior one and never reuses its identity.
+    let replacementID = loop.beginSession()
+    expect(replacementID != explicitID)
+    expect(hook.begunSessionIDs == [explicitID, replacementID])
+    loop.endSession(id: explicitID)
+    expect(loop.activeSessionID == replacementID)
+    expect(hook.endedSessionIDs == [explicitID])
+
+    // Reset path ends explicit sessions too.
+    loop.clear()
+    expect(loop.activeSessionID == nil)
+    expect(loop.sessionSnapshot.sessionID == nil)
+    expect(hook.endedSessionIDs == [explicitID, replacementID])
+
+    // Auto-created sessions begin before the first task and end automatically at completion.
+    let autoWorld = AgentTestWorld()
+    let autoHook = AgentFakeVisualHook([])
+    let autoLoop = AgentLoop(world: autoWorld)
+    autoLoop.captureHook = autoHook
+    let autoBrain = AgentScriptedBrain(replies: [
+      try json(["do": "answer", "text": "Auto one."]),
+    ])
+    autoLoop.start(goal: "Auto task one", granted: ["Brave Browser"], brain: autoBrain)
+    guard let autoID = autoLoop.activeSessionID else {
+      expect(false)
+      return
+    }
+    expect(autoID != autoLoop.activeTaskID)
+    expect(autoHook.begunSessionIDs == [autoID])
+    try await waitForState(autoLoop, "auto task finished") {
+      $0 == .finished("Auto one.")
+    }
+    try await waitUntil("auto session ended") { autoLoop.activeSessionID == nil }
+    expect(autoHook.endedSessionIDs == [autoID])
+
+    let autoBrain2 = AgentScriptedBrain(replies: [
+      try json(["do": "answer", "text": "Auto two."]),
+    ])
+    autoLoop.start(goal: "Auto task two", granted: ["Brave Browser"], brain: autoBrain2)
+    guard let autoID2 = autoLoop.activeSessionID else {
+      expect(false)
+      return
+    }
+    expect(autoID2 != autoID)
+    try await waitForState(autoLoop, "second auto task finished") {
+      $0 == .finished("Auto two.")
+    }
+    try await waitUntil("second auto session ended") { autoLoop.activeSessionID == nil }
+    expect(autoHook.begunSessionIDs == [autoID, autoID2])
+    expect(autoHook.endedSessionIDs == [autoID, autoID2])
+
+    // Stop/cancel ends the active session synchronously and only once.
+    let stopWorld = AgentTestWorld()
+    let stopHook = AgentFakeVisualHook([])
+    let stopLoop = AgentLoop(world: stopWorld)
+    stopLoop.captureHook = stopHook
+    let stopBrain = AgentCancelAwareBrain(
+      replies: [try json(["do": "answer", "text": "Never."])], delay: .seconds(5))
+    stopLoop.start(goal: "Stop me", granted: ["Brave Browser"], brain: stopBrain)
+    guard let stopSessionID = stopLoop.activeSessionID else {
+      expect(false)
+      return
+    }
+    stopLoop.stop("Stopped by test.")
+    expect(stopLoop.activeSessionID == nil)
+    expect(stopHook.endedSessionIDs == [stopSessionID])
+    stopLoop.stop("Again.")
+    expect(stopHook.endedSessionIDs == [stopSessionID])
+  }
+
   func boundedContextAndSessionSnapshots() async throws {
     let budget = AgentContextBudget(
       maxGoalCharacters: 140,
@@ -2055,6 +2187,7 @@ struct AgentTests {
     try await pauseResumeStopsAtSafeBoundariesAndPreservesPrompts()
     try await duplicateSideEffectsAndStaleActionResultsAreDiscarded()
     try await visualConsentSurvivesCorrectionPauseAndDecline()
+    try await sessionLifecycleIsExplicitBoundedAndNeverAutoGrants()
     try await boundedContextAndSessionSnapshots()
     try await pausedSteeringAndClearReset()
     try await opensMySiteFirst()

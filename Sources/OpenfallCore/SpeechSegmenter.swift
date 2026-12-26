@@ -87,6 +87,17 @@ public struct SpeechPauseProfile: Equatable, Sendable {
     guard value.isFinite else { return fallback }
     return Swift.min(hi, Swift.max(lo, value))
   }
+
+  /// Returns a copy whose clause settlement fits just inside a phrase-ending silence threshold.
+  /// Fast mode ends phrases at 0.30/0.35 s while the balanced clause pause is 0.38 s; clamping
+  /// keeps one final clause-settlement opportunity before the segmenter emits `.ended`.
+  public func fittedForPhraseEnd(_ phraseEndSilence: Double) -> SpeechPauseProfile {
+    var fitted = self
+    let lastOpportunity = SpeechSegmenter.lastClauseOpportunitySeconds(forPause: phraseEndSilence)
+    fitted.clausePause = Swift.min(
+      clausePause, Swift.max(SpeechSegmenter.frameDurationSeconds, lastOpportunity))
+    return fitted
+  }
 }
 
 /// Controls bounded rolling partial audio snapshots emitted while the user is still speaking.
@@ -170,6 +181,7 @@ public struct SpeechSegmenter: Sendable {
   }
   public static let sampleRate = 16_000
   static let frame = 320  // 20 ms
+  public static let frameDurationSeconds = 0.02
   static let runUp = 25  // 500 ms, so that the first word is whole
   static let longest = 1500  // 30 s
 
@@ -177,10 +189,15 @@ public struct SpeechSegmenter: Sendable {
   public var pause: Double
   /// Optional rolling-partial configuration; disabled by default for backward compatibility.
   public var partialConfig: SpeechPartialConfig
-  private var quietFrames: Int {
+  static func quietFrames(forPause pause: Double) -> Int {
     let safe = pause.isFinite ? min(6.0, max(0.1, pause)) : 0.8
-    return max(5, Int((safe / 0.02).rounded()))
+    return max(5, Int((safe / frameDurationSeconds).rounded()))
   }
+  /// Trailing silence at the last quiet frame before a phrase ends.
+  public static func lastClauseOpportunitySeconds(forPause pause: Double) -> Double {
+    Double(max(1, quietFrames(forPause: pause) - 1)) * frameDurationSeconds
+  }
+  private var quietFrames: Int { Self.quietFrames(forPause: pause) }
   private var pending: [Float] = []
   private var before: [[Float]] = []
   private var speech: [Float] = []
@@ -298,13 +315,23 @@ public struct SpeechSegmenter: Sendable {
     let minSpeechSamples = Int((partialConfig.minSpeechSeconds * Double(Self.sampleRate)).rounded())
     guard speech.count >= minSpeechSamples else { return nil }
     let intervalSamples = Int((partialConfig.intervalSeconds * Double(Self.sampleRate)).rounded())
-    let clauseFrames = max(5, Int((partialConfig.clauseSilenceSeconds / 0.02).rounded()))
+    let quietEndFrames = Self.quietFrames(forPause: pause)
+    // A phrase ends before the next frame once quietRun reaches quietEndFrames. Clamp clause
+    // silence to the frame just before that so a fast phrase end (.30/.35 s) still gets one
+    // final clause-settlement partial instead of being preempted by the .38 s clause pause.
+    let lastOpportunityFrame = max(1, quietEndFrames - 1)
+    let configuredClauseFrames = max(5, Int((partialConfig.clauseSilenceSeconds / Self.frameDurationSeconds).rounded()))
+    let clauseFrames = max(1, min(configuredClauseFrames, lastOpportunityFrame))
     let minClauseSamples = Int(
       (partialConfig.minClauseTriggerIntervalSeconds * Double(Self.sampleRate)).rounded()
     )
-    let crossedClauseSilence = quietRun >= clauseFrames && !clausePauseTriggered
+    let atFinalOpportunity = quietRun >= lastOpportunityFrame && !clausePauseTriggered
+    let crossedClauseSilence =
+      (quietRun >= clauseFrames || atFinalOpportunity) && !clausePauseTriggered
     let dueByCadence = samplesSinceLastPartial >= intervalSamples
-    let dueByClausePause = crossedClauseSilence && samplesSinceLastPartial >= minClauseSamples
+    let dueByClausePause =
+      crossedClauseSilence
+      && (samplesSinceLastPartial >= minClauseSamples || atFinalOpportunity)
     guard dueByCadence || dueByClausePause else { return nil }
 
     if crossedClauseSilence { clausePauseTriggered = true }
@@ -1297,7 +1324,6 @@ public struct SpeechIncrementalTracker: Sendable {
         let hasFollowingSegment = index + 1 < segments.count
         let nextStartsContinuation = hasFollowingSegment
           && Self.startsWithContinuation(segments[index + 1].text)
-        if nextStartsContinuation { break segmentsLoop }
 
         // If the current segment overlaps already-committed words (a pause-bounded clause emitted
         // earlier), emit only the uncommitted tail rather than duplicating the committed prefix.
@@ -1316,6 +1342,31 @@ public struct SpeechIncrementalTracker: Sendable {
           || (segment.hasHardPunctuation && candidateWords.count >= 1)
         else { break segmentsLoop }
 
+        let candidateSafety = SpeechClauseSafetyClassifier.classify(
+          candidateText,
+          isUncertain: isUncertain,
+          isFinal: false,
+          isRetracted: false,
+          maxCharacters: config.maxClauseCharacters
+        )
+        if nextStartsContinuation {
+          // A safe, complete prefix before a connector ("Open Brave. Then open Notes." or
+          // "Open Brave, then open Notes.") may stabilize while the continuation is still live.
+          // Keep the risk/retraction guard: only allow this when both the prefix and the full
+          // joined hypothesis are safe and no retraction/correction marker is present.
+          let combinedSafety = SpeechClauseSafetyClassifier.classify(
+            stitched,
+            isUncertain: isUncertain,
+            isFinal: false,
+            isRetracted: false,
+            maxCharacters: config.maxClauseCharacters
+          )
+          guard candidateSafety == .safe, combinedSafety == .safe,
+            !SpokenRequest.isTakenBack(stitched),
+            Self.extractSelfCorrection(in: stitched) == nil
+          else { break segmentsLoop }
+        }
+
         let isPunctuatedComplete = segment.hasHardPunctuation
         let canEmitByPunctuation = isPunctuatedComplete
           && (hasFollowingSegment || trailingSilenceSeconds >= pauseProfile.clausePause)
@@ -1326,13 +1377,6 @@ public struct SpeechIncrementalTracker: Sendable {
           && segEnd <= agreedLimit
         guard canEmitByPunctuation || canEmitByPause else { break segmentsLoop }
 
-        let candidateSafety = SpeechClauseSafetyClassifier.classify(
-          candidateText,
-          isUncertain: isUncertain,
-          isFinal: false,
-          isRetracted: false,
-          maxCharacters: config.maxClauseCharacters
-        )
         switch candidateSafety {
         case .incomplete, .nothing:
           // A stable clause must be complete. Keep the fragment as partial display only; the
@@ -1742,6 +1786,9 @@ public struct SpeechIncrementalTracker: Sendable {
     let hasHardPunctuation: Bool
   }
 
+  /// Clause-introducing connectors that may follow a comma and start a new command.
+  private static let commaClauseConnectors: Set<String> = ["then", "and", "also", "but", "so"]
+
   private static func splitCompleteClauses(in text: String) -> [SplitClause] {
     var result: [SplitClause] = []
     var start = text.startIndex
@@ -1761,6 +1808,30 @@ public struct SpeechIncrementalTracker: Sendable {
             start = text.index(after: start)
           }
           index = start
+          continue
+        }
+      }
+      // "Open Brave, then open Notes." also has a safe complete prefix before a connector.
+      // Keep the connector with the following clause and mark the prefix as boundary-complete.
+      if ch == "," {
+        var wordStart = text.index(after: index)
+        while wordStart < text.endIndex && text[wordStart].isWhitespace {
+          wordStart = text.index(after: wordStart)
+        }
+        var wordEnd = wordStart
+        while wordEnd < text.endIndex
+          && (text[wordEnd].isLetter || text[wordEnd] == "'" || text[wordEnd] == "’")
+        {
+          wordEnd = text.index(after: wordEnd)
+        }
+        let nextWord = String(text[wordStart..<wordEnd]).lowercased()
+        if commaClauseConnectors.contains(nextWord) {
+          let piece = String(text[start..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
+          if !piece.isEmpty {
+            result.append(SplitClause(text: piece, hasHardPunctuation: true))
+          }
+          start = wordStart
+          index = wordStart
           continue
         }
       }
@@ -1848,5 +1919,54 @@ public struct SpeechIncrementalTracker: Sendable {
     raw.split(whereSeparator: { $0.isWhitespace })
       .joined(separator: " ")
       .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+}
+
+/// Pure reconciliation helpers for accumulated local speech transcripts.
+/// Used by `MicListener` so joined-phrase decoding and `onText` delivery never replay prefixes.
+public enum SpeechTranscriptReconciliation {
+  /// Returns the text after `prefix` when `transcript`'s normalized words begin with it.
+  /// Returns nil when the normalized prefix does not match (for example an ASR rewrite).
+  public static func tail(of transcript: String, after prefix: String) -> String? {
+    let prefixWords = SpeechClauseSafetyClassifier.normalizedWords(prefix)
+    guard !prefixWords.isEmpty else { return nil }
+    let words = SpeechClauseSafetyClassifier.normalizedWords(transcript)
+    guard words.count >= prefixWords.count,
+      Array(words.prefix(prefixWords.count)) == prefixWords
+    else { return nil }
+    return dropLeadingWords(prefixWords.count, from: transcript)
+  }
+
+  /// Per-utterance tracker input when joined phrases re-transcribe the accumulated request.
+  /// Falls back to the full transcript when the kept prefix changed or repeated verbatim.
+  public static func trackerInput(transcriptText: String, previouslyKeptText: String) -> String {
+    guard !previouslyKeptText.isEmpty else { return transcriptText }
+    guard let tail = tail(of: transcriptText, after: previouslyKeptText) else {
+      return transcriptText
+    }
+    return tail.isEmpty ? transcriptText : tail
+  }
+
+  private static func dropLeadingWords(_ count: Int, from text: String) -> String {
+    guard count > 0 else { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var remaining = count
+    var index = text.startIndex
+    var inWord = false
+    while index < text.endIndex && remaining > 0 {
+      let ch = text[index]
+      let isWordChar = ch.isLetter || ch.isNumber || ch == "'" || ch == "’"
+      if isWordChar {
+        if !inWord { inWord = true }
+      } else if inWord {
+        inWord = false
+        remaining -= 1
+      }
+      index = text.index(after: index)
+    }
+    if inWord && remaining == 1 { return "" }
+    while index < text.endIndex && (text[index].isWhitespace || ",;".contains(text[index])) {
+      index = text.index(after: index)
+    }
+    return String(text[index...]).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 }

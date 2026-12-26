@@ -36,6 +36,18 @@ struct VoiceIncrementalTests {
   }
 
   static func main() {
+    for phrase in ["Open Brave. Then open Notes.", "Open Brave, then open Notes."] {
+      var tracker = SpeechIncrementalTracker()
+      let id = UUID()
+      _ = tracker.ingestPartial(phrase, utteranceID: id, revision: 1)
+      let next = tracker.ingestPartial(phrase, utteranceID: id, revision: 2)
+      check(next.stableClauses.first?.text.lowercased().hasPrefix("open brave") == true,
+        "stable first action before continuation", phrase)
+    }
+    for pause in [0.30, 0.35] {
+      check(SpeechPauseProfile.balanced.fittedForPhraseEnd(pause).clausePause < pause,
+        "fast mode settles before phrase end")
+    }
     testPauseProfiles()
     testSegmenterPartials()
     testClassifier()

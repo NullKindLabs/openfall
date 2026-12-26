@@ -255,6 +255,7 @@ struct TransportTests {
     try await validatesCompletionAndDiagnosesFailures()
     try await cancelsStreamingAndBufferedRequestsFast()
     try await cancelAllKeepsTransportReusable()
+    try await cancelAllDoesNotCancelRequestsStartedAfterStop()
     try await retriesOnlyIdempotentReadsOnConnectionLoss()
     try await enforcesQueueLineTotalBodyAndErrorBounds()
     try await headWarmsTrustedEndpointsWithoutCredentials()
@@ -857,6 +858,64 @@ struct TransportTests {
     tExpect(response.statusCode == 200)
     tExpect(String(decoding: data, as: UTF8.self) == "reused")
     tExpect(TransportTestURLProtocol.requests().count == 1)
+  }
+
+  func cancelAllDoesNotCancelRequestsStartedAfterStop() async throws {
+    let transport = EphemeralHTTPTransport(protocolClasses: [TransportTestURLProtocol.self])
+    let request = URLRequest(url: URL(string: "https://api.openai.com/v1/models")!)
+    var stubs: [TransportTestURLProtocol.Stub] = [
+      .init(hangBeforeHeaders: true),
+      .init(statusCode: 200, chunks: [], hangOpen: true),
+    ]
+    let freshStub = TransportTestURLProtocol.Stub(
+      statusCode: 200, headers: ["Content-Type": "application/json"],
+      chunks: [Data("fresh".utf8)], hangOpen: false)
+    stubs.append(contentsOf: Array(repeating: freshStub, count: 4))
+    TransportTestURLProtocol.reset(stubs)
+
+    let oldBuffered = Task { try await transport.data(for: request) }
+    let oldStream = Task {
+      let (_, lines) = try await transport.streamLines(for: request)
+      for try await _ in lines {}
+    }
+    tExpect(await tWait { TransportTestURLProtocol.startedCount == 2 })
+
+    transport.cancelAll()
+    let newBuffered = (0..<2).map { _ in
+      Task { try await transport.data(for: request) }
+    }
+    let newStreams = (0..<2).map { _ in
+      Task { () async throws -> [String] in
+        let (response, lines) = try await transport.streamLines(for: request)
+        var received: [String] = []
+        for try await line in lines { received.append(line) }
+        return ["\(response.statusCode)"] + received
+      }
+    }
+
+    for task in newBuffered {
+      let (data, response) = try await task.value
+      tExpect(response.statusCode == 200)
+      tExpect(String(decoding: data, as: UTF8.self) == "fresh")
+    }
+    for task in newStreams {
+      let received = try await task.value
+      tExpect(received == ["200", "fresh"])
+    }
+
+    for task in [oldBuffered, oldStream] {
+      do {
+        try await task.value
+        fatalError("Expected cancelAll task cancellation")
+      } catch let error as URLError {
+        tExpect(error.code == .cancelled)
+      } catch is CancellationError {
+      } catch {
+        fatalError("Expected cancellation, got \(error)")
+      }
+    }
+    tExpect(await tWait { TransportTestURLProtocol.stoppedCount >= 2 })
+    tExpect(TransportTestURLProtocol.requests().count == 6)
   }
 
   func retriesOnlyIdempotentReadsOnConnectionLoss() async throws {

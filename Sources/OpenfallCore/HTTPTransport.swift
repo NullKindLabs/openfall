@@ -1206,29 +1206,54 @@ private final class StreamingTaskHandler: SessionTaskHandler, @unchecked Sendabl
   }
 }
 
+private enum SessionTaskAttachResult: Equatable {
+  case started
+  case cancelled
+  case cancelledByStop
+}
+
 /// Shared URLSession delegate enforcing strict same-origin redirects and incremental task dispatch.
 private final class EphemeralSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private let lock = NSLock()
   private var handlers: [Int: any SessionTaskHandler] = [:]
   private var activeTasks: [Int: URLSessionTask] = [:]
+  private var nextOperationID: UInt64 = 0
+  private var stopCutoff: UInt64 = 0
 
-  func register(_ handler: any SessionTaskHandler, for task: URLSessionTask) {
+  func beginOperation() -> UInt64 {
     lock.lock()
-    handlers[task.taskIdentifier] = handler
-    activeTasks[task.taskIdentifier] = task
-    lock.unlock()
+    defer { lock.unlock() }
+    nextOperationID &+= 1
+    return nextOperationID
   }
 
-  func unregister(_ task: URLSessionTask) {
+  func attach(
+    _ handler: any SessionTaskHandler,
+    to task: URLSessionTask,
+    operationID: UInt64,
+    start: () -> Bool
+  ) -> SessionTaskAttachResult {
     lock.lock()
-    handlers.removeValue(forKey: task.taskIdentifier)
-    activeTasks.removeValue(forKey: task.taskIdentifier)
+    guard operationID > stopCutoff else {
+      lock.unlock()
+      return .cancelledByStop
+    }
+    let taskIdentifier = task.taskIdentifier
+    handlers[taskIdentifier] = handler
+    activeTasks[taskIdentifier] = task
+    let started = start()
+    if !started {
+      handlers.removeValue(forKey: taskIdentifier)
+      activeTasks.removeValue(forKey: taskIdentifier)
+    }
     lock.unlock()
+    return started ? .started : .cancelled
   }
 
   func cancelAllTasks() {
     let tasks: [URLSessionTask]
     lock.lock()
+    stopCutoff = nextOperationID
     tasks = Array(activeTasks.values)
     lock.unlock()
     for task in tasks { task.cancel() }
@@ -1356,14 +1381,18 @@ public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
   }
 
   public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    try Task.checkCancellation()
+    let operationID = sessionDelegate.beginOperation()
     do {
-      return try await performBuffered(request, limits: defaultLimits)
+      return try await performBuffered(
+        request, limits: defaultLimits, operationID: operationID)
     } catch let error as URLError where error.code == .networkConnectionLost {
       try Task.checkCancellation()
       // Only retry safe idempotent reads; callers decide whether to retry mutations.
       let method = request.httpMethod?.uppercased()
       guard method == "GET" || method == "HEAD" else { throw error }
-      return try await performBuffered(request, limits: defaultLimits)
+      return try await performBuffered(
+        request, limits: defaultLimits, operationID: operationID)
     }
   }
 
@@ -1379,13 +1408,17 @@ public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
     onEvent: (@Sendable (HTTPTransportEvent) -> Void)?
   ) async throws -> (HTTPURLResponse, AsyncThrowingStream<String, Error>) {
     try Task.checkCancellation()
+    let operationID = sessionDelegate.beginOperation()
     let handler = StreamingTaskHandler(limits: limits, onEvent: onEvent)
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
         let task = session.dataTask(with: request)
-        sessionDelegate.register(handler, for: task)
-        if !handler.attach(task: task, continuation: continuation) {
-          sessionDelegate.unregister(task)
+        let outcome = sessionDelegate.attach(
+          handler, to: task, operationID: operationID,
+          start: { handler.attach(task: task, continuation: continuation) })
+        if outcome == .cancelledByStop {
+          handler.cancelFromCaller()
+          _ = handler.attach(task: task, continuation: continuation)
         }
       }
     } onCancel: {
@@ -1405,17 +1438,15 @@ public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
     request.httpMethod = "HEAD"
     request.cachePolicy = .reloadIgnoringLocalCacheData
     request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-    _ = try? await performBuffered(request, limits: defaultLimits)
+    let operationID = sessionDelegate.beginOperation()
+    _ = try? await performBuffered(
+      request, limits: defaultLimits, operationID: operationID)
   }
 
-  /// Cancels all in-flight tasks synchronously while keeping the shared ephemeral session reusable.
+  /// Cancels operations started before this call synchronously while keeping the shared ephemeral session reusable.
+  /// Requests started after this call are never affected by an earlier stop.
   public func cancelAll() {
     sessionDelegate.cancelAllTasks()
-    session.getTasksWithCompletionHandler { dataTasks, uploadTasks, downloadTasks in
-      for task in dataTasks { task.cancel() }
-      for task in uploadTasks { task.cancel() }
-      for task in downloadTasks { task.cancel() }
-    }
   }
 
   /// Releases the underlying URLSession and cancels pending tasks. Do not call on shared transports.
@@ -1425,16 +1456,20 @@ public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
 
   private func performBuffered(
     _ request: URLRequest,
-    limits: HTTPStreamLimits
+    limits: HTTPStreamLimits,
+    operationID: UInt64
   ) async throws -> (Data, HTTPURLResponse) {
     try Task.checkCancellation()
     let handler = BufferedTaskHandler(limits: limits)
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
         let task = session.dataTask(with: request)
-        sessionDelegate.register(handler, for: task)
-        if !handler.attach(task: task, continuation: continuation) {
-          sessionDelegate.unregister(task)
+        let outcome = sessionDelegate.attach(
+          handler, to: task, operationID: operationID,
+          start: { handler.attach(task: task, continuation: continuation) })
+        if outcome == .cancelledByStop {
+          handler.cancel()
+          _ = handler.attach(task: task, continuation: continuation)
         }
       }
     } onCancel: {

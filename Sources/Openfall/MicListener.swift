@@ -95,6 +95,8 @@ import OpenfallCore
 
   @ObservationIgnored private var kept: [Float] = []
   @ObservationIgnored private var keptText = ""
+  /// Once a clause ran, never include its audio in another joined transcription.
+  @ObservationIgnored var hasCommittedClause: (() -> Bool)?
   @ObservationIgnored private var waiting: [PendingPhrase] = []
   @ObservationIgnored private var generation = 0
   @ObservationIgnored private var transcriptionTask: Task<Void, Never>?
@@ -227,10 +229,17 @@ import OpenfallCore
     isStartingAudio = false
   }
 
+  /// Effective tracker/segmenter profile with clause settlement fitted inside the active
+  /// end-of-phrase silence. Fast mode ends phrases at 0.30/0.35 s before the balanced 0.38 s
+  /// clause pause; fitting guarantees one final clause-settlement opportunity before `.ended`.
+  private var activeIncrementalProfile: SpeechPauseProfile {
+    activePauseProfile.fittedForPhraseEnd(pause)
+  }
+
   private func makeSegmenter() -> SpeechSegmenter {
     var config = partialConfig
     if config.enabled {
-      let profile = activePauseProfile
+      let profile = activeIncrementalProfile
       config.clauseSilenceSeconds = min(2.0, max(config.clauseSilenceSeconds, profile.clausePause))
     }
     return SpeechSegmenter(pause: pause, partialConfig: config)
@@ -240,7 +249,7 @@ import OpenfallCore
     segmenter.pause = pause
     var config = partialConfig
     if config.enabled {
-      let profile = activePauseProfile
+      let profile = activeIncrementalProfile
       config.clauseSilenceSeconds = min(2.0, max(config.clauseSilenceSeconds, profile.clausePause))
     }
     segmenter.partialConfig = config
@@ -459,7 +468,7 @@ import OpenfallCore
       isBoundedWindow: audio.isBoundedWindow,
       trailingSilenceSeconds: audio.trailingSilenceSeconds,
       elapsedMs: result.elapsedMs,
-      pauseProfile: activePauseProfile
+      pauseProfile: activeIncrementalProfile
     )
     onPartialOutcome?(outcome)
     guard !outcome.ignoredStale else { return }
@@ -596,7 +605,7 @@ import OpenfallCore
             self.onNothing?()
             continue
           }
-          let finalText = self.trackerInputText(
+          let finalText = SpeechTranscriptReconciliation.trackerInput(
             transcriptText: text,
             previouslyKeptText: self.joinsPhrases ? keptTextBefore : ""
           )
@@ -610,14 +619,16 @@ import OpenfallCore
             elapsedMs: transcript.totalElapsedMs ?? transcript.workerElapsedMs ?? 0
           )
           self.liveTracker.absorbHistory(from: tracker)
+          let committed = self.hasCommittedClause?() == true
           self.emitFinalOutcome(finalOutcome, utteranceID: lastPhrase.utteranceID)
           self.kept = audio
           self.keptText = text
           self.onTranscript?(transcript)
-          // More was said meanwhile: only the whole of it counts.
-          if self.waiting.isEmpty || !self.joinsPhrases { self.onText?(text) }
+          // Consume the dedup decision before a queued phrase can replace it.
+          if committed { self.onText?(finalText) }
+          else if self.waiting.isEmpty || !self.joinsPhrases { self.onText?(text) }
           // The name may just have opened the bar; then this phrase is the start of a request.
-          if !self.joinsPhrases {
+          if committed || !self.joinsPhrases {
             self.kept = []
             self.keptText = ""
           }
@@ -645,19 +656,6 @@ import OpenfallCore
       lastStableClause = clause
       onStableClause?(clause)
     }
-  }
-
-  /// When `joinsPhrases` keeps earlier audio, the decoder returns the whole accumulated request.
-  /// Feed the tracker only the new tail so partial clauses from the current phrase dedup correctly.
-  private func trackerInputText(transcriptText: String, previouslyKeptText: String) -> String {
-    guard !previouslyKeptText.isEmpty else { return transcriptText }
-    let prefix = Self.normalizedWords(previouslyKeptText)
-    let words = Self.normalizedWords(transcriptText)
-    guard !prefix.isEmpty, words.count >= prefix.count,
-      Array(words.prefix(prefix.count)) == prefix
-    else { return transcriptText }
-    let tail = Self.dropLeadingWords(prefix.count, from: transcriptText)
-    return tail.isEmpty ? transcriptText : tail
   }
 
   private enum PhraseOutcome: Sendable {
@@ -708,37 +706,5 @@ import OpenfallCore
     } catch {
       return .failure(error.localizedDescription)
     }
-  }
-
-  // MARK: - Text Helpers
-
-  private static func normalizedWords(_ text: String) -> [String] {
-    text.lowercased()
-      .replacingOccurrences(of: "’", with: "'")
-      .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
-      .map(String.init)
-  }
-
-  private static func dropLeadingWords(_ count: Int, from text: String) -> String {
-    guard count > 0 else { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var remaining = count
-    var index = text.startIndex
-    var inWord = false
-    while index < text.endIndex && remaining > 0 {
-      let ch = text[index]
-      let isWordChar = ch.isLetter || ch.isNumber || ch == "'" || ch == "’"
-      if isWordChar {
-        if !inWord { inWord = true }
-      } else if inWord {
-        inWord = false
-        remaining -= 1
-      }
-      index = text.index(after: index)
-    }
-    if inWord && remaining == 1 { return "" }
-    while index < text.endIndex && (text[index].isWhitespace || ",;".contains(text[index])) {
-      index = text.index(after: index)
-    }
-    return String(text[index...]).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 }

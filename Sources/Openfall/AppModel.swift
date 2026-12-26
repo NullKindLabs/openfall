@@ -27,6 +27,8 @@ enum KeyStore {
 
   let agent = AgentController()
   var capture: ScreenCaptureController { agent.capture }
+  /// Real interactive session UUID (distinct from the active task ID), nil when idle/ended.
+  var activeSessionID: UUID? { agent.activeSessionID }
   let speech = LocalSpeechService.shared
   let bar: QuickBar
   let visited = BrowserHistory()
@@ -154,6 +156,9 @@ enum KeyStore {
       self?.capture.revokeConsent(for: account)
       self?.agent.stopIfUsing(account: account, reason: "Account disconnected.")
     }
+    providers.onSelectionChange = { [weak self] selection in
+      self?.agent.handleProviderSelectionChange(to: selection)
+    }
     providers.start()
     capture.currentSelection = { [weak self] in self?.providers.activeSelection }
     capture.onConsentSheetRequested = { AppDelegate.show() }
@@ -179,7 +184,10 @@ enum KeyStore {
     bar.onOpen = { [visited] in visited.refresh() }
     bar.isAgentActive = { [agent] in agent.loop.state.isActive }
     bar.answerAgent = { [agent] in agent.loop.answer($0) }
-    bar.stopAgent = { [agent] in agent.loop.stop("Stopped by voice.") }
+    bar.stopAgent = { [agent] in agent.stop("Stopped by voice.") }
+    bar.endVisualSession = { [weak self] reason in
+      self?.agent.endActiveVisualSession(reason: reason)
+    }
     bar.stopCapture = { [weak self] reason in
       self?.capture.emergencyStop(reason: reason)
     }

@@ -53,6 +53,8 @@ import SwiftUI
   @ObservationIgnored var cancelInFlightRequests: ((_ reason: String) -> Void)?
   /// Integration hook (v0.0.5 capture): halts active screen capture on Stop. Never called by `dismiss()`.
   @ObservationIgnored var stopCapture: ((_ reason: String) -> Void)?
+  /// Integration hook (v0.0.5 consent): ends the real visual session on stop/close/terminal paths.
+  @ObservationIgnored var endVisualSession: ((_ reason: String) -> Void)?
   /// Integration hook (v0.0.5 voice): forwards measured speech-to-text duration in milliseconds.
   @ObservationIgnored var onSpeechLatency: ((_ milliseconds: Int) -> Void)?
   /// Receives measured lifecycle performance snapshots on completion/stop.
@@ -338,6 +340,7 @@ import SwiftUI
     isPatient = isCheck ? false : defaults.bool(forKey: "waitsLonger")
     mic.onText = { [weak self] in self?.handleFinalTranscript($0) }
     mic.onPartialOutcome = { [weak self] outcome in self?.applyPartialOutcome(outcome) }
+    mic.hasCommittedClause = { [weak self] in self?.handledSafeClauses.isEmpty == false }
     mic.onFinalOutcome = { [weak self] outcome in
       self?.applyFinalOutcome(outcome)
       // Final clauses are display-only (`.finalTranscript`); never execute them here.
@@ -473,6 +476,7 @@ import SwiftUI
       lastUnavailableMessage = ""
       messageNeedsAISettings = false
       opened = nil
+      endVisualSession?("Overlay dismissed.")
     }
     hidePanel()
   }
@@ -493,6 +497,7 @@ import SwiftUI
       stopAgent?()
     }
     cancelInFlightRequests?(reason)
+    endVisualSession?(reason)
     stopCapture?(reason)
     finalizePerformance(outcomeLabel: "cancelled", active: false)
   }
@@ -542,6 +547,7 @@ import SwiftUI
     opened = nil
     mic.forget()
     updateMic()
+    endVisualSession?("Session closed.")
     task?.clear()
     hidePanel()
   }
@@ -846,12 +852,14 @@ import SwiftUI
     case .finished:
       activeRedirect = nil
       isDismissedWhileActive = false
+      if !isOpen { endVisualSession?("Task finished.") }
       finalizePerformance(outcomeLabel: "done", active: false)
       message = "Done. What next?"
     case .stopped(let reason):
       activeRedirect = nil
       isDismissedWhileActive = false
       let safe = FailureDiagnostics.sanitize(reason, maxLength: 260)
+      endVisualSession?(safe)
       message = safe
       let classified = TaskPhase.classifyStopped(safe, origin: currentAgentOrigin)
       if case .failed = classified {
@@ -2002,6 +2010,8 @@ private struct QuickBarView: View {
           symbol: "hand.raised",
           color: Look.amber
         )
+        .help(consent)
+        .accessibilityLabel("Visual sharing: \(consent)")
       }
       StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: phase != .idle)
       if bar.isOpen {

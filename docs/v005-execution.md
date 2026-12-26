@@ -143,6 +143,7 @@ public struct AgentContextStats: Equatable, Sendable {
 
 public struct AgentSessionSnapshot: Equatable, Sendable {
   public let taskID: UUID
+  public let sessionID: UUID? // real interactive session UUID (not the per-task taskID)
   public let phase: AgentSessionPhase
   public let loopState: AgentLoop.State
   public let isPaused: Bool
@@ -204,8 +205,19 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
   public func stop(_ reason: String = "Stopped.")
   @discardableResult public func respond(id: UUID, approved: Bool) -> Bool
   @discardableResult public func answer(id: UUID, text: String) -> Bool
+
+  // Real bounded interactive session lifecycle (separate from per-task activeTaskID):
+  public private(set) var activeSessionID: UUID?
+  @discardableResult public func beginSession(id: UUID = UUID()) -> UUID
+  public func endSession(reason: String = "Session ended.")
+  public func endSession(id: UUID, reason: String = "Session ended.")
 }
 ```
+
+`AgentLoop` notifies `VisualCaptureHook.beginVisualSession(id:)` before the first task and
+`endVisualSession(id:)` on session end (explicit end, `stop`, `clear`, or auto-session task completion)
+without granting upload consent. `AgentController.start` begins an explicit session before
+`capture.beginTask` and ends it on finish/stop/disconnect/quit/reset paths.
 
 Validation (`AgentInputValidator`, internal):
 - Rejects empty/whitespace-only; raw length > `contextBudget.maxDirectiveCharacters`; line breaks, control characters, and bidi formatting controls; trims accepted text.
@@ -272,6 +284,7 @@ Validated:
   - `visualConsentSurvivesCorrectionPauseAndDecline`
   - `boundedContextAndSessionSnapshots`
   - `pausedSteeringAndClearReset`
+  - `sessionLifecycleIsExplicitBoundedAndNeverAutoGrants` (explicit session spans tasks, stale/mismatched end ignored, auto session ends at completion, stop/clear end once)
 - Note: linking the Linux test executable against the bundled Swift 6.1.2 runtime required a local runtime-symbol shim for `swift::threading::fatal` (environment runtime mismatch) and `LD_LIBRARY_PATH` libxml2 compatibility symlink; no production code depends on either. Core `-typecheck` requires neither.
 
 ## 5. Known Gaps / Follow-Ups

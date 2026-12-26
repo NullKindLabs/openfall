@@ -177,6 +177,11 @@ def check_providers_and_loop_integration() -> None:
         "hook.endTask(taskID:",
         "AgentPolicy.decide(",
         "Lets Windwake read",
+        "public private(set) var activeSessionID: UUID?",
+        "public func beginSession(id: UUID = UUID()) -> UUID",
+        "public func endSession(id: UUID, reason: String = \"Session ended.\")",
+        "captureHook?.beginVisualSession(id: id)",
+        "captureHook?.endVisualSession(id: id)",
     ):
         if token not in loop:
             fail(f"AgentLoop.swift missing integration token: {token}")
@@ -189,9 +194,85 @@ def check_providers_and_loop_integration() -> None:
         "loop.captureHook = capture",
         "capture.beginTask(",
         "capture.emergencyStop(",
+        "var activeSessionID: UUID? { loop.activeSessionID }",
+        "let sessionID = (fromBar ? loop.activeSessionID : nil) ?? loop.beginSession()",
+        "capture.beginVisualSession(id: sessionID)",
+        "capture.endVisualSession(id: sessionID)",
+        "loop.endSession(id: sessionID, reason: reason)",
+        "capture.handleProviderSelectionChange(to: selection)",
+        "capture.invalidateVisualConsentAfterProviderSelectionChange()",
+        "capture.revokeConsent(for: account)",
+        "endActiveVisualSession(reason: \"Windwake is quitting.\")",
     ):
         if token not in controller:
             fail(f"AgentController.swift missing integration token: {token}")
+
+    app_model = strip_comments(read("Sources/Openfall/AppModel.swift"))
+    for token in (
+        "var activeSessionID: UUID? { agent.activeSessionID }",
+        "providers.onSelectionChange =",
+        "agent.handleProviderSelectionChange(to: selection)",
+        "providers.onDisconnectAccount =",
+        "capture.revokeConsent(for: account)",
+        "agent.stopIfUsing(account: account, reason: \"Account disconnected.\")",
+        "bar.endVisualSession =",
+        "agent.endActiveVisualSession(reason: reason)",
+        "bar.stopAgent = { [agent] in agent.stop(",
+        "pendingConsentSummary",
+        "visualSharingDescriptor",
+    ):
+        if token not in app_model:
+            fail(f"AppModel.swift missing integration token: {token}")
+
+    quick_bar = strip_comments(read("Sources/Openfall/QuickBar.swift"))
+    for token in (
+        "var endVisualSession: ((_ reason: String) -> Void)?",
+        "endVisualSession?(reason)",
+        "endVisualSession?(\"Session closed.\")",
+        "endVisualSession?(\"Overlay dismissed.\")",
+        "if !isOpen { endVisualSession?(\"Task finished.\")",
+        "endVisualSession?(safe)",
+        "pendingConsentSummary",
+    ):
+        if token not in quick_bar:
+            fail(f"QuickBar.swift missing integration token: {token}")
+
+    provider_controller = strip_comments(read("Sources/Openfall/ProviderController.swift"))
+    for token in (
+        "var onSelectionChange: ((ModelSelection?) -> Void)?",
+        "notifySelectionChangeIfNeeded()",
+        "state != lastNotifiedSelectionState",
+    ):
+        if token not in provider_controller:
+            fail(f"ProviderController.swift missing selection token: {token}")
+
+    capture_controller = strip_comments(read("Sources/Openfall/ScreenCaptureController.swift"))
+    for token in (
+        "guard activeSessionID == id || consentMatchesSession else { return }",
+        "func invalidateVisualConsentAfterProviderSelectionChange()",
+        "sessionID == nil || sessionID == activeID",
+    ):
+        if token not in capture_controller:
+            fail(f"ScreenCaptureController.swift missing session lifecycle guard: {token}")
+
+    # Session starts must never auto-grant upload permission from app/core lifecycle layers.
+    for label, code in (
+        ("AgentLoop.swift", loop),
+        ("AgentController.swift", controller),
+        ("AppModel.swift", app_model),
+        ("QuickBar.swift", quick_bar),
+        ("ProviderController.swift", provider_controller),
+    ):
+        for forbidden in (
+            "grantForSession",
+            "grantConsentForActiveSession",
+            "grantSessionVisualConsent",
+            "grantForProvider",
+            "grantForTask",
+            "grantOnce(",
+        ):
+            if forbidden in code:
+                fail(f"{label} must not automatically grant visual consent ({forbidden})")
 
 
 def check_native_service_and_ui() -> None:

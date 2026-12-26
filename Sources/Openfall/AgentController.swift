@@ -26,6 +26,8 @@ import SwiftUI
   var activeAccount: ProviderAccountRef? { activeSelection?.account }
   /// Coherent read-only snapshot of the underlying agent session for QuickBar/AppModel wiring.
   var sessionSnapshot: AgentSessionSnapshot { loop.sessionSnapshot }
+  /// Real interactive session UUID (distinct from `loop.activeTaskID`).
+  var activeSessionID: UUID? { loop.activeSessionID }
   var isActive: Bool { loop.state.isActive }
   var isPaused: Bool { loop.isPaused }
 
@@ -47,12 +49,29 @@ import SwiftUI
     }
     NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-    ) { [world, capture] _ in
+    ) { [weak self, world, capture] _ in
       MainActor.assumeIsolated {
+        self?.endActiveVisualSession(reason: "Windwake is quitting.")
         capture.emergencyStop(reason: "Windwake is quitting.")
         world.restore()
       }
     }
+  }
+
+  /// Ends the active interactive visual session. Idempotent; stale ids are ignored by capture.
+  func endActiveVisualSession(reason: String = "Session ended.") {
+    if let sessionID = activeSessionID {
+      capture.endVisualSession(id: sessionID)
+      loop.endSession(id: sessionID, reason: reason)
+    } else if let captureSessionID = capture.activeSessionID {
+      capture.endVisualSession(id: captureSessionID)
+    }
+  }
+
+  /// Expires all visual consent bound to the previous provider/account/model selection.
+  func handleProviderSelectionChange(to selection: ModelSelection?) {
+    _ = capture.handleProviderSelectionChange(to: selection)
+    capture.invalidateVisualConsentAfterProviderSelectionChange()
   }
   #if DEBUG
     init(loop: AgentLoop) {
@@ -81,6 +100,8 @@ import SwiftUI
     if usesTarget, !AgentPolicy.isBlocked(app: target) { named.append(target) }
     self.fromBar = fromBar
     self.activeSelection = selection
+    let sessionID = (fromBar ? loop.activeSessionID : nil) ?? loop.beginSession()
+    capture.beginVisualSession(id: sessionID)
     origin = NSApp.keyWindow
     let match = sites.match(goal)
     let namedBrowser = named.lazy.compactMap { Desktop.apps[$0] }.first(where: ScreenReader.isBrowser)
@@ -103,8 +124,7 @@ import SwiftUI
       let isOwn = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == DesktopWorld.eventTag
       guard event.keyCode == 53, !isOwn else { return }
       Task { @MainActor in
-        self?.capture.emergencyStop(reason: "Stopped with Esc.")
-        self?.loop.stop("Stopped with Esc.")
+        self?.stop("Stopped with Esc.")
       }
     }
     // A request from the bar is followed in the bar.
@@ -180,8 +200,9 @@ import SwiftUI
     loop.resume()
   }
 
-  /// Stops the active session immediately and halts screen capture.
+  /// Stops the active session immediately, ends its visual session, and halts screen capture.
   func stop(_ reason: String = "Stopped.") {
+    endActiveVisualSession(reason: reason)
     capture.emergencyStop(reason: reason)
     loop.stop(reason)
   }
@@ -208,12 +229,14 @@ import SwiftUI
   func stopIfUsing(account: ProviderAccountRef, reason: String) {
     capture.revokeConsent(for: account)
     guard loop.state.isActive, activeAccount == account else { return }
+    endActiveVisualSession(reason: reason)
     capture.emergencyStop(reason: reason)
     loop.stop(reason)
   }
 
   private func changed(_ state: AgentLoop.State) {
     if state == .idle {
+      endActiveVisualSession(reason: "Session reset.")
       clearObservationStatus()
       closePanel()
     } else if !state.isActive {
@@ -235,6 +258,12 @@ import SwiftUI
   }
 
   private func finish() {
+    // A successful Quick Bar turn can be followed by another in the same visible session.
+    if case .finished = loop.state, fromBar {
+      // QuickBar.agentChanged closes the session if the overlay was dismissed.
+    } else {
+      endActiveVisualSession(reason: "Task ended.")
+    }
     capture.emergencyStop(reason: "Task ended.")
     world.end()
     activeSelection = nil

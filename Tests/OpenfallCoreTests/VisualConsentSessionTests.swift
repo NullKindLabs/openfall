@@ -1703,6 +1703,246 @@ struct VisualConsentSessionTests {
     }
   }
 
+  func sessionLifecycleWiringIsBoundedExplicitAndAppWide() throws {
+    // Behavior: session consent survives task boundaries, but end/revoke retires it permanently
+    // and a new session never inherits stale task/session authorization.
+    let store = VisualConsentStore()
+    let selection = visionSelection()
+    let policy = CapturePolicy(mode: .screenshot)
+    let sessionID = UUID()
+    let allowed: Set<String> = ["Brave Browser", "Notes"]
+    let task1 = UUID()
+    let task2 = UUID()
+    let braveFrame = sampleFrame(
+      appName: "Brave Browser", bundleID: "com.brave.Browser", taskID: task1
+    )
+    let notesFrame = sampleFrame(
+      appName: "Notes", bundleID: "com.apple.Notes", windowID: 202, taskID: task2
+    )
+    func authorize(
+      _ frame: CapturedFrame,
+      taskID: UUID,
+      session: UUID? = sessionID
+    ) -> Result<AuthorizedVisualFrame, VisualUploadDenial> {
+      VisualUploadGate.authorize(
+        frame: frame,
+        policy: policy,
+        selection: selection,
+        consentStore: store,
+        activeTaskID: taskID,
+        allowedTargetApps: allowed,
+        activeSessionID: session
+      )
+    }
+    guard case .granted = store.grantForSession(
+      sessionID: sessionID,
+      selection: selection,
+      policy: policy,
+      approvedApps: [brave, notes]
+    ) else { fatalError("Expected session grant") }
+    if case .success = authorize(braveFrame, taskID: task1) {} else {
+      fatalError("Expected session consent on first task")
+    }
+    store.revokeTaskScopedConsent()
+    store.revokeTask(task1)
+    if case .success = authorize(notesFrame, taskID: task2) {} else {
+      fatalError("Expected session consent to survive task boundary")
+    }
+    store.revokeSession(sessionID, reason: .sessionEnded)
+    expect(store.current() == nil)
+    expect(store.lastExpirationReason() == .sessionEnded)
+    if case .failure(.consentRequired) = authorize(notesFrame, taskID: task2) {} else {
+      fatalError("Expected ended session to deny upload")
+    }
+    let nextSession = UUID()
+    if case .failure(.consentRequired) = authorize(braveFrame, taskID: task1, session: nextSession) {} else {
+      fatalError("Expected new session to require fresh explicit consent")
+    }
+
+    guard case .granted = store.grantForSession(
+      sessionID: nextSession,
+      selection: selection,
+      policy: policy,
+      approvedApps: [brave]
+    ) else { fatalError("Expected new session grant") }
+    store.revokeAll(reason: .revokedByUser)
+    expect(store.current() == nil)
+    expect(store.lastExpirationReason() == .revokedByUser)
+    if case .failure(.consentRequired) = authorize(braveFrame, taskID: task1, session: nextSession) {} else {
+      fatalError("Expected revoke-all to deny upload")
+    }
+
+    // Explicit provider opt-in is separate and still expires on selection change.
+    store.grantForProvider(selection: selection)
+    expect(store.matchesTaskOrProvider(
+      selection: selection, taskID: task2, targetScopeKey: notesFrame.targetScopeKey
+    ))
+    expect(store.expireIfSelectionChanged(to: visionSelection(modelID: "other-model")))
+    expect(store.current() == nil)
+    expect(store.lastExpirationReason() == .modelChanged)
+
+    // Static integration contract: real interactive session lifecycle in app/core layers.
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    func source(_ relativePath: String) -> String? {
+      try? String(contentsOf: root.appendingPathComponent(relativePath), encoding: .utf8)
+    }
+    guard
+      let loop = source("Sources/OpenfallCore/AgentLoop.swift"),
+      let coreConsent = source("Sources/OpenfallCore/VisualConsent.swift"),
+      let controller = source("Sources/Openfall/AgentController.swift"),
+      let appModel = source("Sources/Openfall/AppModel.swift"),
+      let quickBar = source("Sources/Openfall/QuickBar.swift"),
+      let providers = source("Sources/Openfall/ProviderController.swift"),
+      let capture = source("Sources/Openfall/ScreenCaptureController.swift"),
+      let captureExtension = source(
+        "Sources/Openfall/ScreenCaptureController+SessionConsent.swift"
+      )
+    else { return }
+
+    for token in [
+      "public private(set) var activeSessionID: UUID?",
+      "public func beginSession(id: UUID = UUID()) -> UUID",
+      "public func endSession(reason: String = \"Session ended.\")",
+      "public func endSession(id: UUID, reason: String = \"Session ended.\")",
+      "guard activeSessionID == id else { return }",
+      "captureHook?.beginVisualSession(id: id)",
+      "captureHook?.endVisualSession(id: id)",
+      "activeSessionIsExplicit",
+      "sessionID: activeSessionID",
+    ] {
+      expect(loop.contains(token))
+    }
+    for forbidden in ["VisualConsentStore", "grantForSession", "grantForProvider", "grantOnce("] {
+      expect(!loop.contains(forbidden))
+    }
+    for token in [
+      "func beginVisualSession(id: UUID)",
+      "func endVisualSession(id: UUID)",
+      "public func beginVisualSession(id: UUID) {}",
+      "public func endVisualSession(id: UUID) {}",
+    ] {
+      expect(coreConsent.contains(token))
+    }
+
+    // Capture task boundaries must never start/end the visual session (not per task).
+    let beginTaskStart = try require(capture.range(of: "func beginTask(")?.lowerBound)
+    let beginTaskEnd = try require(
+      capture.range(of: "private func resetLiveStreamState()", range: beginTaskStart..<capture.endIndex)?.lowerBound
+    )
+    let beginTaskBlock = String(capture[beginTaskStart..<beginTaskEnd])
+    expect(!beginTaskBlock.contains("beginVisualSession"))
+    expect(!beginTaskBlock.contains("endVisualSession"))
+    let endTaskStart = try require(capture.range(of: "func endTask(taskID:")?.lowerBound)
+    let endTaskEnd = try require(
+      capture.range(of: "private func resolveRunningApp(", range: endTaskStart..<capture.endIndex)?.lowerBound
+    )
+    let endTaskBlock = String(capture[endTaskStart..<endTaskEnd])
+    expect(!endTaskBlock.contains("beginVisualSession"))
+    expect(!endTaskBlock.contains("endVisualSession"))
+
+    for token in [
+      "if activeSessionID == id {",
+      "guard activeSessionID == id || consentMatchesSession else { return }",
+      "guard let activeID = activeSessionID, sessionID == nil || sessionID == activeID else",
+      "func invalidateVisualConsentAfterProviderSelectionChange()",
+    ] {
+      expect(capture.contains(token))
+    }
+    expect(captureExtension.contains("func handleProviderSelectionChange(to selection: ModelSelection?) -> Bool"))
+
+    for token in [
+      "var activeSessionID: UUID? { loop.activeSessionID }",
+      "let sessionID = loop.beginSession()",
+      "capture.beginVisualSession(id: sessionID)",
+      "capture.endVisualSession(id: sessionID)",
+      "loop.endSession(id: sessionID, reason: reason)",
+      "capture.handleProviderSelectionChange(to: selection)",
+      "capture.invalidateVisualConsentAfterProviderSelectionChange()",
+      "capture.revokeConsent(for: account)",
+      "endActiveVisualSession(reason: \"Windwake is quitting.\")",
+      "endActiveVisualSession(reason: \"Task ended.\")",
+      "endActiveVisualSession(reason: reason)",
+      "capture.beginTask(",
+    ] {
+      expect(controller.contains(token))
+    }
+    let startStart = try require(controller.range(of: "func start(")?.lowerBound)
+    let startEnd = try require(
+      controller.range(of: "/// Appends a complete follow-up clause", range: startStart..<controller.endIndex)?.lowerBound
+    )
+    let startBlock = String(controller[startStart..<startEnd])
+    expect(startBlock.contains("loop.beginSession()"))
+    expect(startBlock.contains("capture.beginVisualSession(id: sessionID)"))
+    expect(startBlock.contains("capture.beginTask("))
+    let beginSessionOffset = try require(
+      startBlock.range(of: "capture.beginVisualSession(id: sessionID)")?.lowerBound
+    )
+    let beginTaskOffset = try require(startBlock.range(of: "capture.beginTask(")?.lowerBound)
+    expect(beginSessionOffset < beginTaskOffset)
+    let stopIfUsingStart = try require(controller.range(of: "func stopIfUsing(")?.lowerBound)
+    let stopIfUsingEnd = try require(
+      controller.range(of: "private func changed(", range: stopIfUsingStart..<controller.endIndex)?.lowerBound
+    )
+    let stopIfUsingBlock = String(controller[stopIfUsingStart..<stopIfUsingEnd])
+    expect(stopIfUsingBlock.contains("capture.revokeConsent(for: account)"))
+    expect(stopIfUsingBlock.contains("endActiveVisualSession(reason: reason)"))
+    expect(stopIfUsingBlock.contains("loop.stop(reason)"))
+    let finishStart = try require(controller.range(of: "private func finish()")?.lowerBound)
+    let finishEnd = try require(
+      controller.range(of: "private var window:", range: finishStart..<controller.endIndex)?.lowerBound
+    )
+    let finishBlock = String(controller[finishStart..<finishEnd])
+    expect(finishBlock.contains("endActiveVisualSession(reason: \"Task ended.\")"))
+    expect(finishBlock.contains("capture.emergencyStop("))
+
+    for token in [
+      "var activeSessionID: UUID? { agent.activeSessionID }",
+      "providers.onSelectionChange =",
+      "agent.handleProviderSelectionChange(to: selection)",
+      "bar.endVisualSession =",
+      "agent.endActiveVisualSession(reason: reason)",
+      "providers.onDisconnectAccount =",
+      "capture.revokeConsent(for: account)",
+      "agent.stopIfUsing(account: account, reason: \"Account disconnected.\")",
+      "bar.stopAgent = { [agent] in agent.stop(",
+      "visualSharingDescriptor",
+      "pendingConsentSummary",
+    ] {
+      expect(appModel.contains(token))
+    }
+
+    for token in [
+      "var endVisualSession: ((_ reason: String) -> Void)?",
+      "endVisualSession?(reason)",
+      "stopCapture?(reason)",
+      "endVisualSession?(\"Session closed.\")",
+      "task?.clear()",
+      "endVisualSession?(\"Overlay dismissed.\")",
+      "endVisualSession?(\"Task finished.\")",
+      "endVisualSession?(safe)",
+      "pendingConsentSummary",
+      "hand.raised",
+    ] {
+      expect(quickBar.contains(token))
+    }
+
+    expect(providers.contains("var onSelectionChange: ((ModelSelection?) -> Void)?"))
+    expect(providers.contains("state != lastNotifiedSelectionState"))
+    expect(providers.components(separatedBy: "notifySelectionChangeIfNeeded()").count >= 8)
+
+    for text in [controller, appModel, quickBar, loop, providers] {
+      for forbidden in [
+        "grantForSession", "grantConsentForActiveSession", "grantSessionVisualConsent",
+        "grantForProvider", "grantForTask", "grantOnce(",
+      ] {
+        expect(!text.contains(forbidden))
+      }
+    }
+  }
+
   func controllerViewsAndLifecycleWiringMatchContract() throws {
     let root = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
@@ -2058,6 +2298,7 @@ struct VisualConsentSessionTests {
     sharingDescriptorAndPrivacyCopyShowTruthfulState()
     try sessionRecordCodableRoundTripsAndAuthorizes()
     try accessControlAcrossExtensionBoundariesIsPreserved()
+    try sessionLifecycleWiringIsBoundedExplicitAndAppWide()
   }
 }
 

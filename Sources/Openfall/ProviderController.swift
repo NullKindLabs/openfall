@@ -79,8 +79,35 @@ import SwiftUI
 
   /// Invoked when an account is disconnected so active runs or pending requests using it can cancel.
   @ObservationIgnored var onDisconnectAccount: ((ProviderAccountRef) -> Void)?
+  /// Invoked whenever the active provider, account, or model selection changes.
+  @ObservationIgnored var onSelectionChange: ((ModelSelection?) -> Void)?
   /// Reports token usage returned from explicit connection tests.
   @ObservationIgnored var onTokensUsed: ((Int) -> Void)?
+
+  private struct SelectionState: Equatable {
+    let provider: Provider
+    let account: ProviderAccountRef
+    let modelID: String?
+  }
+
+  @ObservationIgnored private var lastNotifiedSelectionState: SelectionState?
+
+  private var currentSelectionState: SelectionState {
+    SelectionState(
+      provider: provider,
+      account: activeAccount,
+      modelID: selectedModel?.provider == provider ? selectedModel?.id : nil
+    )
+  }
+
+  /// Notifies consent expiration hooks only when provider/account/model actually changed.
+  /// Comparing stable fields avoids spurious expiration from `ModelSelection.capturedAt`.
+  private func notifySelectionChangeIfNeeded() {
+    let state = currentSelectionState
+    guard state != lastNotifiedSelectionState else { return }
+    lastNotifiedSelectionState = state
+    onSelectionChange?(activeSelection)
+  }
 
   // MARK: Concurrency Fencing
 
@@ -284,6 +311,7 @@ import SwiftUI
       .init(modelID: descriptor.id, isCustom: descriptor.isCustom),
       for: activeAccount
     )
+    notifySelectionChangeIfNeeded()
   }
 
   /// Selects an exact custom model ID verbatim and labels it unverified.
@@ -408,6 +436,7 @@ import SwiftUI
         self.resolveSelectedModel(with: cached)
       }
     }
+    notifySelectionChangeIfNeeded()
   }
 
   private func resolveSelectedModel(with snapshot: ModelCatalogSnapshot?) {
@@ -434,6 +463,7 @@ import SwiftUI
       selectedModel = nil
       missingPreviousModelID = nil
     }
+    notifySelectionChangeIfNeeded()
   }
 
   // MARK: ChatGPT OAuth (Sign in with ChatGPT)
@@ -484,6 +514,8 @@ import SwiftUI
     connection = nil
     testResult = nil
     chatGPTError = nil
+    // Expire prior account-bound consent before the selected model is reset for the new account.
+    notifySelectionChangeIfNeeded()
     if provider == .chatGPT {
       syncActiveAccountState()
       refreshCatalog(force: false)
@@ -545,6 +577,7 @@ import SwiftUI
     if activeChatGPTProfileID == target.id {
       activeChatGPTProfileID = chatGPTProfiles.first?.id
       preferences.activeChatGPTProfileID = activeChatGPTProfileID
+      notifySelectionChangeIfNeeded()
     }
     if provider == .chatGPT {
       connection = nil
@@ -711,6 +744,7 @@ import SwiftUI
     preferences.chatGPTProfiles = chatGPTProfiles
     activeChatGPTProfileID = profile.id
     preferences.activeChatGPTProfileID = profile.id
+    notifySelectionChangeIfNeeded()
   }
 
   private func cancelInFlightProviderWork(for account: ProviderAccountRef) {

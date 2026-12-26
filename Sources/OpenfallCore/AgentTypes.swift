@@ -430,6 +430,8 @@ public struct AgentContextStats: Equatable, Sendable {
 /// Coherent read-only snapshot of the active or most recent agent session for UI wiring.
 public struct AgentSessionSnapshot: Equatable, Sendable {
   public let taskID: UUID
+  /// Real interactive session UUID (distinct from the per-task `taskID`).
+  public let sessionID: UUID?
   public let phase: AgentSessionPhase
   public let loopState: AgentLoop.State
   public let isPaused: Bool
@@ -450,6 +452,7 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
 
   public init(
     taskID: UUID,
+    sessionID: UUID? = nil,
     phase: AgentSessionPhase,
     loopState: AgentLoop.State,
     isPaused: Bool,
@@ -469,6 +472,7 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
     grantedApps: [String]
   ) {
     self.taskID = taskID
+    self.sessionID = sessionID
     self.phase = phase
     self.loopState = loopState
     self.isPaused = isPaused

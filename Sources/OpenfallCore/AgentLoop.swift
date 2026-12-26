@@ -322,6 +322,9 @@ public enum AgentPrompt {
   public private(set) var tokens = 0
   public private(set) var goal = ""
   public private(set) var activeTaskID = UUID()
+  /// Real bounded interactive session UUID (distinct from `activeTaskID`).
+  /// Set when a session begins and cleared on every session end/cancel/reset path.
+  public private(set) var activeSessionID: UUID?
   /// Non-nil while waiting strictly for explicit UI/sheet visual consent resolution (never plain typed text).
   public private(set) var pendingVisualConsentID: UUID?
   /// Non-nil while waiting for `respond(_:)` or `respond(id:approved:)`.
@@ -396,6 +399,7 @@ public enum AgentPrompt {
   public var sessionSnapshot: AgentSessionSnapshot {
     AgentSessionSnapshot(
       taskID: activeTaskID,
+      sessionID: activeSessionID,
       phase: sessionPhase,
       loopState: state,
       isPaused: isPaused,
@@ -441,6 +445,9 @@ public enum AgentPrompt {
   @ObservationIgnored private var visualPreparationRun: Int?
   @ObservationIgnored private var pausedDirectiveResetPending = false
   @ObservationIgnored private var lastNotifiedSession: AgentSessionSnapshot?
+  /// True when a caller explicitly owns the session boundary via `beginSession`/`endSession`.
+  /// Auto-created sessions end automatically at task completion so none lingers in the background.
+  @ObservationIgnored private var activeSessionIsExplicit = false
   @ObservationIgnored private var confirmation: (id: UUID, continuation: CheckedContinuation<ConfirmationOutcome, Never>)?
   @ObservationIgnored private var question: (id: UUID, continuation: CheckedContinuation<QuestionOutcome, Never>)?
   @ObservationIgnored private var visualConsent: (id: UUID, continuation: CheckedContinuation<Bool, Never>)?
@@ -474,6 +481,40 @@ public enum AgentPrompt {
 
   public init(world: any AgentWorld) { self.world = world }
 
+  /// Starts a new bounded interactive session before its first task. Ends any prior session.
+  /// Never grants visual upload consent; the capture hook only binds the active session ID.
+  @discardableResult
+  public func beginSession(id: UUID = UUID()) -> UUID {
+    if let existing = activeSessionID {
+      if existing == id {
+        activeSessionIsExplicit = true
+        return existing
+      }
+      endSession(id: existing, reason: "Replaced by a new session.")
+    }
+    activeSessionID = id
+    activeSessionIsExplicit = true
+    captureHook?.beginVisualSession(id: id)
+    notifySessionChange()
+    return id
+  }
+
+  /// Ends the active interactive session (idempotent). Does not stop an active task by itself.
+  public func endSession(reason: String = "Session ended.") {
+    guard let id = activeSessionID else { return }
+    endSession(id: id, reason: reason)
+  }
+
+  /// Ends the active session only when `id` still matches, so stale async callbacks cannot close
+  /// a newer session. Hook cleanup expires only matching session consent (provider opt-in preserved).
+  public func endSession(id: UUID, reason: String = "Session ended.") {
+    guard activeSessionID == id else { return }
+    activeSessionID = nil
+    activeSessionIsExplicit = false
+    captureHook?.endVisualSession(id: id)
+    notifySessionChange()
+  }
+
   /// Starts a task. Apps in `granted` were named by the user, so acting there needs no first-use question.
   /// `sites` are the user's own pages that fit the goal; `opening` is where it clearly begins, so
   /// that the first step needs no model.
@@ -481,7 +522,18 @@ public enum AgentPrompt {
     goal: String, granted: [String], brain: any AgentBrain, sites: [KnownSite] = [],
     opening: KnownSite? = nil
   ) {
-    stop("Replaced by a new task.")
+    if state.isActive {
+      stopTask("Replaced by a new task.", endSession: false)
+    }
+    if let existing = activeSessionID, !activeSessionIsExplicit, !state.isActive {
+      endSession(id: existing, reason: "Previous task ended.")
+    }
+    if activeSessionID == nil {
+      let id = UUID()
+      activeSessionID = id
+      activeSessionIsExplicit = false
+      captureHook?.beginVisualSession(id: id)
+    }
     runID += 1
     let run = runID
     let taskID = UUID()
@@ -689,6 +741,14 @@ public enum AgentPrompt {
   }
 
   public func stop(_ reason: String = "Stopped.") {
+    if state.isActive {
+      stopTask(reason, endSession: true)
+    } else {
+      endSession(reason: reason)
+    }
+  }
+
+  private func stopTask(_ reason: String, endSession shouldEndSession: Bool) {
     guard state.isActive else { return }
     let endingTaskID = activeTaskID
     runID += 1
@@ -710,12 +770,16 @@ public enum AgentPrompt {
     }
     release()
     state = .stopped(reason)
+    if shouldEndSession {
+      endSession(reason: reason)
+    }
     if let hook = captureHook {
       Task { await hook.endTask(taskID: endingTaskID, reason: reason) }
     }
   }
 
   public func clear() {
+    endSession(reason: "Session reset.")
     stop()
     log = []
     goal = ""
@@ -1003,14 +1067,20 @@ public enum AgentPrompt {
     sites: [KnownSite], opening: KnownSite?
   ) async {
     defer {
-      if run == runID, let hook = captureHook {
+      if run == runID {
         let endReason: String
         switch state {
         case .finished: endReason = "Task finished."
         case .stopped(let reason): endReason = reason
         default: endReason = "Task ended."
         }
-        Task { await hook.endTask(taskID: taskID, reason: endReason) }
+        // Auto-created sessions end with their task so no session lingers in the background.
+        if let current = activeSessionID, !activeSessionIsExplicit {
+          endSession(id: current, reason: endReason)
+        }
+        if let hook = captureHook {
+          Task { await hook.endTask(taskID: taskID, reason: endReason) }
+        }
       }
     }
     var visualConsentDeclined = false

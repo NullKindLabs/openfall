@@ -1988,9 +1988,20 @@ public enum VisualHookOutcome: Sendable {
   func visualConsentDeclined(taskID: UUID)
 
   func endTask(taskID: UUID, reason: String) async
+
+  /// Called once when a real interactive session starts (before its first task).
+  /// Never grants or implies upload consent.
+  func beginVisualSession(id: UUID)
+
+  /// Called on every session end/cancel/quit/reset path. Stale IDs must be ignored by the hook.
+  func endVisualSession(id: UUID)
 }
 
 extension VisualCaptureHook {
+  public func beginVisualSession(id: UUID) {}
+
+  public func endVisualSession(id: UUID) {}
+
   public func confirmUploadStillAllowed(
     frame: AuthorizedVisualFrame,
     screen: ScreenState,
