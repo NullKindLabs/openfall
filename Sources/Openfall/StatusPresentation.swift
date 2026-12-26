@@ -3,6 +3,22 @@ import Foundation
   import OpenfallCore
 #endif
 
+/// A decoder can extend an app name ("Brave Browser") after "Open Brave" already ran.
+/// Only route a recognizable new instruction automatically. Other tails stay editable.
+enum VoiceTail {
+  static func isIndependent(_ text: String) -> Bool {
+    let words = text.lowercased().split { !$0.isLetter && !$0.isNumber }
+    guard let verb = words.first else { return false }
+    switch verb {
+    case "stop", "dismiss", "pause", "resume": return words.count == 1
+    case "open", "launch", "switch", "go", "navigate", "search", "find",
+         "show", "read", "scroll", "look", "select", "click", "type", "write":
+      return words.count > 1
+    default: return false
+    }
+  }
+}
+
 /// Honest origin of a task, action, or outcome. Never reports "Local ready" for a failure.
 enum TaskOrigin: Equatable, Sendable {
   case unknown

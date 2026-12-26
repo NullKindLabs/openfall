@@ -99,6 +99,14 @@ import Foundation
   }
 
   static func main() {
+    for suffix in ["Browser", "Browser please", "um", "open", "put it in", ""] {
+      check(!VoiceTail.isIndependent(suffix), "Review ambiguous suffix: \(suffix)")
+    }
+    for command in ["Open Notes", "search for cricket", "Go to Wikipedia", "stop"] {
+      check(VoiceTail.isIndependent(command), "Recognize next command: \(command)")
+    }
+    check(source("Sources/Openfall/QuickBar.swift").contains("var agentSessionSnapshot:"),
+      "QuickBar declares the session snapshot hook")
     let owned = [
       "Sources/Openfall/AppModel.swift",
       "Sources/Openfall/QuickBar.swift",

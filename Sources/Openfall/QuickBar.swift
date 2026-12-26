@@ -38,6 +38,7 @@ import SwiftUI
   /// Integration hook (v0.0.5 steering): accepts a live redirect instruction while a task runs.
   /// Returns `nil` when accepted, or a user-facing error message if rejected (instruction stays queued).
   @ObservationIgnored var steerAgent: ((_ instruction: String) -> String?)?
+  @ObservationIgnored var agentSessionSnapshot: (() -> AgentSessionSnapshot?)?
   /// Preferred steering hook carrying the pending instruction ID and typed/voice source for
   /// deduplication and complete-clause validation. Falls back to `steerAgent` when nil.
   @ObservationIgnored var steerAgentWithSource:
@@ -123,6 +124,7 @@ import SwiftUI
   private struct HandledSafeClause {
     let id: UUID
     let text: String
+    let appendedToAgent: Bool
   }
   private enum FinalTextDecision {
     case suppress(message: String?)
@@ -922,7 +924,8 @@ import SwiftUI
       if safeClauseHandler(trimmed, id) {
         handledSafeClauseIDs.insert(id)
         if !handledSafeClauses.contains(where: { $0.id == id }) {
-          handledSafeClauses.append(HandledSafeClause(id: id, text: trimmed))
+          handledSafeClauses.append(HandledSafeClause(
+            id: id, text: trimmed, appendedToAgent: !earlyDispatchedClauseIDs.contains(id)))
         }
         if message.isEmpty || message == "Running safe step…" {
           message = "Running safe step…"
@@ -1022,16 +1025,21 @@ import SwiftUI
       }
       return
     }
-    if final.isRetracted {
-      pendingFinalTextDecision = .suppress(message: "Cancelled. The first step already ran.")
-      return
-    }
-    if final.isCorrection {
-      pendingFinalTextDecision = .suppress(
-        message: "Heard a correction. The first step already ran; check before running more.")
+    if final.isRetracted || final.isCorrection {
+      // An appended directive can still be queued. Invalidate the plan before showing a revision.
+      if isTaskActive && handled.contains(where: { $0.appendedToAgent }) {
+        stopActiveTask(reason: "Voice instruction revised.")
+      }
+      pauseStart()
+      text = final.isRetracted ? "" : final.text
+      pendingFinalTextDecision = .suppress(message: final.isRetracted
+        ? "Cancelled. Earlier actions may have completed."
+        : "Review the correction before running. Earlier actions may have completed.")
       return
     }
     if final.isUncertain || final.safety != .safe {
+      pauseStart()
+      text = final.uncommittedTail.isEmpty ? final.text : final.uncommittedTail
       pendingFinalTextDecision = .suppress(message: "Check what I heard before running.")
       return
     }
@@ -1039,6 +1047,8 @@ import SwiftUI
       let remaining = Self.remainingTextAfterHandledClauses(
         final.text, fallbackTail: final.uncommittedTail, handled: handled)
     else {
+      pauseStart()
+      text = final.text
       pendingFinalTextDecision = .suppress(
         message: "Heard a revision. Check what I heard before running.")
       return
@@ -1046,6 +1056,10 @@ import SwiftUI
     let tail = Self.strippingLeadingContinuationConnectors(remaining)
     if tail.isEmpty {
       pendingFinalTextDecision = .suppress(message: nil)
+    } else if Self.requiresVoiceReview(tail) || !VoiceTail.isIndependent(tail) {
+      pauseStart()
+      text = tail
+      pendingFinalTextDecision = .suppress(message: "Review the remaining words before running.")
     } else {
       pendingFinalTextDecision = .replace(tail)
     }
@@ -1093,7 +1107,7 @@ import SwiftUI
 
   private static func requiresVoiceReview(_ text: String) -> Bool {
     switch SpeechClauseSafetyClassifier.classify(text, isUncertain: false, isFinal: true) {
-    case .risky, .uncertain: return true
+    case .risky, .uncertain, .incomplete: return true
     default: return false
     }
   }
@@ -1102,6 +1116,7 @@ import SwiftUI
   private static func isCompleteExplicitlySafeClause(_ trimmed: String) -> Bool {
     guard !trimmed.isEmpty, trimmed.count <= 1000, !trimmed.contains(where: { $0.isNewline }),
       !BusyInstructionRouter.isStopPhrase(trimmed),
+      !SpokenRequest.closesBar(trimmed),
       !BusyInstructionRouter.isApprovalPhrase(trimmed),
       SpokenRequest.judge(trimmed) == .complete
     else { return false }
