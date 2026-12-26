@@ -65,6 +65,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
   case unavailable
   case permissionDenied
   case sensitiveInputActive
+  case stillCaptureForbiddenInLiveMode
   case targetExcluded(String)
   case targetNotFound(String)
   case encodingFailed
@@ -78,6 +79,8 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       "Screen Recording access is off. Enable Windwake in System Settings → Privacy & Security → Screen & System Audio Recording."
     case .sensitiveInputActive:
       "Secure input is active; screen capture is paused."
+    case .stillCaptureForbiddenInLiveMode:
+      "Live mode never falls back to still capture; using Accessibility fallback instead."
     case .targetExcluded(let name):
       "\(name) is excluded from screen capture."
     case .targetNotFound(let label):
@@ -272,7 +275,28 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         }), app.processID != ownPID else {
           throw ScreenCaptureServiceError.targetNotFound(appName)
         }
-        guard let display = content.displays.first else {
+        let appWindows = content.windows.filter {
+          $0.owningApplication?.processID == app.processID
+            && $0.windowLayer == 0
+            && $0.isOnScreen
+            && $0.frame.width >= 40
+            && $0.frame.height >= 40
+            && !exclusions.userExcludedWindowIDs.contains($0.windowID)
+        }
+        let largestAppWindow = appWindows.max {
+          ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
+        }
+        let chosenDisplay: SCDisplay? = {
+          guard let winFrame = largestAppWindow?.frame else { return content.displays.first }
+          return content.displays.max { lhs, rhs in
+            let li = lhs.frame.intersection(winFrame)
+            let ri = rhs.frame.intersection(winFrame)
+            let la = li.isNull ? 0 : li.width * li.height
+            let ra = ri.isNull ? 0 : ri.width * ri.height
+            return la < ra
+          } ?? content.displays.first
+        }()
+        guard let display = chosenDisplay else {
           throw ScreenCaptureServiceError.targetNotFound("display")
         }
         let excludedWindows = content.windows.filter {
@@ -374,6 +398,10 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       allowedTaskApps: Set<String>,
       taskID: UUID?
     ) async throws -> (frame: CapturedFrame, meta: ResolvedCaptureMetadata) {
+      // Hard invariant: Live mode NEVER falls back to still capture.
+      guard policy.mode.allowsStillCapture else {
+        throw ScreenCaptureServiceError.stillCaptureForbiddenInLiveMode
+      }
       guard preflightPermission() else { throw ScreenCaptureServiceError.permissionDenied }
       guard !isSecureInputActive() else { throw ScreenCaptureServiceError.sensitiveInputActive }
 
@@ -470,14 +498,15 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       return ctx.makeImage()
     }
 
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
     fileprivate static func jpegFromPixelBuffer(
       _ pixelBuffer: CVPixelBuffer,
       maxDimension: Int,
       maxBytes: Int
     ) -> (data: Data, width: Int, height: Int)? {
       let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-      let context = CIContext(options: [.useSoftwareRenderer: false])
-      guard let cgImage = context.createCGImage(ciImage, from: ciImage.extent) else { return nil }
+      guard let cgImage = sharedCIContext.createCGImage(ciImage, from: ciImage.extent) else { return nil }
       return encodeJPEG(cgImage, maxDimension: maxDimension, maxBytes: maxBytes)
     }
 
@@ -509,8 +538,20 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       let sampledFrames: Int
       let droppedIdleFrames: Int
       let droppedCooldownFrames: Int
+      let droppedBufferFrames: Int
+      let droppedStaleFrames: Int
+      let hasFrameForCurrentEpoch: Bool
+      let lastSampledAt: Date?
       let isRecording: Bool
       let recordingSeconds: Int
+    }
+
+    enum StreamEvent: Sendable {
+      case signalIdle
+      case signalBlank
+      case suspended(reason: String)
+      case sensitiveAbort(reason: String)
+      case stopped(reason: String)
     }
 
     private let lock = NSLock()
@@ -521,6 +562,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
     private let replayStore: ScreenReplayStore
     private let sensitivityCheck: @Sendable () -> Bool
     private let onStats: @Sendable (Stats) -> Void
+    private let onEvent: @Sendable (StreamEvent) -> Void
     private let onError: @Sendable (String) -> Void
     private let onReplayFinished: @Sendable (ScreenReplayRecord) -> Void
 
@@ -530,9 +572,16 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
     private var replayVideoURL: URL?
     private var replayRelativePath: String?
     private var recordingStartedAt: Date?
+    private var streamStartedAt: Date?
     private var detector: FrameChangeDetector
     private var frameBuffer: BoundedFrameBuffer<CapturedFrame>
     private var frameEpoch: UInt64 = 0
+    private var totalSampledFrames = 0
+    private var totalSkippedIdleFrames = 0
+    private var totalSkippedCooldownFrames = 0
+    private var didEverDeliverCompleteFrame = false
+    private var hasFrameForCurrentEpoch = false
+    private var lastSampledAt: Date?
     private var isStopped = false
     private var wasAbortedForSensitivity = false
     private var lastStopReason = "Task ended"
@@ -547,6 +596,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       replayStore: ScreenReplayStore,
       sensitivityCheck: @escaping @Sendable () -> Bool,
       onStats: @escaping @Sendable (Stats) -> Void,
+      onEvent: @escaping @Sendable (StreamEvent) -> Void = { _ in },
       onError: @escaping @Sendable (String) -> Void,
       onReplayFinished: @escaping @Sendable (ScreenReplayRecord) -> Void
     ) {
@@ -556,6 +606,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       self.replayStore = replayStore
       self.sensitivityCheck = sensitivityCheck
       self.onStats = onStats
+      self.onEvent = onEvent
       self.onError = onError
       self.onReplayFinished = onReplayFinished
       self.detector = FrameChangeDetector(
@@ -569,7 +620,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
     // Consume the non-Sendable filter on the caller's actor before suspending.
     @MainActor
     func configure(filter: SCContentFilter, width: Int, height: Int) throws {
-      let recordVideo = policy.localReplayRecordingEnabled
+      let recordVideo = policy.effectiveLocalReplayRecordingEnabled
       let config = ScreenCaptureService.makeStreamConfiguration(
         width: width,
         height: height,
@@ -636,8 +687,11 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         throw error
       }
 
-      let startCheck = lock.withLock {
-        (stopped: isStopped, recording: recordingOutput)
+      let startCheck = lock.withLock { () -> (stopped: Bool, recording: SCRecordingOutput?) in
+        if !isStopped {
+          streamStartedAt = Date()
+        }
+        return (stopped: isStopped, recording: recordingOutput)
       }
       let stoppedDuringStart = startCheck.stopped
       let activeRec = startCheck.recording
@@ -648,9 +702,9 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         throw CancellationError()
       }
 
-      if policy.localReplayRecordingEnabled {
-        startCapMonitor()
-      }
+      // Always run the lightweight monitor while live so sensitivity aborts and warmup timeouts
+      // fire promptly even when local replay recording is off and the screen is static.
+      startCapMonitor()
       emitStats()
     }
 
@@ -659,6 +713,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       frameEpoch &+= 1
       frameBuffer.clear()
       detector.reset()
+      hasFrameForCurrentEpoch = false
       lock.unlock()
     }
 
@@ -667,6 +722,15 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       defer { lock.unlock() }
       guard !isStopped else { return nil }
       return frameBuffer.takeLatest()
+    }
+
+    func takeLatestFreshFrame(maxAge: TimeInterval, now: Date = Date()) -> CapturedFrame? {
+      lock.lock()
+      defer { lock.unlock() }
+      guard !isStopped else { return nil }
+      return frameBuffer.takeLatestIfValid { frame in
+        frame.source == .liveSample && LiveObservationRouter.isFresh(frame, maxAge: maxAge, now: now)
+      }
     }
 
     @discardableResult
@@ -741,33 +805,59 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
     private func startCapMonitor() {
       let maxSeconds = policy.maxRecordingDurationSeconds
       let maxBytes = policy.maxRecordingBytes
+      let warmupTimeout = policy.liveWarmupTimeoutSeconds
       let store = replayStore
       let task = Task { [weak self] in
         while !Task.isCancelled {
           try? await Task.sleep(for: .seconds(1))
           guard let self, !Task.isCancelled else { break }
-          let snapshot: (stopped: Bool, startedAt: Date?, videoURL: URL?) = self.lock.withLock {
+          let snapshot: (
+            stopped: Bool,
+            startedAt: Date?,
+            videoURL: URL?,
+            streamStartedAt: Date?,
+            didDeliverFrame: Bool
+          ) = self.lock.withLock {
             (
-              stopped: self.isStopped, startedAt: self.recordingStartedAt,
-              videoURL: self.replayVideoURL
+              stopped: self.isStopped,
+              startedAt: self.recordingStartedAt,
+              videoURL: self.replayVideoURL,
+              streamStartedAt: self.streamStartedAt,
+              didDeliverFrame: self.didEverDeliverCompleteFrame
             )
           }
           if snapshot.stopped { break }
           if self.sensitivityCheck() {
-            if await self.stop(
-              reason: "Stopped local recording because sensitive input became active.",
-              abortedForSensitivity: true
-            ) {
-              self.onError("Local recording stopped because secure input became active.")
+            let reason = "Secure input became active; capture paused."
+            if await self.stop(reason: reason, abortedForSensitivity: true) {
+              self.onEvent(.sensitiveAbort(reason: reason))
+              self.onError(reason)
+            }
+            break
+          }
+          if !snapshot.didDeliverFrame,
+            let streamStarted = snapshot.streamStartedAt,
+            Date().timeIntervalSince(streamStarted) >= warmupTimeout
+          {
+            let reason = "Stream produced no frames within \(Int(warmupTimeout.rounded()))s"
+            if await self.stop(reason: reason) {
+              self.onEvent(.stopped(reason: reason))
+              self.onError(reason)
             }
             break
           }
           if let started = snapshot.startedAt, Int(Date().timeIntervalSince(started)) >= maxSeconds {
-            await self.stop(reason: "Reached maximum recording duration (\(maxSeconds)s).")
+            let reason = "Reached maximum recording duration (\(maxSeconds)s)."
+            if await self.stop(reason: reason) {
+              self.onEvent(.stopped(reason: reason))
+            }
             break
           }
           if let url = snapshot.videoURL, store.fileSize(at: url) >= maxBytes {
-            await self.stop(reason: "Reached maximum recording file size.")
+            let reason = "Reached maximum recording file size."
+            if await self.stop(reason: reason) {
+              self.onEvent(.stopped(reason: reason))
+            }
             break
           }
           self.emitStats()
@@ -784,7 +874,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       if let id = replaySessionID, let url = replayVideoURL, let rel = replayRelativePath,
         let startedAt = recordingStartedAt
       {
-        details = (id, url, rel, startedAt, detector.sampledCount)
+        details = (id, url, rel, startedAt, totalSampledFrames)
         replaySessionID = nil
         replayVideoURL = nil
         replayRelativePath = nil
@@ -830,9 +920,13 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       }
       let seconds = recordingStartedAt.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0
       let stats = Stats(
-        sampledFrames: detector.sampledCount,
-        droppedIdleFrames: detector.skippedIdleCount,
-        droppedCooldownFrames: detector.skippedCooldownCount,
+        sampledFrames: totalSampledFrames,
+        droppedIdleFrames: totalSkippedIdleFrames,
+        droppedCooldownFrames: totalSkippedCooldownFrames,
+        droppedBufferFrames: frameBuffer.droppedCount,
+        droppedStaleFrames: frameBuffer.droppedStaleCount,
+        hasFrameForCurrentEpoch: hasFrameForCurrentEpoch,
+        lastSampledAt: lastSampledAt,
         isRecording: recordingOutput != nil,
         recordingSeconds: seconds
       )
@@ -858,13 +952,12 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       lock.unlock()
 
       if sensitivityCheck() {
+        let reason = "Secure input became active; capture paused."
         Task { [weak self] in
           guard let self else { return }
-          if await self.stop(
-            reason: "Stopped capture because sensitive input became active.",
-            abortedForSensitivity: true
-          ) {
-            self.onError("Screen capture stopped because secure input became active.")
+          if await self.stop(reason: reason, abortedForSensitivity: true) {
+            self.onEvent(.sensitiveAbort(reason: reason))
+            self.onError(reason)
           }
         }
         return
@@ -875,9 +968,37 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       ) as? [[SCStreamFrameInfo: Any]],
         let attachments = attachmentsArray.first,
         let statusRaw = attachments[.status] as? Int,
-        let status = SCFrameStatus(rawValue: statusRaw),
-        status == .complete
+        let status = SCFrameStatus(rawValue: statusRaw)
       else { return }
+
+      guard status == .complete else {
+        switch status {
+        case .idle:
+          onEvent(.signalIdle)
+        case .blank, .started:
+          // Blank/started surfaces cannot reuse a previously sampled frame; require a fresh complete frame.
+          clearBufferedFrames()
+          onEvent(.signalBlank)
+        case .suspended:
+          // Suspended windows must not replay old buffered pixels when they return.
+          clearBufferedFrames()
+          onEvent(.suspended(reason: "Target window is suspended or occluded"))
+        case .stopped:
+          let reason = "Stream stopped by macOS"
+          Task { [weak self] in
+            guard let self else { return }
+            if await self.stop(reason: reason) {
+              self.onEvent(.stopped(reason: reason))
+              self.onError(reason)
+            }
+          }
+        case .complete:
+          break
+        @unknown default:
+          break
+        }
+        return
+      }
 
       guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
       let signature = ScreenCaptureService.signatureFromPixelBuffer(pixelBuffer)
@@ -888,7 +1009,16 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         lock.unlock()
         return
       }
+      didEverDeliverCompleteFrame = true
       let eval = detector.evaluate(signature: signature, at: nowSeconds)
+      switch eval.decision {
+      case .unchanged:
+        totalSkippedIdleFrames += 1
+      case .cooldownActive:
+        totalSkippedCooldownFrames += 1
+      default:
+        break
+      }
       lock.unlock()
       guard eval.shouldSample else {
         emitStats()
@@ -902,19 +1032,20 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       ) else { return }
 
       if sensitivityCheck() {
+        let reason = "Secure input became active; capture paused."
         Task { [weak self] in
           guard let self else { return }
-          if await self.stop(
-            reason: "Stopped capture because sensitive input became active.",
-            abortedForSensitivity: true
-          ) {
-            self.onError("Screen capture stopped because secure input became active.")
+          if await self.stop(reason: reason, abortedForSensitivity: true) {
+            self.onEvent(.sensitiveAbort(reason: reason))
+            self.onError(reason)
           }
         }
         return
       }
 
+      let capturedAt = Date()
       let frame = CapturedFrame(
+        capturedAt: capturedAt,
         source: .liveSample,
         targetAppName: meta.targetAppName,
         targetBundleID: meta.targetBundleID,
@@ -933,6 +1064,9 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       )
       lock.lock()
       if !isStopped, frameEpoch == epoch {
+        totalSampledFrames += 1
+        hasFrameForCurrentEpoch = true
+        lastSampledAt = capturedAt
         frameBuffer.append(frame)
       }
       lock.unlock()
@@ -946,6 +1080,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       Task { [weak self] in
         guard let self else { return }
         if await self.stop(reason: "Stream stopped: \(message)") {
+          self.onEvent(.stopped(reason: message))
           self.onError("Screen capture stopped: \(message)")
         }
       }

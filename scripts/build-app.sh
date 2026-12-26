@@ -62,11 +62,51 @@ cp "$bin/Openfall" "$staged_app/Contents/MacOS/Openfall"
 "$root/scripts/generate-icon.swift" "$staged_app/Contents/Resources/AppIcon.icns"
 
 # Keep the existing local signing identity and CFBundleIdentifier so macOS preserves
-# Accessibility permission, Keychain items, and UserDefaults across upgrades.
-identity="$(security find-identity -p codesigning | awk '/"Openfall Local Signing"/ {print $2; exit}')"
+# Accessibility permission, Keychain item ACLs, and UserDefaults across upgrades.
+# A stable certificate identity is preferred. WINDWAKE_SIGN_IDENTITY (or legacy
+# OPENFALL_SIGN_IDENTITY) may name a codesigning certificate, give its 40-character
+# SHA-1 fingerprint, or be "-" to request an explicit ad hoc build. Without a
+# configured identity, "Openfall Local Signing" is used when present; otherwise
+# builds fall back to ad hoc so local test builds keep working.
+signing_identity_fingerprint() {
+	local wanted="$1"
+	local listing
+	listing="$({ security find-identity -p codesigning 2>/dev/null || true; })"
+	printf '%s\n' "$listing" | awk -v wanted="$wanted" '
+		{
+			fp = $2
+			if (length(fp) != 40 || fp !~ /^[0-9A-Fa-f]+$/) next
+			line = $0
+			sub(/^[^"]*"/, "", line)
+			sub(/[[:space:]]+$/, "", line)
+			sub(/"$/, "", line)
+			if (line == wanted) { print fp; exit }
+		}
+	'
+}
+
+configured_identity="${WINDWAKE_SIGN_IDENTITY:-${OPENFALL_SIGN_IDENTITY:-}}"
+identity=""
+if [[ -n "$configured_identity" ]]; then
+	if [[ "$configured_identity" == "-" ]]; then
+		identity="-"
+	elif [[ "$configured_identity" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+		identity="$configured_identity"
+	else
+		identity="$(signing_identity_fingerprint "$configured_identity")"
+		if [[ -z "$identity" ]]; then
+			echo "error: configured signing identity '$configured_identity' was not found; use a certificate name, a 40-character fingerprint, or '-' for ad hoc" >&2
+			exit 1
+		fi
+	fi
+else
+	identity="$(signing_identity_fingerprint "Openfall Local Signing")"
+fi
 if [[ -z "$identity" ]]; then
-	echo "warning: signing ad hoc; macOS will ask for Accessibility again after each rebuild" >&2
+	echo "warning: signing ad hoc; macOS will ask for Accessibility and Keychain access again after each rebuild. Run scripts/setup-signing.sh or set WINDWAKE_SIGN_IDENTITY for stable signing." >&2
 	identity="-"
+elif [[ "$identity" == "-" ]]; then
+	echo "warning: signing ad hoc as configured; macOS will ask for Accessibility and Keychain access again after rebuilds" >&2
 fi
 
 speech_bin_matches_identity() {
@@ -213,7 +253,7 @@ PLIST
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$staged_app/Contents/Info.plist"
 plutil -lint "$staged_app/Contents/Info.plist" >/dev/null
 
-codesign --force --sign "$identity" "$staged_app"
+codesign --force --sign "$identity" --identifier app.openfall.desktop "$staged_app"
 codesign --verify --deep --strict --verbose=2 "$staged_app"
 
 if [[ -e "$legacy_exe" ]]; then

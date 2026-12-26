@@ -19,6 +19,9 @@ struct ModelPickerView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       header
+      ForEach(providers.activeKeychainNotices) { notice in
+        keychainRecoveryNotice(notice)
+      }
       if let missingID = providers.missingPreviousModelID {
         missingModelBanner(missingID)
       }
@@ -77,6 +80,37 @@ struct ModelPickerView: View {
       .disabled(providers.isLoadingCatalog || (providers.provider == .chatGPT && providers.activeChatGPTProfile == nil))
       .accessibilityLabel("Refresh model catalog")
     }
+  }
+
+  private func keychainRecoveryNotice(
+    _ notice: ProviderController.KeychainRecoveryNotice
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(alignment: .top, spacing: 6) {
+        Image(systemName: "exclamationmark.triangle")
+          .font(Look.ours(11.5, .semibold))
+          .foregroundStyle(Look.amber)
+        VStack(alignment: .leading, spacing: 2) {
+          if let label = notice.accountLabel, !label.isEmpty {
+            Text(label)
+              .font(Look.ours(11.5, .semibold))
+              .foregroundStyle(Look.ink)
+          }
+          Text(notice.message)
+            .font(Look.ours(11.5))
+            .foregroundStyle(Look.ink)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      Button("Retry Keychain Access") {
+        providers.retryKeychainAccess(notice)
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+    }
+    .padding(9)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Look.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
   }
 
   private func missingModelBanner(_ missingID: String) -> some View {

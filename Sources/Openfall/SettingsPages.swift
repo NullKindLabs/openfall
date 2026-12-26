@@ -57,7 +57,8 @@ struct SettingsForm: View {
       toggle(
         "Open the bar with ⌥Space",
         bar.usesHotKey && !bar.hotKeyWorks
-          ? "Another app already uses ⌥Space." : "Works over any app. The bar stays until you close it.",
+          ? "Another app already uses ⌥Space."
+          : "Works over any app. The bar stays until you dismiss it.",
         $bar.usesHotKey)
       toggle(
         "Find my sites in the browser history",
@@ -83,9 +84,12 @@ struct SettingsForm: View {
         $bar.listensForName)
       toggle(
         "Wait longer before starting",
-        "Windwake starts soon after you stop talking. Turn this on if it cuts you off.", $bar.isPatient)
+        bar.isPatient
+          ? "Patient mode is on: Windwake waits longer before starting so you can finish or correct a thought."
+          : "Windwake starts soon after you pause. Turn this on if it cuts you off.",
+        $bar.isPatient)
     } footer: {
-      Text("While the bar is listening, talk nearby that sounds like a request can start one. The microphone button silences it.")
+      Text("While the bar is listening, talk nearby that sounds like a request can start one. Partial words are shown only as a draft and are never run until you finish. Dismiss hides the bar without stopping a task; Stop halts the task.")
         .foregroundStyle(.secondary)
     }
     SpeechSettingsSection(service: model.speech)
@@ -222,7 +226,29 @@ struct SettingsForm: View {
         Text("Used while the bar listens.")
       }
     }
-    CaptureSettingsSection(capture: model.capture, providers: model.providers)
+    if model.capture.activeSessionID != nil {
+      CaptureSettingsSection(
+        capture: model.capture,
+        providers: model.providers,
+        activeSessionID: model.capture.activeSessionID,
+        candidateSessionApps: model.capture.candidateVisualSessionApps,
+        onGrantSession: { apps in
+          model.capture.grantConsentForActiveSession(
+            approvedApps: apps,
+            sessionID: model.capture.activeSessionID,
+            approveCurrentDisplay: {
+              if case .display = model.capture.policy.target { return true }
+              return false
+            }()
+          )
+        },
+        onRevokeSessionApp: { app in
+          _ = model.capture.revokeSessionApp(app, sessionID: model.capture.activeSessionID)
+        }
+      )
+    } else {
+      CaptureSettingsSection(capture: model.capture, providers: model.providers)
+    }
   }
 }
 

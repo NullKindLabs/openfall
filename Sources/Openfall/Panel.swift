@@ -99,9 +99,25 @@ struct Panel: View {
   }
 
   private func runAgent() {
-    guard !busy, !agentActive else { return }
+    guard !busy else { return }
+    let request = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+    if agentActive {
+      guard !request.isEmpty else { return }
+      cancelVoice()
+      switch agent.correct(request, source: .typed) {
+      case .accepted:
+        goal = ""
+        status = "Redirecting the running task with your instruction."
+      case .ignoredDuplicate:
+        status = "That instruction was already sent to the running task."
+      case .ignoredInactive:
+        status = "No task is running now."
+      case .rejected(let reason):
+        status = reason
+      }
+      return
+    }
     cancelVoice()
-    let request = goal
     reset()
     guard let selection = activeProviders.selectionSnapshot() else {
       showSettings = true
@@ -118,12 +134,22 @@ struct Panel: View {
     }
     status =
       startError
-      ?? "Reads the apps you name through \(selection.sourceLabel). Esc stops it at any time."
+      ?? "Task working with \(selection.sourceLabel). Type an instruction to redirect, or Stop on the card (Esc)."
     if agentActive { model?.record(request, .running, "", origin: origin) }
   }
 
   private var showsPreview: Bool {
-    !agentActive && action == nil && sequence == nil && context == nil
+    agentActive || (action == nil && sequence == nil && context == nil)
+  }
+
+  private var previewActionTitle: String {
+    if agentActive { return "Redirect" }
+    return needsAgent ? "Run" : "Preview"
+  }
+
+  private var previewActionHelp: String {
+    if agentActive { return "Send this instruction to redirect the running task" }
+    return needsAgent ? "Run this request with the agent" : "Preview next step"
   }
 
   private var header: some View {
@@ -311,7 +337,7 @@ struct Panel: View {
 
   private var previewButton: some View {
     Button {
-      if needsAgent {
+      if agentActive || needsAgent {
         runAgent()
       } else {
         cancelVoice()
@@ -319,21 +345,21 @@ struct Panel: View {
       }
     } label: {
       Label {
-        Text(needsAgent ? "Run" : "Preview").font(.system(size: 12.5, weight: .semibold))
+        Text(previewActionTitle).font(.system(size: 12.5, weight: .semibold))
       } icon: {
         Image(systemName: "arrow.right").font(.system(size: 10, weight: .bold))
       }
-      .accessibilityLabel(needsAgent ? "Run" : "Preview")
+      .accessibilityLabel(previewActionTitle)
     }
     .buttonStyle(.borderedProminent)
     .tint(Palette.accent)
     .controlSize(.regular)
     .buttonBorderShape(.roundedRectangle(radius: 8))
     .fixedSize()
-    .help(needsAgent ? "Run this request with the agent" : "Preview next step")
+    .help(previewActionHelp)
     .disabled(
       goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy
-        || goal.count > 1000 || sequence != nil)
+        || goal.count > 1000 || (!agentActive && sequence != nil))
     .testButton("Preview next step")
   }
 
@@ -1636,6 +1662,18 @@ struct Panel: View {
       receiveInput(transcript.text, id: id, isFinal: false)
       status = "Uncertain transcript · review the draft before running."
     }
+    voice.onReviewRequired = { [self] transcript, update, id in
+      guard voiceToken == token else { return }
+      guard !busy else {
+        cancelVoice()
+        return
+      }
+      voiceToken = nil
+      let reviewed = update.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      receiveInput(
+        reviewed.isEmpty ? transcript.text : reviewed, id: id, isFinal: false)
+      status = "Check what I heard before running."
+    }
     return { [self] text, id in
       guard voiceToken == token else { return }
       guard !busy else {
@@ -2110,7 +2148,7 @@ struct Panel: View {
   func stop() {
     if voiceToken != nil { cancelVoice() }
     if agentActive {
-      agent.loop.stop()
+      agent.stop("Stopped by user.")
       return
     }
     if batchRunning {

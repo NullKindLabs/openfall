@@ -1,6 +1,9 @@
 import AVFoundation
 import Foundation
 import Observation
+#if canImport(OpenfallCore)
+  import OpenfallCore
+#endif
 
 extension MicrophonePermissionState {
   static func from(_ status: AVAuthorizationStatus) -> MicrophonePermissionState {
@@ -60,9 +63,20 @@ final class VoiceSession {
   @ObservationIgnored var selectedModelID: String?
   @ObservationIgnored var language = "auto"
   private(set) var lastTranscript: SpeechTranscript?
+  /// Final bounded utterance summary with safety, correction, and dedup metadata.
+  private(set) var lastFinalOutcome: SpeechFinalOutcome?
   /// Called instead of `onFinal` when the transcript carries uncertainty flags, so callers never
   /// execute sensitive actions from unreviewed uncertain text.
   @ObservationIgnored var onUncertain: (@MainActor (SpeechTranscript, UUID) -> Void)?
+  /// Final outcome hook (safety classification, partial/final dedup metadata, display text).
+  @ObservationIgnored var onFinalOutcome: ((SpeechFinalOutcome) -> Void)?
+  /// Stable finalized clauses produced for the transcript. Check `isSafeToAct` and `safety`.
+  @ObservationIgnored var onStableClause: ((SpeechStableClause) -> Void)?
+  /// Optional explicit review hook for risky/incomplete/uncertain transcripts. When nil, uncertain
+  /// transcripts use `onUncertain` and risky/incomplete transcripts fall back to review-first text.
+  @ObservationIgnored var onReviewRequired: ((SpeechTranscript, SpeechFinalUpdate, UUID) -> Void)?
+  /// Tracker bounds and dedup policy for finalized transcripts.
+  @ObservationIgnored var incrementalConfig = SpeechIncrementalConfig()
 
   @ObservationIgnored private let speech: LocalSpeechService
   @ObservationIgnored private let injectedTranscriber: (any SpeechTranscribing)?
@@ -73,6 +87,7 @@ final class VoiceSession {
   @ObservationIgnored private var utteranceID = UUID()
   @ObservationIgnored private var finalHandler: (@MainActor (String, UUID) -> Void)?
   @ObservationIgnored private var ownedDirectory: URL?
+  @ObservationIgnored private var tracker = SpeechIncrementalTracker()
 
   private static let maxRecordingSeconds = 30
   private static let recordingFileName = "recording.wav"
@@ -106,6 +121,7 @@ final class VoiceSession {
     utteranceID = UUID()
     finalHandler = onFinal
     lastTranscript = nil
+    lastFinalOutcome = nil
     isActive = true
     isRecording = false
     phase = .checkingPermission
@@ -157,6 +173,7 @@ final class VoiceSession {
     recorder = nil
     finalHandler = nil
     lastTranscript = nil
+    lastFinalOutcome = nil
     isRecording = false
     isActive = false
     phase = .idle
@@ -172,6 +189,7 @@ final class VoiceSession {
       utteranceID = UUID()
       finalHandler = onFinal
       lastTranscript = nil
+      lastFinalOutcome = nil
       isActive = true
       isRecording = false
       // Caller owns `url`; `ownedDirectory` stays nil so supplied fixtures are never deleted.
@@ -294,16 +312,55 @@ final class VoiceSession {
       let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else {
         lastTranscript = nil
+        lastFinalOutcome = nil
         message = "No speech detected. Try again."
         return
       }
       lastTranscript = transcript
-      if transcript.isUncertain {
-        if let uncertainHandler {
+      tracker.config = incrementalConfig
+      let outcome = tracker.ingestFinal(
+        trimmed,
+        utteranceID: receivedID,
+        isUncertain: transcript.isUncertain,
+        modelID: transcript.modelID,
+        usedFallback: transcript.usedFallback,
+        elapsedMs: transcript.totalElapsedMs ?? transcript.workerElapsedMs ?? 0
+      )
+      lastFinalOutcome = outcome
+      onFinalOutcome?(outcome)
+      for clause in outcome.stableClauses {
+        onStableClause?(clause)
+      }
+
+      let safety = outcome.final?.safety ?? .safe
+      let needsReview: Bool
+      switch safety {
+      case .safe:
+        needsReview = transcript.isUncertain
+      case .uncertain, .risky, .incomplete, .nothing:
+        needsReview = true
+      }
+      if needsReview {
+        let reviewHandler = onReviewRequired
+        if let update = outcome.final, let reviewHandler, !transcript.isUncertain {
           message = "Check what I heard before running."
-          uncertainHandler(transcript, receivedID)
+          reviewHandler(transcript, update, receivedID)
           return
         }
+        if transcript.isUncertain || uncertainHandler != nil {
+          if let uncertainHandler {
+            message = "Check what I heard before running."
+            uncertainHandler(transcript, receivedID)
+            return
+          }
+          if transcript.isUncertain {
+            message = "Review the transcript before running."
+            handler?(trimmed, receivedID)
+            return
+          }
+        }
+        // Risky or incomplete final text never auto-runs without a review hook; keep the existing
+        // review-first fallback for callers that do not wire `onUncertain`/`onReviewRequired`.
         message = "Review the transcript before running."
         handler?(trimmed, receivedID)
         return
@@ -312,6 +369,7 @@ final class VoiceSession {
       handler?(trimmed, receivedID)
     case .failure(let error):
       lastTranscript = nil
+      lastFinalOutcome = nil
       message = Self.message(for: error)
     }
   }
@@ -327,6 +385,7 @@ final class VoiceSession {
     recorder = nil
     finalHandler = nil
     lastTranscript = nil
+    lastFinalOutcome = nil
     isRecording = false
     isActive = false
     phase = .idle

@@ -14,6 +14,10 @@ struct ChatGPTConnectionView: View {
         consentCard
       }
 
+      ForEach(providers.chatGPTKeychainNotices) { notice in
+        keychainRecoveryNotice(notice)
+      }
+
       if let status = providers.chatGPTStatus, !status.isEmpty {
         Text(status)
           .font(Look.ours(11.5))
@@ -76,8 +80,40 @@ struct ChatGPTConnectionView: View {
     .background(Look.fill, in: RoundedRectangle(cornerRadius: 8))
   }
 
+  private func keychainRecoveryNotice(
+    _ notice: ProviderController.KeychainRecoveryNotice
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(alignment: .top, spacing: 6) {
+        Image(systemName: "exclamationmark.triangle")
+          .font(Look.ours(11.5, .semibold))
+          .foregroundStyle(Look.amber)
+        VStack(alignment: .leading, spacing: 2) {
+          if let label = notice.accountLabel, !label.isEmpty {
+            Text(label)
+              .font(Look.ours(11.5, .semibold))
+              .foregroundStyle(Look.ink)
+          }
+          Text(notice.message)
+            .font(Look.ours(11.5))
+            .foregroundStyle(Look.ink)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      Button("Retry Keychain Access") {
+        providers.retryKeychainAccess(notice)
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+    }
+    .padding(9)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Look.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+  }
+
   private func connectedCard(_ profile: SIWCProfile) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
+    let hasKeychainIssue = providers.hasChatGPTKeychainIssue(for: profile.id)
+    return VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .top, spacing: 8) {
         Image(
           systemName: profile.canUsePlan
@@ -93,7 +129,9 @@ struct ChatGPTConnectionView: View {
           Text(
             [
               profile.accountRef.planLabel,
-              profile.isSignedIn ? "Tokens in Keychain" : "Registration saved",
+              hasKeychainIssue
+                ? (profile.isSignedIn ? "Keychain access needs attention" : "Keychain cleanup pending")
+                : (profile.isSignedIn ? "Tokens in Keychain" : "Registration saved"),
               profile.shortClientLabel,
             ].compactMap { $0 }.joined(separator: " · ")
           )

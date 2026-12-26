@@ -2,6 +2,17 @@ import Foundation
 import OpenfallCore
 import SwiftUI
 
+extension ProviderWaitStage {
+  /// Maps Agent 7's `AgentSessionPhase` to the pure provider wait stage used by UI copy.
+  init(sessionPhase: AgentSessionPhase) {
+    switch sessionPhase {
+    case .loadingCredentials: self = .loadingCredentials
+    case .awaitingProvider: self = .awaitingProvider
+    default: self = .unknown
+    }
+  }
+}
+
 /// Honest origin of current activity, distinguished both visually and for VoiceOver.
 /// Outcomes never fall back to `.idle` ("Local ready").
 enum ActivitySource: Equatable, Sendable {
@@ -24,10 +35,10 @@ enum ActivitySource: Equatable, Sendable {
     case .drafting: "Draft on this Mac · not sent yet"
     case .localCommand: "Local action · On this Mac"
     case .remoteRequest(let provider):
-      if let provider, !provider.isEmpty {
-        "Remote AI provider: \(provider)"
+      if let clean = TaskOrigin.cleanProviderName(provider) {
+        "Remote AI provider: \(clean)"
       } else {
-        "Remote request · AI provider"
+        "Working on request · provider not confirmed"
       }
     case .waitingForUser: "Waiting for you"
     case .completedUnknown: "Task finished"
@@ -44,7 +55,7 @@ enum ActivitySource: Equatable, Sendable {
     case .drafting: "Not sent"
     case .localCommand: "Local"
     case .remoteRequest(let provider):
-      if let provider, !provider.isEmpty { provider } else { "Remote AI" }
+      if let clean = TaskOrigin.cleanProviderName(provider) { clean } else { "Working" }
     case .waitingForUser: "Waiting"
     case .completedUnknown: "Done"
     case .cancelled: "Stopped"
@@ -56,7 +67,8 @@ enum ActivitySource: Equatable, Sendable {
   var displaysInBadge: Bool {
     switch self {
     case .idle, .completedUnknown, .cancelled, .failedUnknown: false
-    case .microphoneLive, .localProcessing, .drafting, .localCommand, .remoteRequest, .waitingForUser: true
+    case .remoteRequest(let provider): TaskOrigin.cleanProviderName(provider) != nil
+    case .microphoneLive, .localProcessing, .drafting, .localCommand, .waitingForUser: true
     }
   }
 
@@ -180,6 +192,9 @@ enum TaskPhase: Equatable, Sendable {
   case typing
   case transcribing
   case preparing(grace: Duration?, origin: TaskOrigin = .remoteProvider(nil))
+  case authorizing(origin: TaskOrigin = .remoteProvider(nil))
+  case awaitingProvider(origin: TaskOrigin = .remoteProvider(nil))
+  case paused(reason: String, waitingForUser: Bool)
   case acting(target: String?, detail: String, origin: TaskOrigin = .remoteProvider(nil))
   case needsApproval(ApprovalDetails)
   case needsInput(String)
@@ -195,6 +210,9 @@ enum TaskPhase: Equatable, Sendable {
     case .typing: "Drafting"
     case .transcribing: "Transcribing"
     case .preparing: "Preparing"
+    case .authorizing: "Authorizing"
+    case .awaitingProvider: "Waiting"
+    case .paused: "Paused"
     case .acting: "Working"
     case .needsApproval: "Needs approval"
     case .needsInput: "Needs input"
@@ -212,6 +230,9 @@ enum TaskPhase: Equatable, Sendable {
     case .typing: "text.cursor"
     case .transcribing: "waveform.and.magnifyingglass"
     case .preparing: "ellipsis"
+    case .authorizing: "key.fill"
+    case .awaitingProvider: "ellipsis"
+    case .paused: "pause.circle.fill"
     case .acting: "arrow.trianglehead.2.clockwise"
     case .needsApproval: "hand.raised.fill"
     case .needsInput: "questionmark.bubble.fill"
@@ -223,9 +244,10 @@ enum TaskPhase: Equatable, Sendable {
 
   var origin: TaskOrigin {
     switch self {
-    case .idle, .typing: .unknown
+    case .idle, .typing, .paused: .unknown
     case .startingMic, .listening, .transcribing: .localSpeech
     case .preparing(let grace, let origin): grace != nil ? .localCommand : origin
+    case .authorizing(let origin), .awaitingProvider(let origin): origin
     case .acting(_, _, let origin): origin
     case .needsApproval, .needsInput: .unknown
     case .completed(_, let origin): origin
@@ -243,6 +265,10 @@ enum TaskPhase: Equatable, Sendable {
     case .transcribing: .localProcessing
     case .preparing(let grace, let origin):
       grace != nil ? .localProcessing : Self.activitySource(for: origin, fallback: .remoteRequest(nil))
+    case .authorizing(let origin), .awaitingProvider(let origin):
+      Self.activitySource(for: origin, fallback: .remoteRequest(nil))
+    case .paused(_, let waitingForUser):
+      waitingForUser ? .waitingForUser : .localProcessing
     case .acting(_, _, let origin):
       Self.activitySource(for: origin, fallback: .remoteRequest(nil))
     case .needsApproval, .needsInput: .waitingForUser
@@ -261,14 +287,16 @@ enum TaskPhase: Equatable, Sendable {
 
   var isActive: Bool {
     switch self {
-    case .startingMic, .listening, .transcribing, .preparing, .acting, .needsApproval, .needsInput: true
+    case .startingMic, .listening, .transcribing, .preparing, .authorizing, .awaitingProvider,
+      .paused, .acting, .needsApproval, .needsInput:
+      true
     default: false
     }
   }
 
   var showsProgressLine: Bool {
     switch self {
-    case .transcribing, .preparing, .acting: true
+    case .transcribing, .preparing, .authorizing, .awaitingProvider, .acting: true
     default: false
     }
   }
@@ -288,19 +316,36 @@ enum TaskPhase: Equatable, Sendable {
     return .failed(safe.isEmpty ? "The task stopped with an error." : safe, origin: resolvedOrigin)
   }
 
-  @MainActor static func from(loop: AgentLoop, origin: TaskOrigin = .unknown) -> TaskPhase {
+  @MainActor static func from(
+    loop: AgentLoop,
+    origin: TaskOrigin = .unknown,
+    sessionSnapshot: AgentSessionSnapshot? = nil
+  ) -> TaskPhase {
+    let sessionPhase = sessionSnapshot?.phase ?? loop.sessionPhase
+    // A manual pause at a safe boundary wins over thinking/acting; leave prompt-driven pauses
+    // as needsApproval/needsInput so the pending decision stays visible.
+    if case .paused(let reason, let waiting) = sessionPhase, !waiting {
+      return .paused(reason: reason, waitingForUser: false)
+    }
     switch loop.state {
     case .idle:
       return .idle
     case .thinking:
-      return .preparing(grace: nil, origin: origin == .unknown ? .remoteProvider(nil) : origin)
+      switch sessionPhase {
+      case .loadingCredentials:
+        return .authorizing(origin: origin)
+      case .awaitingProvider:
+        return .awaitingProvider(origin: origin)
+      default:
+        return .preparing(grace: nil, origin: origin)
+      }
     case .acting:
       let last = loop.log.last?.text
       let target = inferTargetApp(from: loop.log)
       return .acting(
         target: target,
         detail: last ?? (target.map { "Reading \($0) controls" } ?? "Working"),
-        origin: origin == .unknown ? .remoteProvider(nil) : origin)
+        origin: origin)
     case .confirming(let step, let reason):
       return .needsApproval(ApprovalDetails.parse(step: step, reason: reason))
     case .asking(let question):
@@ -312,9 +357,29 @@ enum TaskPhase: Equatable, Sendable {
     }
   }
 
-  @MainActor static func from(bar: QuickBar, loop: AgentLoop?) -> TaskPhase {
+  /// Honest provider wait copy from Agent 7's observed session phase. Unknown phases stay neutral;
+  /// credentials loading is authorizing, not waiting for a provider response.
+  /// Pass the observable `AgentSessionSnapshot` from `onSessionChange` because
+  /// `AgentLoop.inferenceStage` is observation-ignored; `loop.sessionPhase` is the fallback.
+  @MainActor static func providerWait(
+    loop: AgentLoop,
+    sessionSnapshot: AgentSessionSnapshot? = nil,
+    origin: TaskOrigin = .unknown
+  ) -> ProviderWaitPresentation {
+    let sessionPhase = sessionSnapshot?.phase ?? loop.sessionPhase
+    return ProviderWaitPresentation.resolve(
+      stage: ProviderWaitStage(sessionPhase: sessionPhase),
+      origin: origin)
+  }
+
+  @MainActor static func from(
+    bar: QuickBar,
+    loop: AgentLoop?,
+    sessionSnapshot: AgentSessionSnapshot? = nil
+  ) -> TaskPhase {
     if let loop, loop.state != .idle {
-      return from(loop: loop, origin: bar.currentAgentOrigin)
+      return from(
+        loop: loop, origin: bar.currentAgentOrigin, sessionSnapshot: sessionSnapshot)
     }
     if bar.mic.isTranscribing {
       return .transcribing
@@ -331,14 +396,28 @@ enum TaskPhase: Equatable, Sendable {
     if !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       return .typing
     }
+    let cleanMessage = FailureDiagnostics.sanitize(bar.message, maxLength: 260)
+    let lowerMessage = cleanMessage.lowercased()
     if bar.message.hasPrefix("Opening") {
-      return .acting(target: nil, detail: bar.message, origin: .localCommand)
+      return .acting(target: nil, detail: cleanMessage, origin: .localCommand)
     }
-    if bar.message.hasPrefix("Done") {
-      return .completed(bar.message, origin: bar.lastLocalOutcomeOrigin)
+    let performanceOutcome = cleanMessage.isEmpty ? nil : bar.performance?.outcomeLabel
+    if lowerMessage.hasPrefix("cancelled") || lowerMessage.hasPrefix("canceled")
+      || performanceOutcome == "cancelled"
+    {
+      return .cancelled(cleanMessage.isEmpty ? "Stopped." : cleanMessage, origin: .localCommand)
     }
-    if bar.message.lowercased().hasPrefix("cancelled") || bar.message.lowercased().hasPrefix("canceled") {
-      return .cancelled(bar.message, origin: .localCommand)
+    if bar.messageNeedsAISettings || FailureDiagnostics.isFailureMessage(cleanMessage)
+      || performanceOutcome == "failed"
+    {
+      let reason = cleanMessage.isEmpty ? "The task stopped with an error." : cleanMessage
+      let origin: TaskOrigin = bar.messageNeedsAISettings ? .unknown : .localCommand
+      let classified = classifyStopped(reason, origin: origin)
+      if case .failed = classified { return classified }
+      return .failed(reason, origin: origin)
+    }
+    if cleanMessage.hasPrefix("Done") {
+      return .completed(cleanMessage, origin: bar.lastLocalOutcomeOrigin)
     }
     return .idle
   }
@@ -348,7 +427,8 @@ enum TaskPhase: Equatable, Sendable {
     case .unknown: fallback
     case .localCommand: .localCommand
     case .localSpeech: .localProcessing
-    case .remoteProvider(let name): .remoteRequest(name)
+    case .remoteProvider(let name):
+      .remoteRequest(TaskOrigin.cleanProviderName(name))
     }
   }
 
@@ -368,8 +448,10 @@ enum TaskPhase: Equatable, Sendable {
 
   func tintColor() -> Color {
     switch self {
-    case .idle, .typing, .cancelled: Look.quiet
-    case .startingMic, .listening, .transcribing, .preparing, .acting: Look.falls
+    case .idle, .typing, .cancelled, .paused: Look.quiet
+    case .startingMic, .listening, .transcribing, .preparing, .authorizing, .awaitingProvider,
+      .acting:
+      Look.falls
     case .needsApproval, .needsInput: Look.amber
     case .completed: Look.moss
     case .failed: Look.danger
@@ -381,12 +463,33 @@ enum TaskPhase: Equatable, Sendable {
 enum HistoryStatus: Equatable {
   case running, completed, cancelled, failed
 
-  static func from(outcome: AppModel.Activity.Outcome, result: String) -> HistoryStatus {
+  static func from(
+    outcome: AppModel.Activity.Outcome,
+    result: String,
+    performanceSummary: String? = nil
+  ) -> HistoryStatus {
     switch outcome {
-    case .running: .running
-    case .done: .completed
+    case .running:
+      return .running
+    case .failed:
+      return .failed
+    case .done:
+      // Local failures were recorded with `.done` by legacy callers; never label a
+      // `failed`/`cancelled` performance summary as Completed.
+      if let summary = performanceSummary {
+        let parts = summary.lowercased()
+          .split(separator: "·")
+          .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if parts.contains("failed") { return .failed }
+        if parts.contains("cancelled") { return .cancelled }
+      }
+      return .completed
     case .stopped:
-      if case .failed = TaskPhase.classifyStopped(result) { .failed } else { .cancelled }
+      if case .failed = TaskPhase.classifyStopped(result) {
+        return .failed
+      } else {
+        return .cancelled
+      }
     }
   }
 
