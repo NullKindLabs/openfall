@@ -52,8 +52,8 @@ import OpenfallCore
   @ObservationIgnored var onPartialDisplayCleared: ((UUID?) -> Void)?
   /// Off while only waiting for the name, where each phrase stands alone.
   @ObservationIgnored var joinsPhrases = false
-  /// The quiet that ends a phrase. Short when later words are added anyway, longer when each phrase
-  /// is acted on as it is.
+  /// Fast quiet threshold that ends a phrase (short stop commands end here). Ongoing speech holds
+  /// to `max(pause, naturalPause)` so a natural 350 ms pause does not fragment a spoken task.
   @ObservationIgnored var pause = 0.8 {
     didSet {
       segmenter.pause = pause
@@ -72,6 +72,16 @@ import OpenfallCore
   /// Enables bounded rolling partial audio snapshots while speech continues. Enabled by default
   /// here; `SpeechSegmenter` itself still defaults partials off for source compatibility.
   @ObservationIgnored var partialConfig = SpeechPartialConfig() {
+    didSet { reconfigureSegmenterTimings() }
+  }
+  /// Natural end-of-phrase hold for ongoing speech when `pause` is shorter (fast mode). Keeps
+  /// ordinary 350 ms pauses inside one spoken task; patient mode's longer `pause` still wins.
+  @ObservationIgnored var naturalPause = SpeechSegmenter.defaultNaturalPause {
+    didSet { reconfigureSegmenterTimings() }
+  }
+  /// Short utterances up to this duration still end at the fast `pause` threshold so commands
+  /// such as "stop" remain immediate; longer stop/close phrases are finalized via partial text.
+  @ObservationIgnored var fastStopMaxSpeechSeconds = SpeechSegmenter.defaultFastStopMaxSpeechSeconds {
     didSet { reconfigureSegmenterTimings() }
   }
   /// Output bounds and agreement thresholds for stable clause detection.
@@ -93,8 +103,8 @@ import OpenfallCore
     speech.isRefreshing
   }
 
-  @ObservationIgnored private var kept: [Float] = []
-  @ObservationIgnored private var keptText = ""
+  /// Bounded rolling audio and reconciled text for joined multi-phrase transcription.
+  @ObservationIgnored private var joinedAudio = SpeechJoinedAudioBuffer()
   /// Once a clause ran, never include its audio in another joined transcription.
   @ObservationIgnored var hasCommittedClause: (() -> Bool)?
   @ObservationIgnored private var waiting: [PendingPhrase] = []
@@ -150,7 +160,8 @@ import OpenfallCore
   func configurePauses(
     profile: SpeechPauseProfile? = nil,
     isPatient: Bool? = nil,
-    pause explicitPause: Double? = nil
+    pause explicitPause: Double? = nil,
+    naturalPause explicitNaturalPause: Double? = nil
   ) {
     if let profile { self.pauseProfile = profile }
     if let isPatient { self.isPatient = isPatient }
@@ -159,6 +170,7 @@ import OpenfallCore
     } else if profile != nil || isPatient != nil {
       self.pause = activePauseProfile.activePause(isPatient: self.isPatient)
     }
+    if let explicitNaturalPause { self.naturalPause = explicitNaturalPause }
     reconfigureSegmenterTimings()
   }
 
@@ -184,6 +196,7 @@ import OpenfallCore
     liveTracker = SpeechIncrementalTracker(config: incrementalConfig)
     liveUtteranceID = nil
     pendingPartial = nil
+    joinedAudio.reset()
     partialEpoch += 1
     clearPartialDisplay()
     Task {
@@ -242,11 +255,18 @@ import OpenfallCore
       let profile = activeIncrementalProfile
       config.clauseSilenceSeconds = min(2.0, max(config.clauseSilenceSeconds, profile.clausePause))
     }
-    return SpeechSegmenter(pause: pause, partialConfig: config)
+    return SpeechSegmenter(
+      pause: pause,
+      partialConfig: config,
+      naturalPause: naturalPause,
+      fastStopMaxSpeechSeconds: fastStopMaxSpeechSeconds
+    )
   }
 
   private func reconfigureSegmenterTimings() {
     segmenter.pause = pause
+    segmenter.naturalPause = naturalPause
+    segmenter.fastStopMaxSpeechSeconds = fastStopMaxSpeechSeconds
     var config = partialConfig
     if config.enabled {
       let profile = activeIncrementalProfile
@@ -349,7 +369,8 @@ import OpenfallCore
     for event in events {
       switch event {
       case .started:
-        handleSpeechStarted()
+        handleSpeechStarted(
+          utteranceID: segmenter.activeUtteranceID ?? segmenter.lastUtteranceID ?? UUID())
       case .partial(let audio):
         handlePartialAudio(audio)
       case .ended(let phrase):
@@ -362,11 +383,10 @@ import OpenfallCore
 
   // MARK: - Incremental Speech Handling
 
-  private func handleSpeechStarted() {
+  private func handleSpeechStarted(utteranceID: UUID) {
     clearPartialDisplay()
-    let provisional = UUID()
-    liveUtteranceID = provisional
-    liveTracker.beginUtterance(id: provisional)
+    liveUtteranceID = utteranceID
+    liveTracker.beginUtterance(id: utteranceID)
   }
 
   private func handlePartialAudio(_ audio: SpeechPartialAudio) {
@@ -472,6 +492,11 @@ import OpenfallCore
     )
     onPartialOutcome?(outcome)
     guard !outcome.ignoredStale else { return }
+    if segmenter.isSpeaking, !result.transcript.isUncertain,
+      SpeechSegmenter.isFastStopPhrase(result.transcript.text)
+    {
+      segmenter.requestEnd()
+    }
     if let display = outcome.display {
       partialDisplay = display
       onPartialDisplay?(display)
@@ -540,8 +565,7 @@ import OpenfallCore
 
   /// Forgets what was said, cancels any in-flight transcription worker, and starts a fresh turn.
   func forget() {
-    kept = []
-    keptText = ""
+    joinedAudio.reset()
     waiting = []
     generation += 1
     transcriptionToken = UUID()
@@ -586,12 +610,21 @@ import OpenfallCore
         !self.waiting.isEmpty
       {
         let turn = self.generation
-        let batch = self.waiting
-        self.waiting = []
-        let batchAudio = batch.flatMap(\.audio)
-        let audio = Array((self.kept + batchAudio).suffix(SpeechSegmenter.sampleRate * 60))
-        let lastPhrase = batch[batch.count - 1]
-        let keptTextBefore = self.keptText
+        // Process one phrase per utterance so its tracker snapshot matches its own text and
+        // queued phrases never merge into a false correction. Joined audio still accumulates
+        // across phrases through the bounded buffer below.
+        let phrase = self.waiting.removeFirst()
+        let useJoin = self.joinsPhrases
+        let priorKeptText: String
+        let audio: [Float]
+        if useJoin {
+          priorKeptText = self.joinedAudio.text
+          audio = self.joinedAudio.appendAudio(phrase.audio)
+        } else {
+          priorKeptText = ""
+          self.joinedAudio.reset()
+          audio = phrase.audio
+        }
         let outcome = await self.runTranscription(of: audio)
         guard self.session == id, self.transcriptionToken == token, !Task.isCancelled else {
           return
@@ -601,45 +634,57 @@ import OpenfallCore
         case .success(let transcript):
           let text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
           guard !text.isEmpty else {
-            self.clearPartialDisplay(utteranceID: lastPhrase.utteranceID)
+            self.clearPartialDisplay(utteranceID: phrase.utteranceID)
             self.onNothing?()
             continue
           }
-          let finalText = SpeechTranscriptReconciliation.trackerInput(
+          let reconciliation = SpeechTranscriptReconciliation.reconcileJoined(
             transcriptText: text,
-            previouslyKeptText: self.joinsPhrases ? keptTextBefore : ""
+            previouslyKeptText: useJoin ? priorKeptText : ""
           )
-          var tracker = lastPhrase.tracker
+          let finalText = reconciliation.trackerInput
+          let displayText = reconciliation.displayText
+          let committed = self.hasCommittedClause?() == true
+          if useJoin, self.joinsPhrases, !self.waiting.isEmpty, !committed {
+            // Another phrase of this joined request is already queued. Keep the reconciled
+            // full text and let the next combined decode emit one final outcome + onText pair,
+            // so a deferred final transcript never loses its pending dedup decision.
+            self.joinedAudio.record(reconciliation)
+            self.onTranscript?(transcript)
+            continue
+          }
+          var tracker = phrase.tracker
           let finalOutcome = tracker.ingestFinal(
             finalText,
-            utteranceID: lastPhrase.utteranceID,
+            utteranceID: phrase.utteranceID,
             isUncertain: transcript.isUncertain,
             modelID: transcript.modelID,
             usedFallback: transcript.usedFallback,
             elapsedMs: transcript.totalElapsedMs ?? transcript.workerElapsedMs ?? 0
           )
           self.liveTracker.absorbHistory(from: tracker)
-          let committed = self.hasCommittedClause?() == true
-          self.emitFinalOutcome(finalOutcome, utteranceID: lastPhrase.utteranceID)
-          self.kept = audio
-          self.keptText = text
+          self.emitFinalOutcome(finalOutcome, utteranceID: phrase.utteranceID)
+          if useJoin, !committed {
+            self.joinedAudio.record(reconciliation)
+          } else {
+            self.joinedAudio.reset()
+          }
           self.onTranscript?(transcript)
           // Consume the dedup decision before a queued phrase can replace it.
           if committed { self.onText?(finalText) }
-          else if self.waiting.isEmpty || !self.joinsPhrases { self.onText?(text) }
+          else if self.waiting.isEmpty || !self.joinsPhrases { self.onText?(displayText) }
           // The name may just have opened the bar; then this phrase is the start of a request.
           if committed || !self.joinsPhrases {
-            self.kept = []
-            self.keptText = ""
+            self.joinedAudio.reset()
           }
         case .noSpeech, .cancelled:
           if case .noSpeech = outcome {
-            self.clearPartialDisplay(utteranceID: lastPhrase.utteranceID)
+            self.clearPartialDisplay(utteranceID: phrase.utteranceID)
             self.onNothing?()
           }
         case .failure(let message):
           let safe = FailureDiagnostics.sanitize(message)
-          self.clearPartialDisplay(utteranceID: lastPhrase.utteranceID)
+          self.clearPartialDisplay(utteranceID: phrase.utteranceID)
           self.lastProblem = safe
           self.onProblem?(safe)
         }

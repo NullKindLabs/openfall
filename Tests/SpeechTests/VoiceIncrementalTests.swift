@@ -50,6 +50,10 @@ struct VoiceIncrementalTests {
     }
     testPauseProfiles()
     testSegmenterPartials()
+    testNaturalPauseContinuityAndFastStop()
+    testPatientPausePreserved()
+    testEarlyClauseAndFinalDedupAcrossNaturalPause()
+    testJoinedPhraseReconciliationAndBounds()
     testClassifier()
     testTrackerAgreementAndDedup()
     testTrackerBoundedAndContinuation()
@@ -225,6 +229,292 @@ struct VoiceIncrementalTests {
     // Reset clears state.
     clauseSegmenter.reset()
     check(!clauseSegmenter.isSpeaking && clauseSegmenter.activeUtteranceID == nil, "reset clears segmenter state")
+    check(clauseSegmenter.lastUtteranceID == nil, "reset clears last utterance ID")
+  }
+
+  // MARK: - Natural pause continuity, fast stop, patient mode
+
+  static func hasEnded(_ events: [SpeechSegmenter.Event]) -> Bool {
+    events.contains { if case .ended = $0 { true } else { false } }
+  }
+
+  static func partials(_ events: [SpeechSegmenter.Event]) -> [SpeechPartialAudio] {
+    events.compactMap { event in
+      if case .partial(let audio) = event { return audio }
+      return nil
+    }
+  }
+
+  static func testNaturalPauseContinuityAndFastStop() {
+    var ongoing = SpeechSegmenter(
+      pause: 0.35,
+      partialConfig: SpeechPartialConfig(
+        enabled: true,
+        intervalSeconds: 2.0,
+        minSpeechSeconds: 0.2,
+        maxWindowSeconds: 5.0,
+        clauseSilenceSeconds: 0.34,
+        minClauseTriggerIntervalSeconds: 0.15
+      )
+    )
+    var events = ongoing.process(tone(frames: 60))  // 1.2 s
+    let firstID = ongoing.activeUtteranceID
+    check(ongoing.isSpeaking && !hasEnded(events), "ongoing speech starts without ending")
+    events += ongoing.process(silence(frames: 18))  // 360 ms natural pause
+    check(ongoing.isSpeaking, "natural 350ms pause does not end ongoing speech")
+    check(!hasEnded(events), "natural 350ms pause emits no ended event")
+    let pausePartials = partials(events)
+    check(
+      pausePartials.contains {
+        $0.utteranceID == firstID && $0.trailingSilenceSeconds >= 0.34
+      },
+      "natural pause still provides early clause-settlement partial",
+      "trailing=\(pausePartials.map(\.trailingSilenceSeconds))"
+    )
+    events += ongoing.process(tone(frames: 30))
+    check(
+      ongoing.isSpeaking && ongoing.activeUtteranceID == firstID,
+      "speech resumes inside the same utterance")
+    events += ongoing.process(silence(frames: 40))
+    let endedPhrases = events.compactMap { event -> [Float]? in
+      if case .ended(let phrase) = event { return phrase }
+      return nil
+    }
+    check(endedPhrases.count == 1, "natural pause flow emits one complete phrase", "count=\(endedPhrases.count)")
+    if let phrase = endedPhrases.first {
+      let seconds = Double(phrase.count) / Double(SpeechSegmenter.sampleRate)
+      check(
+        seconds > 1.7,
+        "complete phrase keeps audio from both sides of pause",
+        "seconds=\(seconds)"
+      )
+    }
+    check(
+      !ongoing.isSpeaking && ongoing.activeUtteranceID == nil,
+      "ongoing phrase clears after ended"
+    )
+    check(ongoing.lastUtteranceID == firstID, "last utterance ID retained after ended")
+
+    // Short stop-like burst still ends at the fast configured 0.35 s pause.
+    var fastStop = SpeechSegmenter(pause: 0.35)
+    var fastEvents = fastStop.process(tone(frames: 10))
+    fastEvents += fastStop.process(silence(frames: 17))
+    check(!hasEnded(fastEvents), "fast stop has not ended before its fast pause")
+    fastEvents += fastStop.process(silence(frames: 1))
+    check(hasEnded(fastEvents), "short fast-stop utterance ends at configured 0.35s pause")
+
+    // Longer stop/close phrases can be ended on the next quiet frame once partial text names them.
+    var recognizedStop = SpeechSegmenter(pause: 0.35)
+    _ = recognizedStop.process(tone(frames: 40))
+    var recognizedEvents = recognizedStop.process(silence(frames: 18))
+    check(
+      recognizedStop.isSpeaking && !hasEnded(recognizedEvents),
+      "long stop phrase is held until stop text is recognized"
+    )
+    recognizedStop.requestEnd()
+    recognizedEvents += recognizedStop.process(silence(frames: 1))
+    check(hasEnded(recognizedEvents), "requestEnd finalizes recognized stop on next quiet frame")
+    check(recognizedStop.activeUtteranceID == nil, "requestEnd clears active utterance")
+
+    // requestEnd must never leak into the next utterance.
+    _ = recognizedStop.process(tone(frames: 40))
+    let nextPause = recognizedStop.process(silence(frames: 18))
+    check(
+      recognizedStop.isSpeaking && !hasEnded(nextPause),
+      "requestEnd does not leak into the next utterance"
+    )
+
+    check(SpeechSegmenter.isFastStopPhrase("Stop."), "stop phrase recognized")
+    check(SpeechSegmenter.isFastStopPhrase("Stop now."), "stop-now phrase recognized")
+    check(SpeechSegmenter.isFastStopPhrase("never mind"), "cancel phrase recognized")
+    check(SpeechSegmenter.isFastStopPhrase("Close the bar"), "close bar phrase recognized")
+    check(
+      !SpeechSegmenter.isFastStopPhrase("stop the music"),
+      "stop prefix with an object is not an immediate stop phrase"
+    )
+    check(!SpeechSegmenter.isFastStopPhrase("open Notes"), "benign command is not fast stop")
+  }
+
+  static func testPatientPausePreserved() {
+    var patient = SpeechSegmenter(pause: 0.8)
+    _ = patient.process(tone(frames: 50))
+    let before = patient.process(silence(frames: 36))  // 720 ms
+    check(
+      patient.isSpeaking && !hasEnded(before),
+      "patient pause holds through 720ms silence"
+    )
+    let after = patient.process(silence(frames: 4))
+    check(hasEnded(after), "patient pause ends at 0.8s silence")
+
+    var slow = SpeechSegmenter(pause: 0.9, naturalPause: 0.4)
+    _ = slow.process(tone(frames: 40))
+    let slower = slow.process(silence(frames: 44))  // 880 ms < 900 ms
+    check(
+      slow.isSpeaking && !hasEnded(slower),
+      "naturalPause never shortens a longer configured pause"
+    )
+
+    var customHold = SpeechSegmenter(pause: 0.35, naturalPause: 0.5)
+    _ = customHold.process(tone(frames: 40))
+    let held = customHold.process(silence(frames: 18))
+    check(customHold.isSpeaking && !hasEnded(held), "naturalPause controls ongoing hold")
+    let released = customHold.process(silence(frames: 7))  // 25 frames = 0.5 s
+    check(hasEnded(released), "ongoing speech ends at configured naturalPause")
+  }
+
+  static func testEarlyClauseAndFinalDedupAcrossNaturalPause() {
+    let profile = SpeechPauseProfile.balanced.fittedForPhraseEnd(0.35)
+    var segmenter = SpeechSegmenter(
+      pause: 0.35,
+      partialConfig: SpeechPartialConfig(
+        enabled: true,
+        intervalSeconds: 0.2,
+        minSpeechSeconds: 0.2,
+        maxWindowSeconds: 5.0,
+        clauseSilenceSeconds: profile.clausePause,
+        minClauseTriggerIntervalSeconds: 0.15
+      )
+    )
+    var events = segmenter.process(tone(frames: 60))
+    events += segmenter.process(silence(frames: 18))
+    check(segmenter.isSpeaking && !hasEnded(events), "early clause stays inside ongoing phrase")
+    let pausePartials = partials(events)
+    check(pausePartials.count >= 2, "natural pause yields multiple bounded partials")
+    check(
+      pausePartials.contains { $0.trailingSilenceSeconds >= profile.clausePause },
+      "clause partial reaches fitted clause pause",
+      "trailing=\(pausePartials.map(\.trailingSilenceSeconds))"
+    )
+    guard let utteranceID = pausePartials.first?.utteranceID else {
+      check(false, "partials carry utterance id")
+      return
+    }
+
+    var tracker = SpeechIncrementalTracker()
+    var stableClauses: [SpeechStableClause] = []
+    for partial in pausePartials {
+      let outcome = tracker.ingestPartial(
+        "Open Notes",
+        utteranceID: utteranceID,
+        revision: partial.revision,
+        isBoundedWindow: partial.isBoundedWindow,
+        trailingSilenceSeconds: partial.trailingSilenceSeconds,
+        pauseProfile: profile
+      )
+      stableClauses.append(contentsOf: outcome.stableClauses)
+    }
+    check(stableClauses.count == 1, "early safe clause stabilizes during natural pause")
+    guard let earlyClause = stableClauses.first else { return }
+    check(earlyClause.text == "Open Notes", "early safe clause text")
+    check(earlyClause.isSafeToAct && earlyClause.safety == .safe, "early clause remains safe to act")
+    check(!earlyClause.isFinal, "early clause is not final")
+    check(earlyClause.agreementCount >= 2, "early clause records agreement")
+
+    // The phrase continues after the natural pause, then ends with an extension.
+    events += segmenter.process(tone(frames: 30))
+    events += segmenter.process(silence(frames: 40))
+    check(hasEnded(events), "extended ongoing phrase ends once silence passes natural hold")
+
+    let final = tracker.ingestFinal(
+      "Open Notes and open Safari",
+      utteranceID: utteranceID,
+      timestampSeconds: 1_000
+    )
+    check(final.final?.duplicateSuppressed == false, "extended final is not a duplicate")
+    check(
+      final.final?.emittedClauseIDs.contains(earlyClause.id) == true,
+      "final references already-emitted stable clause id"
+    )
+    check(
+      !final.stableClauses.contains { $0.text == "Open Notes" },
+      "final does not repeat the early stable clause"
+    )
+    check(
+      final.stableClauses.map(\.text) == ["and open Safari"],
+      "final emits only the uncommitted tail",
+      "clauses=\(final.stableClauses.map(\.text))"
+    )
+    check(final.stableClauses.first?.isFinal == true, "final tail clause is marked final")
+  }
+
+  // MARK: - Joined phrase reconciliation and bounded audio
+
+  static func testJoinedPhraseReconciliationAndBounds() {
+    let prefix = SpeechTranscriptReconciliation.reconcileJoined(
+      transcriptText: "Open Brave and open Notes",
+      previouslyKeptText: "Open Brave"
+    )
+    check(prefix.trackerInput == "and open Notes", "joined transcript strips kept prefix for tracker")
+    check(prefix.displayText == "Open Brave and open Notes", "joined display keeps full request")
+    check(prefix.keptText == "Open Brave and open Notes", "joined kept text records full request")
+
+    let verbatim = SpeechTranscriptReconciliation.reconcileJoined(
+      transcriptText: "Open Notes",
+      previouslyKeptText: "Open Notes"
+    )
+    check(
+      verbatim.trackerInput == "Open Notes",
+      "verbatim joined repeat reaches tracker for duplicate suppression"
+    )
+    check(verbatim.displayText == "Open Notes", "verbatim joined repeat keeps display stable")
+
+    let overlap = SpeechTranscriptReconciliation.reconcileJoined(
+      transcriptText: "open Notes and play music",
+      previouslyKeptText: "Open Brave then open Notes"
+    )
+    check(
+      overlap.trackerInput == "and play music",
+      "truncated joined audio realigns on suffix overlap",
+      "input=\(overlap.trackerInput)"
+    )
+    check(
+      overlap.displayText == "Open Brave then open Notes and play music",
+      "truncated joined audio reconstructs full request without loss or repetition",
+      "display=\(overlap.displayText)"
+    )
+
+    let rewrite = SpeechTranscriptReconciliation.reconcileJoined(
+      transcriptText: "Open Safari",
+      previouslyKeptText: "Open Notes"
+    )
+    check(rewrite.trackerInput == "Open Safari", "unmatched rewrite reaches tracker in full")
+    check(rewrite.displayText == "Open Safari", "unmatched rewrite replaces display")
+    check(
+      SpeechTranscriptReconciliation.trackerInput(
+        transcriptText: "raw text", previouslyKeptText: "   "
+      ) == "raw text",
+      "empty kept prefix preserves raw tracker input"
+    )
+
+    var buffer = SpeechJoinedAudioBuffer(maxSamples: 8)
+    let firstAudio = buffer.appendAudio([Float](repeating: 1, count: 5))
+    check(firstAudio.count == 5 && !buffer.isTruncated, "joined buffer accepts bounded audio")
+    let secondAudio = buffer.appendAudio([Float](repeating: 2, count: 5))
+    check(secondAudio.count == 8 && buffer.isTruncated, "joined buffer caps at max samples")
+    check(
+      Array(secondAudio.suffix(5)) == [Float](repeating: 2, count: 5),
+      "joined buffer retains newest audio after trim"
+    )
+    let recorded = buffer.reconcile(transcriptText: "Open Notes")
+    buffer.record(recorded)
+    let followUp = buffer.reconcile(transcriptText: "Open Notes and play")
+    check(followUp.trackerInput == "and play", "joined buffer reconciles next phrase tail")
+    check(followUp.keptText == "Open Notes and play", "joined buffer keeps reconciled text")
+    buffer.reset()
+    check(
+      buffer.samples.isEmpty && buffer.text.isEmpty && !buffer.isTruncated,
+      "joined buffer reset clears audio, text, and truncation flag"
+    )
+
+    var oversized = SpeechJoinedAudioBuffer(maxSamples: 4)
+    let sliced = oversized.appendAudio([1, 2, 3, 4, 5, 6])
+    check(sliced == [3, 4, 5, 6], "oversized joined chunk keeps bounded suffix")
+    check(oversized.isTruncated, "oversized joined chunk marks truncation")
+
+    check(
+      SpeechJoinedAudioBuffer.defaultMaxSamples == SpeechSegmenter.sampleRate * 60,
+      "joined audio default bound is 60 seconds"
+    )
   }
 
   // MARK: - Safety classifier

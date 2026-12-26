@@ -111,7 +111,7 @@ public struct SpeechPartialConfig: Equatable, Sendable {
   public var maxWindowSeconds: Double
   /// Brief intra-utterance pause that triggers an early partial snapshot for fast clause detection.
   public var clauseSilenceSeconds: Double
-  /// Minimum spacing between two partial snapshots when triggered early by a brief pause.
+  /// Minimum spacing used by callers that rate-limit pause-triggered partial snapshots.
   public var minClauseTriggerIntervalSeconds: Double
 
   public init(
@@ -184,14 +184,33 @@ public struct SpeechSegmenter: Sendable {
   public static let frameDurationSeconds = 0.02
   static let runUp = 25  // 500 ms, so that the first word is whole
   static let longest = 1500  // 30 s
+  /// Silence used to end ongoing speech when `pause` is configured shorter for fast commands.
+  /// A natural 350 ms pause between words stays below this hold so one spoken task stays whole.
+  public static let defaultNaturalPause = 0.6
+  /// Short utterances up to this duration still end at the fast `pause` threshold, so brief
+  /// commands such as "stop" or "cancel" stay immediate.
+  public static let defaultFastStopMaxSpeechSeconds = 0.45
 
   /// The quiet that ends a phrase, in seconds. May change while someone speaks.
   public var pause: Double
   /// Optional rolling-partial configuration; disabled by default for backward compatibility.
   public var partialConfig: SpeechPartialConfig
+  /// Longer end-of-phrase silence for ongoing speech when `pause` is shorter. Patient mode
+  /// passes a longer `pause` directly, so it is never shortened by this value.
+  public var naturalPause: Double
+  /// Speech shorter than or equal to this duration ends at `pause` (fast stop/command path).
+  /// Longer ongoing speech uses `max(pause, naturalPause)` unless a fast stop is recognized
+  /// from a partial decode via `requestEnd()`.
+  public var fastStopMaxSpeechSeconds: Double
   static func quietFrames(forPause pause: Double) -> Int {
     let safe = pause.isFinite ? min(6.0, max(0.1, pause)) : 0.8
     return max(5, Int((safe / frameDurationSeconds).rounded()))
+  }
+  private static func safeNaturalPause(_ value: Double) -> Double {
+    SpeechPauseProfile.clamp(value, min: 0.15, max: 6.0, fallback: defaultNaturalPause)
+  }
+  private static func safeFastStopMaxSpeech(_ value: Double) -> Double {
+    SpeechPauseProfile.clamp(value, min: 0.1, max: 2.0, fallback: defaultFastStopMaxSpeechSeconds)
   }
   /// Trailing silence at the last quiet frame before a phrase ends.
   public static func lastClauseOpportunitySeconds(forPause pause: Double) -> Double {
@@ -206,18 +225,76 @@ public struct SpeechSegmenter: Sendable {
   private var quietRun = 0
   private var loudTotal = 0
   private var utteranceID: UUID?
+  private var lastStartedUtteranceID: UUID?
   private var partialRevision = 0
   private var samplesSinceLastPartial = 0
   private var clausePauseTriggered = false
+  private var finalOpportunityTriggered = false
+  private var endRequested = false
+  private var speakingFrames = 0
   public private(set) var isSpeaking = false
   /// The active utterance identifier while `isSpeaking` is true.
   public var activeUtteranceID: UUID? { utteranceID }
+  /// Most recently started utterance identifier, retained through `.ended`/`.dropped` so callers
+  /// processing a batch of events can still correlate `.started` with that utterance.
+  public var lastUtteranceID: UUID? { lastStartedUtteranceID }
   /// 0 to 1, for a level display.
   public private(set) var level: Float = 0
 
-  public init(pause: Double = 0.8, partialConfig: SpeechPartialConfig = .disabled) {
+  public init(
+    pause: Double = 0.8,
+    partialConfig: SpeechPartialConfig = .disabled,
+    naturalPause: Double = SpeechSegmenter.defaultNaturalPause,
+    fastStopMaxSpeechSeconds: Double = SpeechSegmenter.defaultFastStopMaxSpeechSeconds
+  ) {
     self.pause = pause
     self.partialConfig = partialConfig
+    self.naturalPause = naturalPause
+    self.fastStopMaxSpeechSeconds = fastStopMaxSpeechSeconds
+  }
+
+  /// Asks the current utterance to end on the next quiet frame. Used when a partial decode
+  /// recognizes a fast stop/close command while the utterance is long enough to be held open.
+  public mutating func requestEnd() {
+    guard isSpeaking else { return }
+    endRequested = true
+  }
+
+  /// True for short control phrases that must end promptly even when `pause` is fast.
+  public static func isFastStopPhrase(_ text: String) -> Bool {
+    let normalized = text.lowercased().replacingOccurrences(of: "’", with: "'")
+    var words = normalized.split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
+    while words.first == "please" { words.removeFirst() }
+    while words.last == "please" { words.removeLast() }
+    guard !words.isEmpty else { return false }
+    let stops: Set<String> = [
+      "stop", "stop windwake", "stop wind wake", "stop openfall", "stop open fall",
+      "windwake stop", "wind wake stop", "openfall stop", "open fall stop",
+      "cancel", "cancel that", "never mind", "nevermind", "forget it",
+      "close", "close it", "close bar", "dismiss", "that's all", "that is all",
+    ]
+    var variants = [words]
+    while let last = words.last, ["now", "it"].contains(last), words.count > 1 {
+      words.removeLast()
+      variants.append(words)
+    }
+    return variants.contains { variant in
+      let phrase = variant.joined(separator: " ")
+      return stops.contains(phrase) || SpokenRequest.isTakenBack(phrase)
+        || SpokenRequest.closesBar(phrase)
+    }
+  }
+
+  private var effectiveEndQuietFrames: Int {
+    let base = Self.quietFrames(forPause: pause)
+    let hold = Self.quietFrames(forPause: Self.safeNaturalPause(naturalPause))
+    guard hold > base else { return base }
+    let maxFastFrames = max(
+      1,
+      Int((Self.safeFastStopMaxSpeech(fastStopMaxSpeechSeconds) / Self.frameDurationSeconds).rounded())
+    )
+    let activeFrames = max(0, speakingFrames - quietRun)
+    return activeFrames <= maxFastFrames ? base : hold
   }
 
   public mutating func reset() {
@@ -229,9 +306,13 @@ public struct SpeechSegmenter: Sendable {
     quietRun = 0
     loudTotal = 0
     utteranceID = nil
+    lastStartedUtteranceID = nil
     partialRevision = 0
     samplesSinceLastPartial = 0
     clausePauseTriggered = false
+    finalOpportunityTriggered = false
+    endRequested = false
+    speakingFrames = 0
     isSpeaking = false
     level = 0
   }
@@ -265,26 +346,37 @@ public struct SpeechSegmenter: Sendable {
       loudRun = isLoud ? loudRun + 1 : max(0, loudRun - 1)
       guard loudRun >= 4 else { return [] }
       isSpeaking = true
-      utteranceID = UUID()
+      let startedID = UUID()
+      utteranceID = startedID
+      lastStartedUtteranceID = startedID
       partialRevision = 0
       samplesSinceLastPartial = 0
       clausePauseTriggered = false
+      finalOpportunityTriggered = false
+      endRequested = false
       speech = before.flatMap { $0 }
       before = []
       quietRun = 0
       loudTotal = loudRun
+      speakingFrames = loudRun
       return [.started]
     }
     speech += frame
+    speakingFrames += 1
     samplesSinceLastPartial += frame.count
     if isLoud { loudTotal += 1 }
     // Speech ends a little above where it began, or a loud room would never end it.
     let wasQuiet = loudness <= max(noise + 7, -53)
     quietRun = wasQuiet ? quietRun + 1 : 0
-    if !wasQuiet { clausePauseTriggered = false }
+    if !wasQuiet {
+      clausePauseTriggered = false
+      finalOpportunityTriggered = false
+      endRequested = false
+    }
 
     let isLong = speech.count >= Self.longest * Self.frame
-    let shouldEnd = quietRun >= quietFrames || isLong
+    let requestedStopEnd = endRequested && quietRun > 0
+    let shouldEnd = requestedStopEnd || quietRun >= effectiveEndQuietFrames || isLong
     if shouldEnd {
       let phrase = speech
       let wasSpeech = loudTotal >= 10
@@ -299,6 +391,9 @@ public struct SpeechSegmenter: Sendable {
       partialRevision = 0
       samplesSinceLastPartial = 0
       clausePauseTriggered = false
+      finalOpportunityTriggered = false
+      endRequested = false
+      speakingFrames = 0
       return [wasSpeech ? .ended(phrase) : .dropped]
     }
 
@@ -315,26 +410,24 @@ public struct SpeechSegmenter: Sendable {
     let minSpeechSamples = Int((partialConfig.minSpeechSeconds * Double(Self.sampleRate)).rounded())
     guard speech.count >= minSpeechSamples else { return nil }
     let intervalSamples = Int((partialConfig.intervalSeconds * Double(Self.sampleRate)).rounded())
-    let quietEndFrames = Self.quietFrames(forPause: pause)
+    let quietEndFrames = effectiveEndQuietFrames
     // A phrase ends before the next frame once quietRun reaches quietEndFrames. Clamp clause
     // silence to the frame just before that so a fast phrase end (.30/.35 s) still gets one
     // final clause-settlement partial instead of being preempted by the .38 s clause pause.
     let lastOpportunityFrame = max(1, quietEndFrames - 1)
     let configuredClauseFrames = max(5, Int((partialConfig.clauseSilenceSeconds / Self.frameDurationSeconds).rounded()))
     let clauseFrames = max(1, min(configuredClauseFrames, lastOpportunityFrame))
-    let minClauseSamples = Int(
-      (partialConfig.minClauseTriggerIntervalSeconds * Double(Self.sampleRate)).rounded()
-    )
-    let atFinalOpportunity = quietRun >= lastOpportunityFrame && !clausePauseTriggered
-    let crossedClauseSilence =
-      (quietRun >= clauseFrames || atFinalOpportunity) && !clausePauseTriggered
+    let atFinalOpportunity = quietRun >= lastOpportunityFrame && !finalOpportunityTriggered
+    let crossedClauseSilence = quietRun >= clauseFrames && !clausePauseTriggered
     let dueByCadence = samplesSinceLastPartial >= intervalSamples
-    let dueByClausePause =
-      crossedClauseSilence
-      && (samplesSinceLastPartial >= minClauseSamples || atFinalOpportunity)
+    // Always give the first frame of clause-level silence a settlement opportunity even if a
+    // cadence partial fired just before it; `clausePauseTriggered` prevents repeats until speech
+    // resumes, so early safe actions still settle at the clause pause, not only near phrase end.
+    let dueByClausePause = crossedClauseSilence || atFinalOpportunity
     guard dueByCadence || dueByClausePause else { return nil }
 
     if crossedClauseSilence { clausePauseTriggered = true }
+    if atFinalOpportunity { finalOpportunityTriggered = true }
     samplesSinceLastPartial = 0
     partialRevision += 1
     let maxWindowSamples = max(
@@ -1925,6 +2018,22 @@ public struct SpeechIncrementalTracker: Sendable {
 /// Pure reconciliation helpers for accumulated local speech transcripts.
 /// Used by `MicListener` so joined-phrase decoding and `onText` delivery never replay prefixes.
 public enum SpeechTranscriptReconciliation {
+  /// Result of reconciling a joined-phrase decode with the previously kept transcript.
+  public struct JoinedTranscript: Equatable, Sendable {
+    /// Full request text to display/retain (never a truncated replay of an already handled prefix).
+    public let displayText: String
+    /// Text for the current utterance's `SpeechIncrementalTracker` (the new tail when aligned).
+    public let trackerInput: String
+    /// Text to keep for the next joined re-transcription.
+    public let keptText: String
+
+    public init(displayText: String, trackerInput: String, keptText: String) {
+      self.displayText = displayText
+      self.trackerInput = trackerInput
+      self.keptText = keptText
+    }
+  }
+
   /// Returns the text after `prefix` when `transcript`'s normalized words begin with it.
   /// Returns nil when the normalized prefix does not match (for example an ASR rewrite).
   public static func tail(of transcript: String, after prefix: String) -> String? {
@@ -1937,14 +2046,64 @@ public enum SpeechTranscriptReconciliation {
     return dropLeadingWords(prefixWords.count, from: transcript)
   }
 
+  /// Reconciles a joined-phrase decode with previously kept text. Preserves a verbatim repeat
+  /// for final deduplication, and re-aligns a suffix-overlap decode when bounded joined audio has
+  /// dropped the oldest words so the full request is neither lost nor repeated.
+  public static func reconcileJoined(
+    transcriptText: String,
+    previouslyKeptText: String
+  ) -> JoinedTranscript {
+    let transcript = transcriptText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let previous = previouslyKeptText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !previous.isEmpty else {
+      return JoinedTranscript(displayText: transcript, trackerInput: transcript, keptText: transcript)
+    }
+    guard !transcript.isEmpty else {
+      return JoinedTranscript(displayText: previous, trackerInput: transcript, keptText: previous)
+    }
+    let previousWords = SpeechClauseSafetyClassifier.normalizedWords(previous)
+    let transcriptWords = SpeechClauseSafetyClassifier.normalizedWords(transcript)
+    guard !previousWords.isEmpty, !transcriptWords.isEmpty else {
+      return JoinedTranscript(displayText: transcript, trackerInput: transcript, keptText: transcript)
+    }
+    if transcriptWords.count >= previousWords.count,
+      Array(transcriptWords.prefix(previousWords.count)) == previousWords
+    {
+      let tail = dropLeadingWords(previousWords.count, from: transcript)
+      return JoinedTranscript(
+        displayText: transcript,
+        trackerInput: tail.isEmpty ? transcript : tail,
+        keptText: transcript
+      )
+    }
+    let minOverlap = min(2, previousWords.count)
+    let maxOverlap = min(previousWords.count, transcriptWords.count)
+    if maxOverlap >= minOverlap {
+      for overlap in stride(from: maxOverlap, through: minOverlap, by: -1) {
+        if Array(previousWords.suffix(overlap)) == Array(transcriptWords.prefix(overlap)) {
+          let tail = dropLeadingWords(overlap, from: transcript)
+          let remainder = dropTrailingWords(overlap, from: previous)
+          let display = remainder.isEmpty ? transcript : (remainder + " " + transcript)
+          return JoinedTranscript(
+            displayText: display,
+            trackerInput: tail.isEmpty ? transcript : tail,
+            keptText: display
+          )
+        }
+      }
+    }
+    return JoinedTranscript(displayText: transcript, trackerInput: transcript, keptText: transcript)
+  }
+
   /// Per-utterance tracker input when joined phrases re-transcribe the accumulated request.
   /// Falls back to the full transcript when the kept prefix changed or repeated verbatim.
   public static func trackerInput(transcriptText: String, previouslyKeptText: String) -> String {
-    guard !previouslyKeptText.isEmpty else { return transcriptText }
-    guard let tail = tail(of: transcriptText, after: previouslyKeptText) else {
+    guard !previouslyKeptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       return transcriptText
     }
-    return tail.isEmpty ? transcriptText : tail
+    return reconcileJoined(
+      transcriptText: transcriptText, previouslyKeptText: previouslyKeptText
+    ).trackerInput
   }
 
   private static func dropLeadingWords(_ count: Int, from text: String) -> String {
@@ -1968,5 +2127,82 @@ public enum SpeechTranscriptReconciliation {
       index = text.index(after: index)
     }
     return String(text[index...]).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// Drops the last `count` words while preserving the original casing/punctuation of the prefix.
+  private static func dropTrailingWords(_ count: Int, from text: String) -> String {
+    guard count > 0 else { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var wordStarts: [String.Index] = []
+    var index = text.startIndex
+    var inWord = false
+    while index < text.endIndex {
+      let ch = text[index]
+      let isWordChar = ch.isLetter || ch.isNumber || ch == "'" || ch == "’"
+      if isWordChar {
+        if !inWord {
+          inWord = true
+          wordStarts.append(index)
+        }
+      } else {
+        inWord = false
+      }
+      index = text.index(after: index)
+    }
+    guard count < wordStarts.count else { return "" }
+    let cut = wordStarts[wordStarts.count - count]
+    return String(text[..<cut]).trimmingCharacters(
+      in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;:"))
+    )
+  }
+}
+
+/// Bounded audio + text accumulator for joined multi-phrase transcription.
+public struct SpeechJoinedAudioBuffer: Sendable {
+  public static let defaultMaxSamples = SpeechSegmenter.sampleRate * 60
+  public let maxSamples: Int
+  public private(set) var samples: [Float] = []
+  public private(set) var text: String = ""
+  /// True once old audio was dropped to respect `maxSamples`.
+  public private(set) var isTruncated = false
+
+  public init(maxSamples: Int = SpeechJoinedAudioBuffer.defaultMaxSamples) {
+    self.maxSamples = max(1, maxSamples)
+  }
+
+  public var durationSeconds: Double {
+    Double(samples.count) / Double(SpeechSegmenter.sampleRate)
+  }
+
+  /// Appends audio while keeping the newest `maxSamples`; returns the bounded rolling buffer.
+  @discardableResult
+  public mutating func appendAudio(_ audio: [Float]) -> [Float] {
+    guard !audio.isEmpty else { return samples }
+    if audio.count >= maxSamples {
+      if audio.count > maxSamples || !samples.isEmpty { isTruncated = true }
+      samples = Array(audio.suffix(maxSamples))
+    } else if samples.count + audio.count > maxSamples {
+      let overflow = samples.count + audio.count - maxSamples
+      samples.removeFirst(overflow)
+      samples.append(contentsOf: audio)
+      isTruncated = true
+    } else {
+      samples.append(contentsOf: audio)
+    }
+    return samples
+  }
+
+  public func reconcile(transcriptText: String) -> SpeechTranscriptReconciliation.JoinedTranscript {
+    SpeechTranscriptReconciliation.reconcileJoined(
+      transcriptText: transcriptText, previouslyKeptText: text)
+  }
+
+  public mutating func record(_ transcript: SpeechTranscriptReconciliation.JoinedTranscript) {
+    text = transcript.keptText
+  }
+
+  public mutating func reset() {
+    samples = []
+    text = ""
+    isTruncated = false
   }
 }
