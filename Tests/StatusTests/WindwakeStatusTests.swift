@@ -204,7 +204,8 @@ do {
       messageNeedsAISettings: false
     )
   )
-  check(live.text == "Listening on this Mac. Speak or type, and say “close” when done.", "genuinely live ready mic shows honest Listening hint")
+  check(live.text == "Listening on this Mac. Speak or type.", "genuinely live ready mic shows honest Listening hint")
+  check(!containsIgnoringCase(live.text, "say “close”") && !containsIgnoringCase(live.text, "say \"close\""), "live listening hint has no persistent say-close prompt")
 }
 
 // 5. Typing works and overrides idle/unavailable hints cleanly; provider start blockers offer AI settings.
@@ -516,6 +517,312 @@ do {
     )
     check(resolved.text == stickyMessage, "ambient noise never hides sticky error: \(stickyMessage)")
     check(!containsIgnoringCase(resolved.text, "listening"), "sticky error never replaced by Listening: \(stickyMessage)")
+  }
+}
+
+
+// 10. v0.0.5 timing policy: fast mode minimizes avoidable waits; patient mode preserves longer waits.
+do {
+  check(
+    VoiceDispatchTiming.startDelayMs(routeDelayMs: 0, isComplete: true, isPatient: false) == 0,
+    "instant local route starts with no delay")
+  check(
+    VoiceDispatchTiming.startDelayMs(routeDelayMs: 650, isComplete: true, isPatient: false) == 650,
+    "fast complete route keeps its route-derived safety wait")
+  check(
+    VoiceDispatchTiming.startDelayMs(routeDelayMs: 0, isComplete: true, isPatient: true)
+      == VoiceDispatchTiming.patientCompleteDelayMs,
+    "patient mode preserves complete-request delay")
+  let fastUnfinished = VoiceDispatchTiming.startDelayMs(
+    routeDelayMs: 0, isComplete: false, isPatient: false)
+  let patientUnfinished = VoiceDispatchTiming.startDelayMs(
+    routeDelayMs: 0, isComplete: false, isPatient: true)
+  check(fastUnfinished > 0 && fastUnfinished < patientUnfinished, "fast unfinished wait is shorter than patient")
+  check(patientUnfinished == VoiceDispatchTiming.patientUnfinishedDelayMs, "patient unfinished wait preserved")
+  check(
+    VoiceDispatchTiming.micPauseSeconds(isPatient: true, isAnswering: true, isBusy: true, isListening: true)
+      == VoiceDispatchTiming.patientMicPauseSeconds,
+    "patient mode preserves its longer microphone pause")
+  check(
+    VoiceDispatchTiming.micPauseSeconds(isPatient: false, isAnswering: false, isBusy: true, isListening: true)
+      < 0.5,
+    "fast busy microphone pause is minimized")
+  check(
+    VoiceDispatchTiming.micPauseSeconds(isPatient: false, isAnswering: true, isBusy: true, isListening: true)
+      < 0.8,
+    "fast answering microphone pause is minimized")
+  check(
+    VoiceDispatchTiming.micPauseSeconds(isPatient: false, isAnswering: false, isBusy: false, isListening: true)
+      <= 0.35,
+    "fast listening microphone pause is minimized")
+}
+
+// 11. v0.0.5 contextual hints: listening, acting, redirecting, queued, confirmations, patient mode.
+do {
+  let ready = SpeechStatusSummary.from(
+    readiness: .ready(installedCount: 1, activeModelID: "whisper-small-q5_1", modelDisplayName: "Whisper Small"),
+    isRefreshing: false,
+    micStatus: .authorized)
+  func hint(
+    message: String = "",
+    isStarting: Bool = false,
+    isTranscribing: Bool = false,
+    isSpeaking: Bool = false,
+    isActivelyListening: Bool = false,
+    isStartingAudio: Bool = false,
+    hasText: Bool = false,
+    taskKind: TaskBannerKind = .none,
+    isPatient: Bool = false,
+    startDelayMs: Int? = nil,
+    canSteer: Bool = false,
+    isRedirecting: Bool = false,
+    pendingBusyCount: Int = 0
+  ) -> String {
+    QuickBarHintResolver.resolve(
+      QuickBarHintInput(
+        message: message,
+        isStarting: isStarting,
+        isTranscribing: isTranscribing,
+        isSpeaking: isSpeaking,
+        isActivelyListening: isActivelyListening,
+        isStartingAudio: isStartingAudio,
+        hasText: hasText,
+        taskKind: taskKind,
+        speechSummary: ready,
+        micStatus: .authorized,
+        voiceUnavailableNotice: false,
+        messageNeedsAISettings: false,
+        isPatient: isPatient,
+        startDelayMs: startDelayMs,
+        canSteer: canSteer,
+        isRedirecting: isRedirecting,
+        pendingBusyCount: pendingBusyCount
+      )
+    ).text
+  }
+  check(hint(taskKind: .confirming).contains("Allow once"), "confirmation hint points to explicit approval")
+  check(hint(taskKind: .confirming).contains("cannot approve"), "confirmation hint blocks typed/spoken approval")
+  check(hint(isActivelyListening: true, taskKind: .asking).contains("Say or type"), "asking with live mic allows spoken answer")
+  check(hint(isActivelyListening: false, taskKind: .asking).contains("Type your answer"), "asking without live mic keeps typed answer")
+  check(hint(taskKind: .asking).contains("above") && !containsIgnoringCase(hint(taskKind: .asking), "listening"), "asking hint never claims listening")
+
+  check(hint(taskKind: .working, canSteer: true).contains("redirect"), "working task advertises live redirect")
+  check(hint(taskKind: .working, canSteer: true).contains("Stop"), "working task advertises Stop")
+  check(hint(taskKind: .working, canSteer: false).contains("queued"), "working task without steering explains queueing")
+  check(hint(taskKind: .working, isRedirecting: true).contains("Redirecting"), "redirecting state is explicit")
+  check(hint(taskKind: .working, canSteer: true, pendingBusyCount: 2).contains("2 instructions queued"), "queued count is explicit")
+
+  let patient = hint(
+    isStarting: true, isPatient: true, startDelayMs: VoiceDispatchTiming.patientCompleteDelayMs)
+  check(patient.contains("Patient mode"), "patient countdown is labeled")
+  check(patient.contains("Run now"), "countdown offers Run now")
+  let fast = hint(isStarting: true, isPatient: false, startDelayMs: 450)
+  check(fast.contains("Starting in"), "fast countdown reports measured delay")
+  let immediate = hint(isStarting: true, isPatient: false, startDelayMs: 0)
+  check(immediate.contains("Starting now"), "zero-delay countdown says starting now")
+
+  check(hint(message: "Saved while task runs: “open Notes”", taskKind: .working).contains("Saved while task runs"), "queue notice is not hidden")
+  check(hint(message: "Redirecting: “open Notes”", isSpeaking: true, taskKind: .working).contains("Redirecting"), "redirect message survives ambient speech")
+  check(hint(hasText: true).contains("Press Return"), "typed draft remains runnable")
+  check(hint(isTranscribing: true).contains("Transcribing locally"), "transcription status stays local")
+  check(!containsIgnoringCase(hint(isActivelyListening: true), "say “close”"), "live listening hint never asks user to say close")
+  check(!containsIgnoringCase(hint(taskKind: .working, canSteer: true), "say “stop”"), "working hint never asks user to say stop instead of Stop control")
+}
+
+// 12. v0.0.5 busy instruction router: no silent drops and no typed/spoken approval bypass.
+do {
+  check(
+    BusyInstructionRouter.route("   ", source: .typed, isConfirming: false, canSteer: false, currentQueueCount: 0)
+      == .ignoredEmpty,
+    "empty busy instruction is ignored explicitly")
+  for phrase in ["Stop", "stop now!", "Never mind", "cancel that", "Stop Windwake"] {
+    check(
+      BusyInstructionRouter.route(phrase, source: .voice, isConfirming: false, canSteer: true, currentQueueCount: 0)
+        == .stopRequested,
+      "busy stop phrase stops task: \(phrase)")
+  }
+  for phrase in ["yes", "Yes, please.", "allow once", "Approve", "run remaining steps", "send it", "confirm", "go ahead"] {
+    let disposition = BusyInstructionRouter.route(
+      phrase, source: .typed, isConfirming: true, canSteer: false, currentQueueCount: 0)
+    if case .approvalBlocked(let reason) = disposition {
+      check(reason.contains("cannot approve"), "approval phrase blocked with explanation: \(phrase)")
+    } else {
+      check(false, "approval phrase must never approve: \(phrase)")
+    }
+  }
+  if case .queued(let item) = BusyInstructionRouter.route(
+    "open Notes instead", source: .typed, isConfirming: true, canSteer: false, currentQueueCount: 0)
+  {
+    check(item.status == .awaitingConfirmation, "non-approval typed while confirming is saved")
+    check(item.source == .typed, "saved instruction retains source")
+  } else {
+    check(false, "non-approval while confirming must be queued, never dropped")
+  }
+  if case .steered(let item) = BusyInstructionRouter.route(
+    "use the second one", source: .voice, isConfirming: false, canSteer: true, currentQueueCount: 0)
+  {
+    check(item.status == .sendingRedirect, "steerable instruction is marked redirecting")
+  } else {
+    check(false, "steerable busy instruction should steer")
+  }
+  if case .queued(let item) = BusyInstructionRouter.route(
+    "open Notes after this", source: .typed, isConfirming: false, canSteer: false, currentQueueCount: 1)
+  {
+    check(item.status == .queued, "non-steerable busy instruction is queued")
+    check(item.reason.contains("nothing is lost"), "queued item explains retention")
+  } else {
+    check(false, "non-steerable busy instruction must queue")
+  }
+  if case .queueFull(let reason) = BusyInstructionRouter.route(
+    "another", source: .typed, isConfirming: false, canSteer: false,
+    currentQueueCount: BusyInstructionRouter.maxQueued)
+  {
+    check(reason.contains("Queue full"), "queue full is explained, not silent")
+  } else {
+    check(false, "full queue should report queueFull")
+  }
+  check(BusyInstructionRouter.canonicalPhrase("  Please, Stop!  ") == "stop", "canonical phrase trims punctuation/please")
+  check(BusyInstructionRouter.isStopPhrase("STOP."), "stop phrase ignores case/punctuation")
+  check(BusyInstructionRouter.isApprovalPhrase("Approve and run once"), "approval phrase detects exact approval")
+  check(!BusyInstructionRouter.isApprovalPhrase("open the app"), "ordinary instruction is not approval")
+}
+
+// 13. v0.0.5 partial transcript state: display-only by default; only safe clauses allow execution.
+do {
+  let partial = PartialTranscriptState(text: "open No", isFinal: false, safety: .partialOnly)
+  check(partial.displayBadge == "Draft", "partial draft badge")
+  check(!partial.allowsExecution, "partial transcript never allows execution")
+  let safe = PartialTranscriptState(text: "open Notes", isFinal: false, safety: .safeClause)
+  check(safe.displayBadge == "Safe clause", "safe clause badge")
+  check(safe.allowsExecution, "safe clause is the only executable classification")
+  let final = PartialTranscriptState(text: "open Notes", isFinal: true, safety: .finalTranscript)
+  check(final.displayBadge == "Heard" && final.isFinal, "final transcript badge")
+  check(!final.allowsExecution, "final transcript executes only through final submit path")
+  let blocked = PartialTranscriptState(text: "yes", isFinal: false, safety: .blockedApproval)
+  check(blocked.displayBadge == "Blocked" && !blocked.allowsExecution, "approval phrase is visibly blocked")
+}
+
+// 14. v0.0.5 performance feedback: strictly measured values, no invented estimates.
+do {
+  check(PerformanceFeedback.formatDuration(ms: 0) == "0 ms", "duration formats milliseconds")
+  check(PerformanceFeedback.formatDuration(ms: 650) == "650 ms", "duration formats sub-second")
+  check(PerformanceFeedback.formatDuration(ms: 1300) == "1.3 s", "duration formats seconds")
+  check(PerformanceFeedback.formatDuration(ms: 42_000) == "42 s", "duration formats whole seconds")
+  check(PerformanceFeedback.formatDuration(ms: 125_000) == "2m 05s", "duration formats minutes")
+  check(PerformanceFeedback.formatSeconds(2.5) == "2.5 s", "duration formats measured seconds")
+
+  var perf = PerformanceFeedback(
+    routeLabel: "ChatGPT", isPatient: true, isActive: false, outcomeLabel: "done",
+    sttMs: 400, dispatchDelayMs: 1300, firstFeedbackMs: 900, elapsedMs: 3200,
+    modelWaitSeconds: 1.2, actionSeconds: 0.4, stepCount: 2, tokenCount: 57)
+  check(perf.waitLabel == "Patient wait 1.3 s", "patient wait label is measured")
+  check(perf.compactSummary == "ChatGPT · done · 3.2 s · 2 steps · 57 tok", "compact summary includes measured fields")
+  let detail = perf.detailLine
+  for token in ["STT 400 ms", "Patient wait 1.3 s", "First response 900 ms", "Model 1.2 s", "Mac 400 ms", "Total 3.2 s", "2 steps", "57 tokens"] {
+    check(detail.contains(token), "detail line includes \(token)")
+  }
+  perf.isPatient = false
+  perf.dispatchDelayMs = 0
+  check(perf.waitLabel == "Instant", "instant wait label")
+  perf.dispatchDelayMs = 450
+  check(perf.waitLabel == "Safety wait 450 ms", "fast safety wait label")
+  let empty = PerformanceFeedback(routeLabel: "Local")
+  check(empty.detailLine == "Local · No timing recorded yet.", "missing timing stays honest")
+  check(!empty.compactSummary.contains("%"), "performance never invents percentages")
+}
+
+// 15. v0.0.5 interaction presentation: clear contextual modes, typed input, confirmations, dismiss vs stop.
+do {
+  let confirming = InteractionPresentation.resolve(
+    InteractionInput(hasActiveTask: true, isConfirming: true, origin: .remoteProvider("ChatGPT")))
+  check(confirming.mode == .confirming, "confirming mode")
+  check(!confirming.allowsTypedInput, "confirming disables typed approval input")
+  check(confirming.stopLabel == "Stop task", "confirming offers Stop task")
+  check(confirming.dismissLabel == "Dismiss", "confirming offers Dismiss")
+  check(confirming.dismissHelp.contains("approval stays pending"), "dismiss leaves approval pending")
+  check(confirming.shortcutHint.contains("Esc stops task") && confirming.shortcutHint.contains("dismisses"), "confirming shortcut hint distinguishes Esc vs dismiss")
+
+  let visual = InteractionPresentation.resolve(
+    InteractionInput(hasActiveTask: true, isAsking: true, isVisualConsent: true, isActivelyListening: true))
+  check(visual.mode == .asking(canSpeakAnswer: false, isVisualConsent: true), "visual consent cannot be answered by voice")
+  check(visual.primaryStatus.contains("explicit button"), "visual consent requires explicit button")
+  check(!visual.allowsTypedInput, "asking hides main typed input because card owns answer")
+  let spokenAsk = InteractionPresentation.resolve(
+    InteractionInput(hasActiveTask: true, isAsking: true, isActivelyListening: true))
+  check(spokenAsk.mode == .asking(canSpeakAnswer: true, isVisualConsent: false), "live mic allows spoken answer")
+  check(spokenAsk.primaryStatus.contains("spoken or typed"), "spoken ask status is contextual")
+
+  let acting = InteractionPresentation.resolve(
+    InteractionInput(hasActiveTask: true, canSteer: true, origin: .remoteProvider("ChatGPT"), detail: "Reading Mail controls"))
+  check(acting.mode == .acting(origin: .remoteProvider("ChatGPT"), detail: "Reading Mail controls", canSteer: true), "acting mode carries detail/origin/steer")
+  check(acting.allowsTypedInput, "acting keeps typed input available")
+  check(acting.typedSubmitTitle == "Redirect", "acting with steering offers Redirect")
+  check(acting.stopLabel == "Stop task" && acting.dismissLabel == "Dismiss", "acting separates Stop task and Dismiss")
+  check(acting.dismissHelp.contains("task keeps running"), "dismiss explains task continues")
+  let queued = InteractionPresentation.resolve(
+    InteractionInput(hasActiveTask: true, canSteer: false, origin: .localCommand, detail: ""))
+  check(queued.typedSubmitTitle == "Queue", "acting without steering offers Queue")
+  check(queued.primaryStatus.contains("queue"), "queued status explains safe queueing")
+
+  let redirecting = InteractionPresentation.resolve(
+    InteractionInput(hasActiveTask: true, canSteer: true, activeRedirectText: "use the second account", origin: .remoteProvider("ChatGPT")))
+  check(redirecting.mode == .redirecting(instruction: "use the second account", origin: .remoteProvider("ChatGPT")), "redirecting mode carries instruction")
+  check(redirecting.primaryStatus.contains("Applying"), "redirecting status shows instruction preview")
+  check(redirecting.allowsTypedInput, "redirecting allows another instruction")
+
+  let busyQueued = InteractionPresentation.resolve(
+    InteractionInput(hasActiveTask: true, canSteer: false, pendingBusyCount: 3, origin: .remoteProvider("ChatGPT")))
+  check(busyQueued.mode == .busyQueued(count: 3, origin: .remoteProvider("ChatGPT")), "busy queued mode carries count")
+  check(busyQueued.primaryStatus.contains("3 instructions queued"), "busy queued count is visible")
+
+  let listening = InteractionPresentation.resolve(
+    InteractionInput(isActivelyListening: true, hasDraft: true))
+  check(listening.mode == .listening, "listening mode takes precedence over draft")
+  check(listening.allowsTypedInput, "listening keeps typed input available")
+  check(listening.stopLabel == "Stop listening", "listening stop silences microphone")
+  check(listening.dismissHelp.contains("stop listening"), "dismiss also stops foreground listening")
+  check(listening.typedSubmitTitle == "Run", "listening submit title")
+
+  let transcribing = InteractionPresentation.resolve(InteractionInput(isTranscribing: true))
+  check(transcribing.mode == .transcribing && transcribing.stopLabel == "Stop listening", "transcribing has stop listening")
+  check(transcribing.allowsTypedInput, "transcribing keeps typed input available")
+
+  let startingMic = InteractionPresentation.resolve(
+    InteractionInput(isStartingMicrophone: true, micPermission: .notDetermined))
+  check(startingMic.mode == .voiceStarting(waitingForPermission: true), "starting mic reports permission wait")
+  check(startingMic.primaryStatus.contains("permission"), "starting mic permission status")
+
+  let fastCountdown = InteractionPresentation.resolve(
+    InteractionInput(isStartingCountdown: true, startDelayMs: 450, isPatient: false, hasDraft: true))
+  check(fastCountdown.mode == .startingCountdown(delayMs: 450, isPatient: false), "fast countdown mode")
+  check(fastCountdown.typedSubmitTitle == "Run now", "countdown offers Run now")
+  check(fastCountdown.stopLabel == "Cancel start", "countdown stop cancels start")
+  let patientCountdown = InteractionPresentation.resolve(
+    InteractionInput(isStartingCountdown: true, startDelayMs: 1300, isPatient: true))
+  check(patientCountdown.badgeText == "Patient wait", "patient badge")
+  check(patientCountdown.primaryStatus.contains("Patient mode"), "patient status")
+
+  let drafting = InteractionPresentation.resolve(InteractionInput(hasDraft: true))
+  check(drafting.mode == .drafting, "drafting mode")
+  check(drafting.stopLabel == "Clear draft", "draft stop clears draft")
+  check(drafting.dismissLabel == "Dismiss", "draft dismiss hides overlay")
+
+  let failed = InteractionPresentation.resolve(
+    InteractionInput(failedCategory: .providerQuota))
+  check(failed.mode == .failed(.providerQuota) && failed.stopLabel == nil, "failed mode has no stop")
+  check(failed.primaryStatus == "AI plan limit or credits reached", "failed status uses honest category subtitle")
+  let cancelled = InteractionPresentation.resolve(InteractionInput(taskCancelled: true))
+  check(cancelled.mode == .cancelled && cancelled.stopLabel == nil, "cancelled mode has no stop")
+  let completed = InteractionPresentation.resolve(
+    InteractionInput(origin: .localCommand, taskCompleted: true))
+  check(completed.mode == .completed(origin: .localCommand) && completed.stopLabel == nil, "completed mode carries origin")
+  let idle = InteractionPresentation.resolve(InteractionInput())
+  check(idle.mode == .idle && idle.allowsTypedInput, "idle mode keeps typed input")
+  check(idle.stopLabel == nil && idle.dismissLabel == "Dismiss", "idle only offers dismiss")
+  for state in [confirming, visual, spokenAsk, acting, queued, redirecting, busyQueued, listening, transcribing, startingMic, fastCountdown, patientCountdown, drafting] {
+    if let stop = state.stopLabel {
+      check(stop != state.dismissLabel, "stop and dismiss labels are distinct: \(state.mode)")
+    }
   }
 }
 

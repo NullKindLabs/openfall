@@ -35,6 +35,29 @@ import SwiftUI
   @ObservationIgnored var startAgent: ((_ goal: String, _ front: String?) -> String?)?
   @ObservationIgnored var stopAgent: (() -> Void)?
   @ObservationIgnored var isAgentActive: (() -> Bool)?
+  /// Integration hook (v0.0.5 steering): accepts a live redirect instruction while a task runs.
+  /// Returns `nil` when accepted, or a user-facing error message if rejected (instruction stays queued).
+  @ObservationIgnored var steerAgent: ((_ instruction: String) -> String?)?
+  /// Preferred steering hook carrying the pending instruction ID and typed/voice source for
+  /// deduplication and complete-clause validation. Falls back to `steerAgent` when nil.
+  @ObservationIgnored var steerAgentWithSource:
+    ((_ instruction: String, _ id: UUID, _ source: PendingBusyInstruction.Source) -> String?)?
+  /// Optional override advertising live steering availability; defaults to a wired steering hook.
+  @ObservationIgnored var isSteeringSupported: (() -> Bool)?
+  /// Integration hook (v0.0.5 voice): optional handler for explicitly verified safe clauses.
+  /// Returns `true` when executed. Partial drafts never invoke this handler.
+  @ObservationIgnored var safeClauseHandler: ((_ text: String, _ id: UUID) -> Bool)?
+  /// Integration hook (v0.0.5 transport/cancellation): cancels in-flight remote requests on Stop.
+  /// Never called by `dismiss()`.
+  @ObservationIgnored var cancelInFlightRequests: ((_ reason: String) -> Void)?
+  /// Integration hook (v0.0.5 capture): halts active screen capture on Stop. Never called by `dismiss()`.
+  @ObservationIgnored var stopCapture: ((_ reason: String) -> Void)?
+  /// Integration hook (v0.0.5 voice): forwards measured speech-to-text duration in milliseconds.
+  @ObservationIgnored var onSpeechLatency: ((_ milliseconds: Int) -> Void)?
+  /// Receives measured lifecycle performance snapshots on completion/stop.
+  @ObservationIgnored var onPerformance: ((PerformanceFeedback) -> Void)?
+  /// Integration hook (v0.0.5 consent): optional concise summary of pending visual/permission consent.
+  @ObservationIgnored var pendingConsentSummary: () -> String? = { nil }
   /// The user's own sites, for requests such as "open my CI dashboard".
   @ObservationIgnored var sites: () -> SiteBook = { SiteBook() }
   /// A request that needed no task, and what came of it.
@@ -80,6 +103,30 @@ import SwiftUI
   @ObservationIgnored private let isCheck: Bool
   /// The last request that opened something by voice. "And …" right after it belongs to it.
   @ObservationIgnored private var opened: (request: String, at: ContinuousClock.Instant)?
+  /// True after the user dismissed the overlay while a task keeps running.
+  private(set) var isDismissedWhileActive = false
+  /// Interim transcript preview kept separate from committed typed text.
+  private(set) var partialTranscript: PartialTranscriptState?
+  /// Queued or failed-redirect instructions retained so busy submissions are never silently dropped.
+  private(set) var pendingBusyInstructions: [PendingBusyInstruction] = []
+  /// Active live redirect instruction sent via `steerAgent`.
+  private(set) var activeRedirect: PendingBusyInstruction?
+  /// Explicit feedback shown when an instruction is queued, blocked, or redirected.
+  private(set) var busyNotice = ""
+  /// Measured lifecycle performance for the current or most recent run.
+  private(set) var performance: PerformanceFeedback?
+  @ObservationIgnored private var runStartedAt: ContinuousClock.Instant?
+  @ObservationIgnored private var pendingSTTMs: Int?
+  @ObservationIgnored private var lastStartDelayMs: Int?
+  @ObservationIgnored private var redirectBaselineApplied: Int?
+  @ObservationIgnored private var stopHooksHandledByCaller = false
+  private enum FinalTextDecision {
+    case suppress
+    case replace(String)
+  }
+  @ObservationIgnored private var handledSafeClauseIDs: Set<UUID> = []
+  @ObservationIgnored private var activePartialUtteranceID: UUID?
+  @ObservationIgnored private var pendingFinalTextDecision: FinalTextDecision?
   /// Waiting for a spoken answer to the agent's question.
   var isAnswering: Bool {
     hasQuestion && isVoiceReady
@@ -175,6 +222,77 @@ import SwiftUI
     return agentOrigin()
   }
 
+  var isTaskActive: Bool {
+    isAgentActive?() == true || task?.state.isActive == true
+  }
+
+  var isConfirming: Bool {
+    if case .confirming = task?.state { return true }
+    return false
+  }
+
+  var isAsking: Bool {
+    if case .asking = task?.state { return true }
+    return false
+  }
+
+  var isVisualConsentPending: Bool {
+    task?.pendingVisualConsentID != nil
+  }
+
+  var canSteer: Bool {
+    guard steerAgent != nil || steerAgentWithSource != nil else { return false }
+    return (isSteeringSupported?() ?? true) && isTaskActive && !isConfirming && !isAsking
+  }
+
+  var interaction: InteractionPresentation {
+    let failedCategory: FailureCategory?
+    let taskCompleted: Bool
+    let taskCancelled: Bool
+    switch phase {
+    case .failed(let reason, let origin):
+      failedCategory = FailureDiagnostics.classify(reason: reason, origin: origin).category
+      taskCompleted = false
+      taskCancelled = false
+    case .completed:
+      failedCategory = nil
+      taskCompleted = true
+      taskCancelled = false
+    case .cancelled:
+      failedCategory = nil
+      taskCompleted = false
+      taskCancelled = true
+    default:
+      failedCategory = nil
+      taskCompleted = false
+      taskCancelled = false
+    }
+    return InteractionPresentation.resolve(
+      InteractionInput(
+        hasActiveTask: isTaskActive,
+        isConfirming: isConfirming,
+        isAsking: isAsking,
+        isVisualConsent: isVisualConsentPending,
+        isActivelyListening: isActivelyListening,
+        isStartingMicrophone: isStartingMicrophone,
+        micPermission: currentMicPermission,
+        isTranscribing: mic.isTranscribing,
+        isStartingCountdown: isStarting,
+        startDelayMs: lastStartDelayMs,
+        isPatient: isPatient,
+        hasDraft: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        canSteer: canSteer,
+        activeRedirectText: activeRedirect?.text,
+        pendingBusyCount: pendingBusyInstructions.count,
+        origin: currentAgentOrigin,
+        taskCompleted: taskCompleted,
+        taskCancelled: taskCancelled,
+        failedCategory: failedCategory,
+        detail: observationStatus
+      )
+    )
+  }
+
   /// Unified UI phase mapped from this bar and its attached `AgentLoop`.
   var phase: TaskPhase { TaskPhase.from(bar: self, loop: task) }
 
@@ -185,7 +303,20 @@ import SwiftUI
     usesHotKey = isCheck ? false : defaults.object(forKey: "quickBarHotKey") as? Bool ?? true
     listensForName = isCheck ? false : defaults.bool(forKey: "listenForName")
     isPatient = isCheck ? false : defaults.bool(forKey: "waitsLonger")
-    mic.onText = { [weak self] in self?.heard($0) }
+    mic.onText = { [weak self] in self?.handleFinalTranscript($0) }
+    mic.onPartialOutcome = { [weak self] outcome in self?.applyPartialOutcome(outcome) }
+    mic.onFinalOutcome = { [weak self] outcome in
+      self?.applyFinalOutcome(outcome)
+      // Final clauses are display-only (`.finalTranscript`); never execute them here.
+      self?.applyStableClauses(outcome.stableClauses)
+    }
+    mic.onPartialDisplayCleared = { [weak self] _ in self?.clearPartialTranscript() }
+    mic.onTranscript = { [weak self] transcript in
+      guard let ms = transcript.totalElapsedMs ?? transcript.workerElapsedMs, ms > 0,
+        ms <= UInt64(Int.max)
+      else { return }
+      self?.recordSpeechLatency(milliseconds: Int(ms))
+    }
     mic.onNothing = { [weak self] in self?.heardNothing() }
     mic.onProblem = { [weak self] in
       guard let self else { return }
@@ -248,20 +379,24 @@ import SwiftUI
   @ObservationIgnored var isHomeShown = false
 
   func toggle() {
-    if isOpen { return close() }
+    if isOpen { return dismiss() }
     open(docked: isHomeShown && NSApp.isActive && AppDelegate.window?.isKeyWindow == true)
   }
 
   /// `docked` uses the main window instead of the floating bar, for as long as it is in front.
   func open(docked: Bool = false, listens: Bool = true) {
     guard !isOpen else { return }
+    let busy = isTaskActive
     isOpen = true
     isDocked = docked
+    isDismissedWhileActive = false
     text = ""
-    message = ""
+    message = busy ? workingMessage : ""
     voiceUnavailableNotice = false
     lastUnavailableMessage = ""
     messageNeedsAISettings = false
+    partialTranscript = nil
+    if !busy { busyNotice = "" }
     wasSpoken = false
     wantsVoice = listens && isVoiceReady
     onOpen?()
@@ -271,26 +406,95 @@ import SwiftUI
     } else {
       show()
     }
-    if isAgentActive?() == true { message = Self.working }
     if listens, isVoiceReady { listen() }
   }
 
-  /// Ends listening too. A running task goes on, and stays in sight with its Stop and its questions.
-  func close() {
+  /// Hides the overlay and stops foreground listening WITHOUT stopping an active task
+  /// or discarding queued instructions.
+  func dismiss() {
     pauseStart()
     isListening = false
     isOpen = false
     isDocked = false
+    isDismissedWhileActive = isTaskActive
+    partialTranscript = nil
+    mic.forget()
+    updateMic()
+    if !isTaskActive {
+      message = ""
+      text = ""
+      voiceUnavailableNotice = false
+      lastUnavailableMessage = ""
+      messageNeedsAISettings = false
+      opened = nil
+    }
+    hidePanel()
+  }
+
+  /// Explicitly stops the active task and wired cancellation/capture hooks.
+  /// Never hides the bar if it is currently open so the cancelled outcome stays visible.
+  func stopActiveTask(reason: String = "Stopped by user.") {
+    pauseStart()
+    isDismissedWhileActive = false
+    activeRedirect = nil
+    redirectBaselineApplied = nil
+    partialTranscript = nil
+    stopHooksHandledByCaller = true
+    defer { stopHooksHandledByCaller = false }
+    if let task, task.state.isActive {
+      task.stop(reason)
+    } else if isAgentActive?() == true {
+      stopAgent?()
+    }
+    cancelInFlightRequests?(reason)
+    stopCapture?(reason)
+    finalizePerformance(outcomeLabel: "cancelled", active: false)
+  }
+
+  /// Stops active listening, countdown, or clears draft text without dismissing the overlay.
+  func stopListeningOrDraft() {
+    if isStarting {
+      drop("Start cancelled. Type or speak a request.")
+      return
+    }
+    if isActivelyListening || isStartingMicrophone || mic.isTranscribing {
+      silence()
+      partialTranscript = nil
+      message = "Stopped listening. Typing still works."
+      return
+    }
+    if !text.isEmpty {
+      drop("Draft cleared.")
+    }
+  }
+
+  /// Ends listening too. When a task is running, dismisses the overlay while letting it continue.
+  func close() {
+    if isTaskActive {
+      dismiss()
+      return
+    }
+    pauseStart()
+    isListening = false
+    isOpen = false
+    isDocked = false
+    isDismissedWhileActive = false
     message = ""
     text = ""
     lastRequest = ""
+    partialTranscript = nil
+    busyNotice = ""
+    activeRedirect = nil
+    redirectBaselineApplied = nil
+    pendingBusyInstructions.removeAll()
+    performance = nil
+    runStartedAt = nil
     voiceUnavailableNotice = false
     lastUnavailableMessage = ""
     messageNeedsAISettings = false
     opened = nil
     mic.forget()
     updateMic()
-    if isAgentActive?() == true, task != nil { return show(takesKeyboard: false) }
     task?.clear()
     hidePanel()
   }
@@ -305,19 +509,21 @@ import SwiftUI
     old?.close()
   }
 
-  /// Esc stops a running task. Without one it drops the request, then closes the bar.
+  /// Esc stops a running task. Without one it cancels a countdown/draft, then dismisses the bar.
   func escape() {
-    if isAgentActive?() == true {
-      if let task { task.stop("Stopped with Esc.") } else { stopAgent?() }
+    if isTaskActive {
+      stopActiveTask(reason: "Stopped with Esc.")
       return
     }
-    guard isStarting || !text.isEmpty else { return close() }
+    guard isStarting || !text.isEmpty else { return dismiss() }
     drop("Cancelled. What next?")
   }
 
   private func drop(_ message: String) {
     pauseStart()
     text = ""
+    partialTranscript = nil
+    lastStartDelayMs = nil
     self.message = message
     listenAgain()
   }
@@ -334,8 +540,9 @@ import SwiftUI
   /// never out of sight. With nothing begun, the request just ends.
   func leaveWindow() {
     guard isDocked else { return }
-    isActivelyListening || isStartingMicrophone || !text.isEmpty || isAgentActive?() == true
-      ? undock() : close()
+    isActivelyListening || isStartingMicrophone || !text.isEmpty || isTaskActive
+      || !pendingBusyInstructions.isEmpty
+      ? undock() : dismiss()
   }
 
   func undock() {
@@ -356,7 +563,11 @@ import SwiftUI
     submit()
   }
 
-  private static let working = "Working… Say “stop” to stop it"
+  private var workingMessage: String {
+    canSteer
+      ? "Working… Type or speak to redirect, or Stop to halt."
+      : "Working… Stop halts it; new requests stay queued."
+  }
 
   // MARK: Place on screen
 
@@ -368,9 +579,13 @@ import SwiftUI
 
   /// Something runs or was found, so the bar shows that.
   var showsTask: Bool { task.map { $0.state != .idle } ?? false }
-  /// There is a line to type or speak into. While a task runs, there is nothing to add to it.
-  var takesRequest: Bool { isOpen && !(showsTask && task?.state.isActive == true) }
-  var width: CGFloat { takesRequest ? 548 : task?.state.isAtWork == true ? 430 : 492 }
+  /// Typed input stays available while a task works (for steering or queueing), except when `AgentCard`
+  /// already shows its own answer field.
+  var takesRequest: Bool { isOpen && !isAsking }
+  var width: CGFloat {
+    if takesRequest || isTaskActive || !pendingBusyInstructions.isEmpty { return 548 }
+    return task?.state.isAtWork == true ? 448 : 492
+  }
 
   private func show(takesKeyboard: Bool = true) {
     if let panel {
@@ -399,7 +614,7 @@ import SwiftUI
     panel.hasShadow = true
     panel.isMovableByWindowBackground = true
     panel.onCancel = { [weak self] in self?.escape() }
-    panel.onClose = { [weak self] in self?.close() }
+    panel.onClose = { [weak self] in self?.dismiss() }
     let host = NSHostingView(rootView: QuickBarView(bar: self))
     host.sizingOptions = []
     panel.contentView = host
@@ -490,10 +705,19 @@ import SwiftUI
       isListening = false
     }
     let needed = voiceReady && (listensForName || isListening)
-    // During a task every phrase stands alone, so that "stop" is heard after other talk.
-    let isBusy = isAgentActive?() == true
+    // During a task every phrase stands alone, so that "stop" or redirects stay distinct.
+    let isBusy = isTaskActive
     mic.joinsPhrases = isAnswering || (isListening && !isBusy)
-    mic.pause = isPatient || isAnswering ? 0.8 : isBusy ? 0.5 : isListening ? 0.35 : 0.8
+    mic.configurePauses(
+      profile: isPatient ? .patient : .balanced,
+      isPatient: isPatient,
+      pause: VoiceDispatchTiming.micPauseSeconds(
+        isPatient: isPatient,
+        isAnswering: isAnswering,
+        isBusy: isBusy,
+        isListening: isListening
+      )
+    )
     if needed, !mic.isOn, !isCheck { mic.start() }
     if !needed, mic.isOn { mic.stop() }
   }
@@ -547,19 +771,52 @@ import SwiftUI
     let hadQuestion = hasQuestion
     hasQuestion = false
     switch state {
-    case .idle: break
-    case .thinking, .acting: message = Self.working
-    case .confirming: message = "Needs your approval"
+    case .idle:
+      activeRedirect = nil
+      isDismissedWhileActive = false
+    case .thinking:
+      message = workingMessage
+    case .acting:
+      recordFirstFeedbackIfNeeded()
+      message = workingMessage
+    case .confirming:
+      recordFirstFeedbackIfNeeded()
+      message = "Needs your approval"
+      if isDismissedWhileActive {
+        isOpen = true
+        isDismissedWhileActive = false
+        show(takesKeyboard: false)
+      }
     case .asking(let question):
+      recordFirstFeedbackIfNeeded()
       hasQuestion = (task?.pendingVisualConsentID == nil)
       message = question
-    case .finished: message = "Done. What next?"
+      if isDismissedWhileActive {
+        isOpen = true
+        isDismissedWhileActive = false
+        show(takesKeyboard: false)
+      }
+    case .finished:
+      activeRedirect = nil
+      isDismissedWhileActive = false
+      finalizePerformance(outcomeLabel: "done", active: false)
+      message = "Done. What next?"
     case .stopped(let reason):
+      activeRedirect = nil
+      isDismissedWhileActive = false
       let safe = FailureDiagnostics.sanitize(reason, maxLength: 260)
       message = safe
-      if case .failed = TaskPhase.classifyStopped(safe, origin: currentAgentOrigin) {
+      let classified = TaskPhase.classifyStopped(safe, origin: currentAgentOrigin)
+      if case .failed = classified {
+        finalizePerformance(outcomeLabel: "failed", active: false)
         // Never keep claiming "Listening on this Mac" immediately under a failed task.
         endListening()
+      } else {
+        if !stopHooksHandledByCaller {
+          cancelInFlightRequests?(safe)
+          stopCapture?(safe)
+        }
+        finalizePerformance(outcomeLabel: "cancelled", active: false)
       }
     }
     // Words said for one thing never count for the next.
@@ -573,19 +830,180 @@ import SwiftUI
     if isActivelyListening, !isStarting { message = "Didn’t catch that. Still listening, say it again" }
   }
 
+  /// Displays interim speech separately from committed typed drafts.
+  /// Never executes commands unless `safety == .safeClause` and `safeClauseHandler` is wired.
+  func updatePartialTranscript(
+    _ raw: String,
+    id: UUID = UUID(),
+    safety: VoiceClauseSafety = .partialOnly
+  ) {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      clearPartialTranscript(id: id)
+      return
+    }
+    if isConfirming && BusyInstructionRouter.isApprovalPhrase(trimmed) {
+      partialTranscript = PartialTranscriptState(
+        id: id,
+        text: FailureDiagnostics.sanitize(trimmed, maxLength: 160),
+        isFinal: false,
+        safety: .blockedApproval
+      )
+      busyNotice = "Use Allow once or Don’t allow above. Voice cannot approve actions."
+      message = busyNotice
+      return
+    }
+    // Never overwrite a user's manually typed draft.
+    if !text.isEmpty && !wasSpoken { return }
+    let resolvedSafety = safety == .safeClause && (isConfirming || isAsking || safeClauseHandler == nil)
+      ? .partialOnly
+      : safety
+    partialTranscript = PartialTranscriptState(
+      id: id,
+      text: FailureDiagnostics.sanitize(trimmed, maxLength: 240),
+      isFinal: resolvedSafety == .finalTranscript,
+      safety: resolvedSafety
+    )
+    if resolvedSafety == .safeClause, let safeClauseHandler {
+      if safeClauseHandler(trimmed, id) {
+        handledSafeClauseIDs.insert(id)
+        message = "Running safe step…"
+      }
+    }
+  }
+
+  func clearPartialTranscript(id: UUID? = nil) {
+    guard let current = partialTranscript else { return }
+    if let id, current.id != id { return }
+    partialTranscript = nil
+  }
+
+  /// Displays a bounded live partial transcript from `SpeechIncrementalTracker` as display-only.
+  func applyPartialDisplay(_ display: SpeechPartialDisplay?) {
+    guard let display else {
+      clearPartialTranscript()
+      return
+    }
+    updatePartialTranscript(display.text, id: display.utteranceID, safety: .partialOnly)
+  }
+
+  /// Routes stabilized safe clauses through the optional handler; other clauses stay display-only.
+  func applyStableClauses(_ clauses: [SpeechStableClause]) {
+    for clause in clauses {
+      guard !clause.isRetracted, !clause.isCorrection else { continue }
+      guard !handledSafeClauseIDs.contains(clause.id) else { continue }
+      guard clause.isSafeToAct, case .safe = clause.safety else { continue }
+      let safety: VoiceClauseSafety = clause.isFinal ? .finalTranscript : .safeClause
+      updatePartialTranscript(clause.text, id: clause.id, safety: safety)
+    }
+  }
+
+  /// Applies one ordering-safe partial outcome from `SpeechIncrementalTracker`.
+  /// Provisional text is display-only; only explicitly safe, finalized stable clauses may execute.
+  func applyPartialOutcome(_ outcome: SpeechPartialOutcome) {
+    guard !outcome.ignoredStale else { return }
+    if let utteranceID = outcome.display?.utteranceID
+      ?? outcome.stableClauses.last?.utteranceID,
+      utteranceID != activePartialUtteranceID
+    {
+      activePartialUtteranceID = utteranceID
+      handledSafeClauseIDs.removeAll()
+      pendingFinalTextDecision = nil
+    }
+    if let display = outcome.display { applyPartialDisplay(display) }
+    applyStableClauses(outcome.stableClauses)
+  }
+
+  /// Clears provisional display after a finalized utterance and prepares safe-clause dedup for the
+  /// final transcript that `MicListener` emits immediately after this callback.
+  func applyFinalOutcome(_ outcome: SpeechFinalOutcome) {
+    clearPartialTranscript()
+    pendingFinalTextDecision = nil
+    let handledAny = !handledSafeClauseIDs.isEmpty
+    let handled = handledSafeClauseIDs
+    handledSafeClauseIDs.removeAll()
+    activePartialUtteranceID = nil
+    guard handledAny, let final = outcome.final else {
+      if handledAny, message == "Running safe step…" { message = workingMessage }
+      return
+    }
+    let covered = !final.emittedClauseIDs.isEmpty
+      && final.emittedClauseIDs.allSatisfy { handled.contains($0) }
+    if final.isRetracted || final.isCorrection || final.isUncertain || final.safety != .safe {
+      // The final pass revised, retracted, or questioned earlier clauses: submit the full final
+      // text through the normal final path, never silently dropping the correction.
+      pendingFinalTextDecision = .replace(final.text)
+      return
+    }
+    guard covered else {
+      // Some stable clauses were not handled (for example while approval/question blocks steering):
+      // keep the complete final transcript rather than losing unhandled words.
+      pendingFinalTextDecision = .replace(final.text)
+      return
+    }
+    let tail = final.uncommittedTail.trimmingCharacters(in: .whitespacesAndNewlines)
+    if final.duplicateSuppressed || tail.isEmpty {
+      pendingFinalTextDecision = .suppress
+    } else {
+      pendingFinalTextDecision = .replace(tail)
+    }
+  }
+
+  /// Receives only the finalized local speech transcript from `MicListener.onText`; `heard`
+  /// applies any safe-clause dedup decision prepared by `applyFinalOutcome`.
+  private func handleFinalTranscript(_ text: String) {
+    heard(text)
+  }
+
+  /// Records measured speech-to-text latency for the upcoming or active request.
+  func recordSpeechLatency(milliseconds: Int) {
+    let clamped = max(0, milliseconds)
+    pendingSTTMs = clamped
+    onSpeechLatency?(clamped)
+    if var perf = performance, perf.isActive {
+      perf.sttMs = clamped
+      performance = perf
+    }
+  }
+
+  /// Updates live elapsed milliseconds on the active performance readout.
+  func refreshPerformanceElapsed() {
+    guard let started = runStartedAt, var perf = performance, perf.isActive else { return }
+    perf.elapsedMs = Self.elapsedMilliseconds(since: started)
+    perf.stepCount = task?.log.count ?? perf.stepCount
+    perf.tokenCount = task?.tokens ?? perf.tokenCount
+    performance = perf
+  }
+
   /// Everything said since the request began, as text.
-  func heard(_ spoken: String) {
+  func heard(_ rawSpoken: String) {
+    var spoken = rawSpoken
+    if let decision = pendingFinalTextDecision {
+      pendingFinalTextDecision = nil
+      switch decision {
+      case .suppress:
+        if message == "Running safe step…" { message = workingMessage }
+        return
+      case .replace(let replacement):
+        spoken = replacement
+      }
+    }
+    clearPartialTranscript()
     let command = WakePhrase.command(in: spoken)
     if isOpen, SpokenRequest.closesBar(spoken, isAnswer: hasQuestion)
       || SpokenRequest.closesBar(command ?? "", isAnswer: hasQuestion)
     {
       return close()
     }
-    if isAgentActive?() == true {
-      if intake.receive(command ?? spoken, id: UUID(), isFinal: true, busy: true) == .stop {
-        stopAgent?()
+    if isTaskActive {
+      let candidate = command ?? spoken
+      if intake.receive(candidate, id: UUID(), isFinal: true, busy: true) == .stop {
+        stopActiveTask(reason: "Stopped by voice.")
       } else if isAnswering, isAnswer(spoken) {
         answerAgent?(spoken)
+      } else {
+        // Never silently drop spoken instructions while a task is running.
+        _ = submitBusyInstruction(candidate, source: .voice)
       }
       return
     }
@@ -612,7 +1030,7 @@ import SwiftUI
     let state = SpokenRequest.judge(words)
     guard state != .nothing else { return heardNothing() }
     switch intake.receive(words, id: UUID(), isFinal: true, busy: false) {
-    case .stop: drop("Nothing is running. Say “close” to close me")
+    case .stop: drop("Nothing is running. Press Esc or Dismiss to hide the bar.")
     case .blocked(let reason):
       message = reason
       mic.forget()
@@ -620,10 +1038,178 @@ import SwiftUI
       text = words
       message = state == .unfinished ? "Go on, I’m listening…" : ""
       if state != .unfinished {
-        let delay = route(words).delay(isPatient: isPatient)
-        beginStart(after: state == .complete ? delay : .milliseconds(isPatient ? 3000 : 2200))
+        let routeMs = Self.durationMilliseconds(route(words).delay(isPatient: isPatient))
+        let delayMs = VoiceDispatchTiming.startDelayMs(
+          routeDelayMs: routeMs,
+          isComplete: state == .complete,
+          isPatient: isPatient
+        )
+        beginStart(after: .milliseconds(delayMs))
       }
     case .ignore: break
+    }
+  }
+
+  /// Routes a typed or spoken instruction submitted while a task is running so nothing is dropped.
+  @discardableResult
+  func submitBusyInstruction(
+    _ raw: String,
+    source: PendingBusyInstruction.Source = .typed
+  ) -> BusyInstructionDisposition {
+    let disposition = BusyInstructionRouter.route(
+      raw,
+      source: source,
+      isConfirming: isConfirming,
+      canSteer: canSteer,
+      currentQueueCount: pendingBusyInstructions.count
+    )
+    switch disposition {
+    case .ignoredEmpty:
+      return .ignoredEmpty
+    case .stopRequested:
+      stopActiveTask(reason: source == .voice ? "Stopped by voice." : "Stopped by user.")
+      return .stopRequested
+    case .approvalBlocked(let reason):
+      busyNotice = reason
+      message = reason
+      return .approvalBlocked(reason)
+    case .steered(let item):
+      let baseline = agentSessionSnapshot?()?.appliedDirectiveCount
+      let steer: (() -> String?)?
+      if let steerAgentWithSource {
+        steer = { steerAgentWithSource(item.text, item.id, source) }
+      } else if let steerAgent {
+        steer = { steerAgent(item.text) }
+      } else {
+        steer = nil
+      }
+      guard let steer else {
+        return queueBusyInstruction(item, notice: "Live redirect unavailable — saved below: “\(item.previewText)”")
+      }
+      if let error = steer() {
+        var failed = item
+        let safe = FailureDiagnostics.sanitize(error, maxLength: 180)
+        failed.status = .redirectFailed(safe)
+        failed.reason = "Could not redirect live — kept here so nothing is lost."
+        guard appendPendingInstruction(failed) else {
+          let reason = "Couldn’t redirect live: \(FailureDiagnostics.sanitize(error, maxLength: 120)). Queue full (\(BusyInstructionRouter.maxQueued))."
+          busyNotice = reason
+          message = reason
+          return .queueFull(reason)
+        }
+        busyNotice = "Couldn’t redirect live: \(FailureDiagnostics.sanitize(error, maxLength: 120)). Saved below."
+        message = busyNotice
+        return .queued(failed)
+      }
+      activeRedirect = item
+      redirectBaselineApplied = baseline
+      busyNotice = "Redirecting: “\(item.previewText)”"
+      message = busyNotice
+      if let baseline, let snapshot = agentSessionSnapshot?(),
+        snapshot.appliedDirectiveCount > baseline
+      {
+        markRedirectApplied(id: item.id)
+      }
+      return .steered(item)
+    case .queued(let item):
+      let notice = item.status == .awaitingConfirmation
+        ? "Saved while approval is pending: “\(item.previewText)”"
+        : "Saved while task runs: “\(item.previewText)”"
+      return queueBusyInstruction(item, notice: notice)
+    case .queueFull(let reason):
+      busyNotice = reason
+      message = reason
+      return .queueFull(reason)
+    }
+  }
+
+  private func queueBusyInstruction(
+    _ item: PendingBusyInstruction,
+    notice: String
+  ) -> BusyInstructionDisposition {
+    guard appendPendingInstruction(item) else {
+      let reason = "Queue full (\(BusyInstructionRouter.maxQueued)). Stop & run, edit, or discard a queued instruction first."
+      busyNotice = reason
+      message = reason
+      return .queueFull(reason)
+    }
+    busyNotice = notice
+    message = notice
+    return .queued(item)
+  }
+
+  @discardableResult
+  private func appendPendingInstruction(_ item: PendingBusyInstruction) -> Bool {
+    guard pendingBusyInstructions.count < BusyInstructionRouter.maxQueued else { return false }
+    pendingBusyInstructions.append(item)
+    return true
+  }
+
+  /// Applies session snapshot updates so accepted redirects leave the pending state once drained.
+  func observeAgentSession(_ snapshot: AgentSessionSnapshot) {
+    guard let redirect = activeRedirect, redirect.status == .sendingRedirect,
+      let baseline = redirectBaselineApplied,
+      snapshot.appliedDirectiveCount > baseline
+    else { return }
+    markRedirectApplied(id: redirect.id)
+  }
+
+  func markRedirectApplied(id: UUID) {
+    guard activeRedirect?.id == id else { return }
+    activeRedirect = nil
+    redirectBaselineApplied = nil
+    busyNotice = "Redirect applied."
+    message = busyNotice
+  }
+
+  func markRedirectFailed(id: UUID, reason: String) {
+    guard var current = activeRedirect, current.id == id else { return }
+    let safe = FailureDiagnostics.sanitize(reason, maxLength: 180)
+    current.status = .redirectFailed(safe)
+    current.reason = "Redirect failed — kept here so nothing is lost."
+    activeRedirect = nil
+    redirectBaselineApplied = nil
+    if appendPendingInstruction(current) {
+      busyNotice = "Redirect failed: \(safe). Saved below."
+    } else {
+      busyNotice = "Redirect failed: \(safe). Queue full (\(BusyInstructionRouter.maxQueued))."
+    }
+    message = busyNotice
+  }
+
+  /// Runs a saved queued instruction; if a task is still active, stops it first only after explicit click.
+  func runPendingInstruction(id: UUID) {
+    guard let index = pendingBusyInstructions.firstIndex(where: { $0.id == id }) else { return }
+    let item = pendingBusyInstructions[index]
+    if isTaskActive {
+      stopActiveTask(reason: "Stopped to run queued instruction.")
+      if isTaskActive {
+        busyNotice = "Stopping current task… click Run now once it stops."
+        message = busyNotice
+        return
+      }
+    }
+    pendingBusyInstructions.remove(at: index)
+    busyNotice = ""
+    if !isOpen { open(docked: isHomeShown && NSApp.isActive && AppDelegate.window?.isKeyWindow == true, listens: false) }
+    typed(item.text)
+    submit()
+  }
+
+  func editPendingInstruction(id: UUID) {
+    guard let index = pendingBusyInstructions.firstIndex(where: { $0.id == id }) else { return }
+    let item = pendingBusyInstructions.remove(at: index)
+    if pendingBusyInstructions.isEmpty { busyNotice = "" }
+    if !isOpen { open(docked: isHomeShown && NSApp.isActive && AppDelegate.window?.isKeyWindow == true, listens: false) }
+    typed(item.text)
+  }
+
+  func discardPendingInstruction(id: UUID) {
+    let previousNotice = busyNotice
+    pendingBusyInstructions.removeAll { $0.id == id }
+    if pendingBusyInstructions.isEmpty {
+      busyNotice = ""
+      if isTaskActive, message == previousNotice || message.isEmpty { message = workingMessage }
     }
   }
 
@@ -638,15 +1224,29 @@ import SwiftUI
     countdown?.cancel()
     countdown = nil
     isStarting = false
+    lastStartDelayMs = nil
+  }
+
+  /// Commits a pending spoken countdown immediately without waiting out the grace timer.
+  func runNow() {
+    guard isStarting else { return }
+    wasSpoken = true
+    submit()
   }
 
   private func beginStart(after delay: Duration) {
+    let delayMs = Self.durationMilliseconds(delay)
     startDelay = delay
+    lastStartDelayMs = delayMs
     isStarting = true
     countdown = Task { [weak self] in
-      try? await Task.sleep(for: delay)
+      if delay > .zero {
+        try? await Task.sleep(for: delay)
+      } else {
+        await Task.yield()
+      }
       while let self, !Task.isCancelled, self.mic.isSpeaking || self.mic.isTranscribing {
-        try? await Task.sleep(for: .milliseconds(20))
+        try? await Task.sleep(for: .milliseconds(VoiceDispatchTiming.activeSpeechPollMs))
       }
       guard !Task.isCancelled else { return }
       self?.wasSpoken = true
@@ -683,7 +1283,12 @@ import SwiftUI
         speechSummary: speechStatusSummary,
         micStatus: currentMicPermission,
         voiceUnavailableNotice: voiceUnavailableNotice,
-        messageNeedsAISettings: messageNeedsAISettings
+        messageNeedsAISettings: messageNeedsAISettings,
+        isPatient: isPatient,
+        startDelayMs: lastStartDelayMs,
+        canSteer: canSteer,
+        isRedirecting: activeRedirect != nil,
+        pendingBusyCount: pendingBusyInstructions.count
       )
     )
   }
@@ -697,10 +1302,11 @@ import SwiftUI
   func typed(_ value: String) {
     guard value != text else { return }
     text = value
-    message = ""
+    message = isTaskActive ? workingMessage : ""
     voiceUnavailableNotice = false
     lastUnavailableMessage = ""
     messageNeedsAISettings = false
+    partialTranscript = nil
     wasSpoken = false
     opened = nil
     pauseStart()
@@ -709,27 +1315,53 @@ import SwiftUI
 
   func submit() {
     let request = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let recordedDelayMs = wasSpoken ? lastStartDelayMs : 0
+    let recordedSTTMs = wasSpoken ? pendingSTTMs : nil
     pauseStart()
     guard !request.isEmpty, isOpen else { return }
     guard request.count <= 1000 else {
       message = "Please use fewer than 1,000 characters."
       return
     }
-    if isAgentActive?() == true {
-      message = "A task is running. Stop it first."
+    if isTaskActive {
+      let disposition = submitBusyInstruction(request, source: wasSpoken ? .voice : .typed)
+      switch disposition {
+      case .steered, .queued, .stopRequested:
+        text = ""
+      case .approvalBlocked, .queueFull, .ignoredEmpty:
+        break
+      }
+      wasSpoken = false
       return
     }
     voiceUnavailableNotice = false
     lastUnavailableMessage = ""
     messageNeedsAISettings = false
+    busyNotice = ""
+    partialTranscript = nil
+    pendingSTTMs = nil
     lastRequest = request
     let app = NSWorkspace.shared.frontmostApplication
     let front = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
     let route = route(request)
+    let routeLabel = Self.routeLabel(for: route, origin: currentAgentOrigin)
+    let started = ContinuousClock.now
+    runStartedAt = started
+    performance = PerformanceFeedback(
+      routeLabel: routeLabel,
+      isPatient: isPatient && wasSpoken,
+      isActive: true,
+      sttMs: recordedSTTMs,
+      dispatchDelayMs: recordedDelayMs
+    )
     opened = nil
     switch route {
     case .result(let answer):
       lastLocalOutcomeOrigin = .localCommand
+      let elapsed = Self.elapsedMilliseconds(since: started)
+      let perfID = performance?.requestID
+      performance?.firstFeedbackMs = elapsed
+      finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
       onInstant?(request, answer)
       message = answer
       text = ""
@@ -741,12 +1373,17 @@ import SwiftUI
       message = "Opening…"
       releaseKeyboard()
       listenAgain()
+      let perfID = performance?.requestID
       Task {
         do {
           try await perform(route, front)
+          let elapsed = Self.elapsedMilliseconds(since: started)
+          if performance?.requestID == perfID { performance?.firstFeedbackMs = elapsed }
+          finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
           if message == "Opening…" { message = "Done. What next?" }
           onInstant?(request, "Opened")
         } catch {
+          finalizePerformance(outcomeLabel: "failed", active: false, requestID: perfID)
           let safe = FailureDiagnostics.sanitize(error.localizedDescription)
           onInstant?(request, safe)
           message = safe
@@ -758,17 +1395,82 @@ import SwiftUI
           .key
       }
       if let problem = startAgent?(request, name) {
+        if problem.lowercased().contains("running") {
+          // Race with an active task starting: keep the instruction instead of dropping it.
+          let disposition = submitBusyInstruction(request, source: wasSpoken ? .voice : .typed)
+          if case .queued = disposition { text = "" }
+          return
+        }
+        finalizePerformance(outcomeLabel: "failed", active: false)
         let diag = FailureDiagnostics.classify(reason: problem, origin: .unknown)
         message = diag.safeSummary
         messageNeedsAISettings = diag.primaryActions.contains(.openAISettings)
         mic.forget()
       } else {
+        if let short = agentOrigin().shortLabel {
+          performance?.routeLabel = short
+        }
         text = ""
-        message = Self.working
+        message = workingMessage
         releaseKeyboard()
         listenAgain()
       }
     }
+  }
+
+  private func recordFirstFeedbackIfNeeded() {
+    guard let started = runStartedAt, var perf = performance, perf.firstFeedbackMs == nil else { return }
+    perf.firstFeedbackMs = Self.elapsedMilliseconds(since: started)
+    perf.stepCount = task?.log.count ?? perf.stepCount
+    perf.tokenCount = task?.tokens ?? perf.tokenCount
+    performance = perf
+  }
+
+  private func finalizePerformance(
+    outcomeLabel: String,
+    active: Bool,
+    requestID: UUID? = nil
+  ) {
+    guard var perf = performance else { return }
+    if let requestID, perf.requestID != requestID { return }
+    guard perf.isActive || active else { return }
+    if let started = runStartedAt {
+      perf.elapsedMs = Self.elapsedMilliseconds(since: started)
+    }
+    if let task, task.state != .idle, task.goal == lastRequest, !lastRequest.isEmpty {
+      if task.thinkTime > 0 { perf.modelWaitSeconds = task.thinkTime }
+      if task.actTime > 0 { perf.actionSeconds = task.actTime }
+      perf.stepCount = task.log.count
+      perf.tokenCount = task.tokens
+    }
+    if let short = currentAgentOrigin.shortLabel, perf.routeLabel == "AI task" {
+      perf.routeLabel = short
+    }
+    perf.outcomeLabel = outcomeLabel
+    perf.isActive = active
+    performance = perf
+    if !active {
+      runStartedAt = nil
+      onPerformance?(perf)
+    }
+  }
+
+  private static func routeLabel(for route: BarRoute, origin: TaskOrigin) -> String {
+    switch route {
+    case .result, .open: "Local"
+    case .search: "Web search"
+    case .site: "Site"
+    case .agent: origin.shortLabel ?? "AI task"
+    }
+  }
+
+  private static func durationMilliseconds(_ duration: Duration) -> Int {
+    let seconds = duration / .seconds(1)
+    return max(0, Int((seconds * 1000.0).rounded()))
+  }
+
+  private static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+    durationMilliseconds(ContinuousClock.now - start)
   }
 
   private func route(_ request: String) -> BarRoute {
@@ -852,7 +1554,10 @@ private struct QuickBarView: View {
           .padding(.bottom, 10)
       }
 
-      VStack(alignment: .leading, spacing: 14) {
+      VStack(alignment: .leading, spacing: 12) {
+        if let partial = bar.partialTranscript, partial.text != bar.text {
+          PartialTranscriptStrip(partial: partial)
+        }
         if bar.showsTask, let task = bar.task {
           AgentCard(
             loop: task,
@@ -865,7 +1570,12 @@ private struct QuickBarView: View {
             speechStatusLabel: { bar.speechSummary?() ?? bar.speechStatusSummary.footerLabel },
             onOpenAISettings: bar.openAISettings,
             onOpenAccessibilitySettings: bar.openAccessibilitySettings)
-          if bar.takesRequest { Rectangle().fill(Look.line).frame(height: 1) }
+          if bar.takesRequest || !bar.pendingBusyInstructions.isEmpty || bar.activeRedirect != nil {
+            Rectangle().fill(Look.line).frame(height: 1)
+          }
+        }
+        if !bar.pendingBusyInstructions.isEmpty || bar.activeRedirect != nil {
+          PendingBusyInstructionsStrip(bar: bar)
         }
         if bar.takesRequest || !bar.showsTask { RequestLine(bar: bar) }
       }
@@ -899,25 +1609,72 @@ private struct QuickBarView: View {
   }
 
   private var overlayHeader: some View {
-    HStack(spacing: 8) {
+    let interaction = bar.interaction
+    return HStack(spacing: 8) {
       WindwakeIcon(size: 19)
       Text("Windwake")
         .font(Look.ours(12.5, .semibold))
         .foregroundStyle(Look.ink)
         .tracking(-0.2)
-      Spacer(minLength: 8)
+      Spacer(minLength: 6)
+      if bar.activeRedirect != nil {
+        compactStatusPill("Redirecting", symbol: "arrow.triangle.branch", color: Look.falls)
+      } else if !bar.pendingBusyInstructions.isEmpty {
+        compactStatusPill(
+          "\(bar.pendingBusyInstructions.count) queued",
+          symbol: "tray.full",
+          color: Look.amber
+        )
+      } else if let consent = bar.pendingConsentSummary(), !consent.isEmpty {
+        compactStatusPill(
+          FailureDiagnostics.sanitize(consent, maxLength: 28),
+          symbol: "hand.raised",
+          color: Look.amber
+        )
+      }
       StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: phase != .idle)
       if bar.isOpen {
-        Button { bar.close() } label: { Image(systemName: "xmark") }
+        if let stopLabel = interaction.stopLabel, !bar.showsTask || !bar.isTaskActive {
+          Button {
+            if bar.isTaskActive {
+              bar.stopActiveTask(reason: "Stopped by user.")
+            } else {
+              bar.stopListeningOrDraft()
+            }
+          } label: {
+            Label(stopLabel, systemImage: bar.isTaskActive ? "stop.fill" : "mic.slash")
+              .font(Look.ours(11, .semibold))
+          }
+          .buttonStyle(WordButton(isDestructive: bar.isTaskActive))
+          .accessibilityLabel(stopLabel)
+          .help(interaction.stopHelp ?? stopLabel)
+        }
+        Button { bar.dismiss() } label: { Image(systemName: "xmark") }
           .buttonStyle(SymbolButton())
-          .accessibilityLabel("Close overlay")
-          .help("Close (⌥Space)")
+          .accessibilityLabel(interaction.dismissLabel)
+          .help(interaction.dismissHelp)
       }
     }
   }
 
+  private func compactStatusPill(_ text: String, symbol: String, color: Color) -> some View {
+    HStack(spacing: 4) {
+      Image(systemName: symbol)
+        .font(Look.ours(9.5, .semibold))
+      Text(text)
+        .font(Look.ours(10.5, .semibold))
+        .lineLimit(1)
+    }
+    .foregroundStyle(color)
+    .padding(.horizontal, 7)
+    .padding(.vertical, 3)
+    .background(color.opacity(0.12), in: Capsule())
+    .overlay { Capsule().strokeBorder(color.opacity(0.28), lineWidth: 0.75) }
+  }
+
   private var overlayFooter: some View {
-    HStack(spacing: 10) {
+    let interaction = bar.interaction
+    return HStack(spacing: 8) {
       if let openAI = bar.openAISettings {
         Button(action: openAI) {
           Label(bar.aiSummary(), systemImage: "sparkle")
@@ -954,17 +1711,133 @@ private struct QuickBarView: View {
           .help(speechState.setupDetail)
       }
       Spacer(minLength: 6)
-      if bar.usesHotKey {
+      if let perf = bar.performance {
+        Text(perf.compactSummary)
+          .font(Look.mono(10, .medium))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(1)
+          .help(perf.detailLine)
+      }
+      if bar.usesHotKey && bar.performance == nil {
         Text("⌥Space")
           .font(Look.mono(10.5, .medium))
           .foregroundStyle(Look.quiet)
       }
-      if phase.isActive || !bar.text.isEmpty {
-        Text("Esc to stop")
-          .font(Look.ours(11, .medium))
+      if !interaction.shortcutHint.isEmpty {
+        Text(interaction.shortcutHint)
+          .font(Look.ours(10.5, .medium))
           .foregroundStyle(Look.quiet)
           .lineLimit(1)
       }
+    }
+  }
+}
+
+/// Interim transcript draft displayed separately from committed typed text.
+struct PartialTranscriptStrip: View {
+  let partial: PartialTranscriptState
+
+  private var badgeColor: Color {
+    switch partial.safety {
+    case .partialOnly: Look.quiet
+    case .safeClause: Look.moss
+    case .finalTranscript: Look.falls
+    case .blockedApproval: Look.amber
+    }
+  }
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Text(partial.displayBadge)
+        .font(Look.ours(10, .semibold))
+        .foregroundStyle(badgeColor)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(badgeColor.opacity(0.12), in: Capsule())
+      Text(partial.text)
+        .font(Look.yours(12.5, .regular))
+        .italic()
+        .foregroundStyle(Look.quiet)
+        .lineLimit(1)
+        .truncationMode(.head)
+      Spacer(minLength: 0)
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("\(partial.displayBadge): \(partial.text)")
+  }
+}
+
+/// Visible queue/redirect status for instructions submitted while a task is running.
+struct PendingBusyInstructionsStrip: View {
+  let bar: QuickBar
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if let redirect = bar.activeRedirect {
+        row(redirect, isRedirect: true)
+      }
+      ForEach(bar.pendingBusyInstructions) { item in
+        row(item, isRedirect: false)
+      }
+    }
+  }
+
+  private func row(_ item: PendingBusyInstruction, isRedirect: Bool) -> some View {
+    let badgeColor: Color = {
+      switch item.status {
+      case .sendingRedirect, .redirectApplied: Look.falls
+      case .redirectFailed: Look.danger
+      case .awaitingConfirmation: Look.amber
+      case .queued: Look.amber
+      }
+    }()
+    return HStack(spacing: 8) {
+      Image(systemName: item.source == .voice ? "waveform" : "text.cursor")
+        .font(Look.ours(10, .semibold))
+        .foregroundStyle(badgeColor)
+      VStack(alignment: .leading, spacing: 1) {
+        HStack(spacing: 6) {
+          Text(item.statusBadge)
+            .font(Look.ours(10, .semibold))
+            .foregroundStyle(badgeColor)
+          Text(item.previewText)
+            .font(Look.ours(12, .medium))
+            .foregroundStyle(Look.ink)
+            .lineLimit(1)
+        }
+        if !item.reason.isEmpty {
+          Text(item.reason)
+            .font(Look.ours(10.5))
+            .foregroundStyle(Look.quiet)
+            .lineLimit(1)
+        }
+      }
+      Spacer(minLength: 6)
+      if !isRedirect {
+        Button(bar.isTaskActive ? "Stop & run" : "Run now") {
+          bar.runPendingInstruction(id: item.id)
+        }
+        .buttonStyle(WordButton(isMain: !bar.isTaskActive))
+        Button("Edit") { bar.editPendingInstruction(id: item.id) }
+          .buttonStyle(.plain)
+          .font(Look.ours(11, .medium))
+          .foregroundStyle(Look.falls)
+        Button { bar.discardPendingInstruction(id: item.id) } label: {
+          Image(systemName: "xmark")
+            .font(Look.ours(9.5, .bold))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Look.quiet)
+        .accessibilityLabel("Discard queued instruction")
+        .help("Discard queued instruction")
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
+    .background(Look.fill.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(badgeColor.opacity(0.24), lineWidth: 0.75)
     }
   }
 }
@@ -975,26 +1848,40 @@ private struct RequestLine: View {
   @FocusState private var isFocused: Bool
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      HStack(spacing: 10) {
-        TextField(
-          "", text: Binding(get: { bar.text }, set: { bar.typed($0) }),
-          prompt: Text("What should I do?").foregroundStyle(Look.quiet)
-        )
-        .textFieldStyle(.plain)
-        .font(Look.yours(20))
-        .foregroundStyle(Look.ink)
-        .focused($isFocused)
-        .onSubmit { bar.submit() }
-        .onExitCommand { bar.escape() }
-        .accessibilityLabel("Request")
-        if !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-          Button("Run") { bar.submit() }
-            .buttonStyle(WordButton(isMain: true))
-            .accessibilityLabel("Run request")
-            .help("Run request (Return)")
+    let interaction = bar.interaction
+    let hasDraft = !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return VStack(alignment: .leading, spacing: 6) {
+      if interaction.allowsTypedInput {
+        HStack(spacing: 10) {
+          TextField(
+            "", text: Binding(get: { bar.text }, set: { bar.typed($0) }),
+            prompt: Text(interaction.typedPlaceholder).foregroundStyle(Look.quiet)
+          )
+          .textFieldStyle(.plain)
+          .font(Look.yours(bar.isTaskActive ? 15 : 20))
+          .foregroundStyle(Look.ink)
+          .focused($isFocused)
+          .onSubmit { bar.submit() }
+          .onExitCommand { bar.escape() }
+          .accessibilityLabel(bar.isTaskActive ? "Redirect or queue instruction" : "Request")
+          if bar.isStarting {
+            Button("Run now") { bar.runNow() }
+              .buttonStyle(WordButton(isMain: true))
+              .accessibilityLabel("Run now")
+              .help("Run immediately without waiting")
+            Button("Cancel") { bar.stopListeningOrDraft() }
+              .buttonStyle(WordButton())
+              .accessibilityLabel("Cancel start")
+          } else if hasDraft {
+            Button(interaction.typedSubmitTitle) { bar.submit() }
+              .buttonStyle(WordButton(isMain: true))
+              .accessibilityLabel(interaction.typedSubmitTitle)
+              .help("\(interaction.typedSubmitTitle) (Return)")
+          }
+          MicButton(bar: bar, size: bar.isTaskActive ? 30 : 34) {
+            bar.isActivelyListening || bar.isStartingMicrophone ? bar.silence() : bar.listen()
+          }
         }
-        MicButton(bar: bar, size: 34) { bar.isActivelyListening || bar.isStartingMicrophone ? bar.silence() : bar.listen() }
       }
       let resolution = bar.hintResolution
       HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -1017,8 +1904,8 @@ private struct RequestLine: View {
     }
     .task {
       // Request focus only while the overlay actively owns the keyboard.
-      for _ in 0..<20 where bar.takesRequest && bar.panel?.isKeyWindow == true
-        && !(bar.panel?.firstResponder is NSText)
+      for _ in 0..<20 where bar.takesRequest && interaction.allowsTypedInput
+        && bar.panel?.isKeyWindow == true && !(bar.panel?.firstResponder is NSText)
       {
         isFocused = false
         await Task.yield()

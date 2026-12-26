@@ -21,6 +21,8 @@ enum KeyStore {
     var outcome: Outcome
     var result: String
     var origin: TaskOrigin = .unknown
+    var performanceSummary: String? = nil
+    var performanceDetail: String? = nil
   }
 
   let agent = AgentController()
@@ -32,6 +34,8 @@ enum KeyStore {
   private(set) var activity: [Activity] = []
   /// Origin of the active or most recently started agent task, preserved after `AgentController` clears selection.
   private(set) var lastRunOrigin: TaskOrigin = .unknown
+  /// Latest measured performance feedback from local commands or agent tasks.
+  private(set) var lastPerformance: PerformanceFeedback?
   var settingsPage = SettingsPage.general
   @ObservationIgnored private var hasStarted = false
   @ObservationIgnored private var openSettingsHandler: (id: UUID, action: @MainActor () -> Void)?
@@ -176,7 +180,58 @@ enum KeyStore {
     bar.isAgentActive = { [agent] in agent.loop.state.isActive }
     bar.answerAgent = { [agent] in agent.loop.answer($0) }
     bar.stopAgent = { [agent] in agent.loop.stop("Stopped by voice.") }
-    bar.onInstant = { [weak self] in self?.record($0, .done, $1, origin: .localCommand) }
+    bar.stopCapture = { [weak self] reason in
+      self?.capture.emergencyStop(reason: reason)
+    }
+    bar.cancelInFlightRequests = { _ in
+      (Planner.defaultTransport as? EphemeralHTTPTransport)?.cancelAll()
+    }
+    bar.agentSessionSnapshot = { [weak self] in self?.agent.sessionSnapshot }
+    bar.steerAgent = { [weak self] instruction in
+      self?.submitRedirect(instruction, id: nil, source: .typed)
+    }
+    bar.steerAgentWithSource = { [weak self] instruction, id, source in
+      self?.submitRedirect(
+        instruction,
+        id: id,
+        source: source == .voice ? .voice : .typed,
+        requireCompleteClause: source == .voice ? true : nil
+      )
+    }
+    bar.safeClauseHandler = { [weak self] text, id in
+      guard let self, self.agent.loop.state.isActive else { return false }
+      switch self.agent.appendClause(
+        text, id: id, source: .voice, requireCompleteClause: true)
+      {
+      case .accepted: return true
+      case .ignoredDuplicate, .ignoredInactive, .rejected: return false
+      }
+    }
+    bar.pendingConsentSummary = { [weak self] in
+      guard let self else { return nil }
+      let descriptor = self.capture.visualSharingDescriptor
+      if descriptor.isPendingReview { return "Approval needed" }
+      if descriptor.isSharingEnabled || descriptor.isCapturing || descriptor.isRecordingLocalReplay {
+        return descriptor.shortLabel
+      }
+      return nil
+    }
+    bar.onPerformance = { [weak self] feedback in
+      self?.applyPerformance(feedback)
+    }
+    agent.onSessionChange = { [weak self] snapshot in
+      self?.bar.observeAgentSession(snapshot)
+    }
+    bar.onInstant = { [weak self] request, result in
+      self?.record(
+        request,
+        .done,
+        result,
+        origin: .localCommand,
+        performanceSummary: self?.bar.performance?.compactSummary,
+        performanceDetail: self?.bar.performance?.detailLine
+      )
+    }
     bar.agentOrigin = { [weak self] in self?.lastRunOrigin ?? .unknown }
     bar.microphonePermissionOverride = { [weak self] in self?.microphoneStatus ?? .notDetermined }
     bar.aiSummary = { [weak self] in
@@ -234,9 +289,65 @@ enum KeyStore {
     bar.activate()
   }
 
-  func record(_ request: String, _ outcome: Activity.Outcome, _ result: String, origin: TaskOrigin = .unknown) {
-    activity.insert(Activity(request: request, outcome: outcome, result: result, origin: origin), at: 0)
+  func record(
+    _ request: String,
+    _ outcome: Activity.Outcome,
+    _ result: String,
+    origin: TaskOrigin = .unknown,
+    performanceSummary: String? = nil,
+    performanceDetail: String? = nil
+  ) {
+    activity.insert(
+      Activity(
+        request: request,
+        outcome: outcome,
+        result: result,
+        origin: origin,
+        performanceSummary: performanceSummary,
+        performanceDetail: performanceDetail
+      ),
+      at: 0
+    )
     if activity.count > 50 { activity.removeLast() }
+  }
+  private func submitRedirect(
+    _ instruction: String,
+    id: UUID?,
+    source: AgentInputSource,
+    requireCompleteClause: Bool? = nil
+  ) -> String? {
+    let result: AgentCommandResult
+    if let id {
+      result = agent.correct(
+        instruction, id: id, source: source, requireCompleteClause: requireCompleteClause)
+    } else {
+      result = agent.correct(
+        instruction, source: source, requireCompleteClause: requireCompleteClause)
+    }
+    switch result {
+    case .accepted:
+      return nil
+    case .ignoredDuplicate:
+      return "That redirect was already sent."
+    case .ignoredInactive:
+      return "No task is running."
+    case .rejected(let reason):
+      return reason
+    }
+  }
+  func stopActiveTask(reason: String = "Stopped by user.") {
+    bar.stopActiveTask(reason: reason)
+  }
+  func dismissOverlay() {
+    bar.dismiss()
+  }
+  private func applyPerformance(_ feedback: PerformanceFeedback) {
+    lastPerformance = feedback
+    guard let index = activity.firstIndex(where: { $0.outcome == .running })
+      ?? activity.indices.first
+    else { return }
+    activity[index].performanceSummary = feedback.compactSummary
+    activity[index].performanceDetail = feedback.detailLine
   }
   func runAgain(_ request: String) {
     if !bar.isOpen { bar.open(docked: true, listens: false) }
@@ -251,7 +362,12 @@ enum KeyStore {
       tokens += agent.loop.tokens - countedTokens
       countedTokens = agent.loop.tokens
     }
+    if let perf = bar.performance { lastPerformance = perf }
     guard let index = activity.firstIndex(where: { $0.outcome == .running }) else { return }
+    if let perf = bar.performance {
+      activity[index].performanceSummary = perf.compactSummary
+      activity[index].performanceDetail = perf.detailLine
+    }
     switch state {
     case .finished(let text):
       activity[index].outcome = .done
