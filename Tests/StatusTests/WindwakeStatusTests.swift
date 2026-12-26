@@ -715,17 +715,17 @@ do {
     routeLabel: "ChatGPT", isPatient: true, isActive: false, outcomeLabel: "done",
     sttMs: 400, dispatchDelayMs: 1300, firstFeedbackMs: 900, elapsedMs: 3200,
     modelWaitSeconds: 1.2, actionSeconds: 0.4, stepCount: 2, tokenCount: 57)
-  check(perf.waitLabel == "Patient wait 1.3 s", "patient wait label is measured")
+  check(perf.waitLabel == "Patient wait 1.3 s (configured)", "patient wait label is explicitly configured")
   check(perf.compactSummary == "ChatGPT · done · 3.2 s · 2 steps · 57 tok", "compact summary includes measured fields")
   let detail = perf.detailLine
-  for token in ["STT 400 ms", "Patient wait 1.3 s", "First response 900 ms", "Model 1.2 s", "Mac 400 ms", "Total 3.2 s", "2 steps", "57 tokens"] {
+  for token in ["STT 400 ms", "Patient wait 1.3 s (configured)", "First response 900 ms", "Model 1.2 s", "Mac 400 ms", "Total 3.2 s", "2 steps", "57 tokens"] {
     check(detail.contains(token), "detail line includes \(token)")
   }
   perf.isPatient = false
   perf.dispatchDelayMs = 0
   check(perf.waitLabel == "Instant", "instant wait label")
   perf.dispatchDelayMs = 450
-  check(perf.waitLabel == "Safety wait 450 ms", "fast safety wait label")
+  check(perf.waitLabel == "Safety wait 450 ms (configured)", "fast safety wait label is explicitly configured")
   let empty = PerformanceFeedback(routeLabel: "Local")
   check(empty.detailLine == "Local · No timing recorded yet.", "missing timing stays honest")
   check(!empty.compactSummary.contains("%"), "performance never invents percentages")
@@ -824,6 +824,148 @@ do {
       check(stop != state.dismissLabel, "stop and dismiss labels are distinct: \(state.mode)")
     }
   }
+}
+
+// 16. Honest provider wait phases: neutral unknown, separate authorizing vs waiting, no secret leakage.
+do {
+  let unknown = ProviderWaitPresentation.resolve(
+    stage: .unknown, origin: .remoteProvider("ChatGPT"))
+  check(unknown.badgeText == "Preparing", "unknown provider phase uses neutral badge")
+  check(unknown.statusText == "Preparing request", "unknown provider phase stays neutral")
+  check(!containsIgnoringCase(unknown.statusText, "waiting"), "unknown provider phase never claims waiting")
+  check(!containsIgnoringCase(unknown.statusText, "authoriz"), "unknown provider phase never claims authorizing")
+  check(!unknown.statusText.contains("ChatGPT"), "unknown provider phase does not invent provider copy")
+
+  let authorizing = ProviderWaitPresentation.resolve(
+    stage: .loadingCredentials, origin: .remoteProvider("ChatGPT"))
+  check(authorizing.badgeText == "Authorizing", "loading credentials badge says Authorizing")
+  check(authorizing.statusText == "Authorizing ChatGPT…", "loading credentials copy names authorization")
+  check(authorizing.isAuthorizing && !authorizing.isAwaitingProviderResponse, "loading credentials flags are distinct")
+  check(!containsIgnoringCase(authorizing.statusText, "waiting for chatgpt response"), "authorizing never claims waiting for response")
+  check(authorizing.accessibilityLabel.contains("credentials"), "authorizing accessibility explains credentials")
+
+  let waiting = ProviderWaitPresentation.resolve(
+    stage: .awaitingProvider, origin: .remoteProvider("ChatGPT"))
+  check(waiting.badgeText == "Waiting", "awaiting provider badge says Waiting")
+  check(waiting.statusText == "Waiting for ChatGPT response", "awaiting provider copy names provider wait")
+  check(waiting.isAwaitingProviderResponse && !waiting.isAuthorizing, "awaiting provider flags are distinct")
+  check(!containsIgnoringCase(waiting.statusText, "authoriz"), "waiting never claims authorization")
+  check(waiting.accessibilityLabel.contains("Credentials are ready"), "waiting accessibility states credentials ready")
+
+  let authorizingUnknown = ProviderWaitPresentation.resolve(
+    stage: .loadingCredentials, origin: .unknown)
+  check(authorizingUnknown.statusText == "Authorizing AI provider…", "unknown provider authorizing stays neutral")
+  let waitingUnknown = ProviderWaitPresentation.resolve(
+    stage: .awaitingProvider, origin: .unknown)
+  check(waitingUnknown.statusText == "Waiting for AI provider response", "unknown provider waiting stays neutral")
+
+  let leakyProvider = "ChatGPT sk-1234567890abcdef123456 user@example.com"
+  let origin = TaskOrigin.remoteProvider(leakyProvider)
+  check(!(origin.shortLabel ?? "").contains("sk-1234567890abcdef123456"), "origin scrubs key-like provider text")
+  check(!(origin.displayName).contains("user@example.com"), "origin scrubs email provider text")
+  let leakyWait = ProviderWaitPresentation.resolve(
+    stage: .loadingCredentials, origin: .remoteProvider(leakyProvider))
+  for forbidden in ["sk-1234567890abcdef123456", "user@example.com"] {
+    check(!leakyWait.statusText.contains(forbidden), "provider wait copy never exposes secret: \(forbidden)")
+    check(!leakyWait.accessibilityLabel.contains(forbidden), "provider wait accessibility never exposes secret: \(forbidden)")
+  }
+  let queryOrigin = TaskOrigin.remoteProvider(
+    "ChatGPT https://api.example.com/v1/responses?access_token=topsecret123#frag")
+  let queryWait = ProviderWaitPresentation.resolve(
+    stage: .awaitingProvider, origin: queryOrigin)
+  check(!queryWait.statusText.contains("topsecret123") && !queryWait.statusText.contains("#frag"),
+    "provider wait copy strips URL credentials")
+  let originDiag = FailureDiagnostics.classify(
+    reason: "Authorization failed.", origin: .remoteProvider(leakyProvider))
+  check(!originDiag.diagnosticText.contains("sk-1234567890abcdef123456"), "diagnostics scrub provider secret")
+  check(!originDiag.recoveryHint.contains("user@example.com"), "recovery hint scrubs provider email")
+}
+
+// 17. Configured delay is never presented as measured latency; observed latency is separate.
+do {
+  var activePerf = PerformanceFeedback(routeLabel: "ChatGPT", isActive: true, dispatchDelayMs: 650)
+  check(activePerf.compactSummary == "ChatGPT", "active compact summary omits configured 650ms delay")
+  check(!activePerf.compactSummary.contains("650"), "configured delay never appears as latency in summary")
+  check(activePerf.waitLabel == "Safety wait 650 ms (configured)", "configured delay label is explicit")
+  check(activePerf.detailLine.contains("Safety wait 650 ms (configured)"), "detail identifies configured wait")
+  check(!activePerf.detailLine.contains("Latency"), "configured wait is not labeled measured latency")
+  activePerf.measuredLatencyMs = 42
+  check(activePerf.compactSummary == "ChatGPT · Latency 42 ms", "measured latency can appear in active summary")
+  check(activePerf.detailLine.contains("Latency 42 ms"), "measured latency appears separately in detail")
+  check(activePerf.detailLine.contains("Safety wait 650 ms (configured)"), "detail keeps configured wait distinct")
+
+  let separated = PerformanceFeedback(
+    routeLabel: "ChatGPT", isPatient: false, isActive: false, outcomeLabel: "done",
+    dispatchDelayMs: 650, measuredLatencyMs: 42, firstFeedbackMs: 120, elapsedMs: 1500,
+    stepCount: 1, tokenCount: 12)
+  check(separated.compactSummary == "ChatGPT · done · 1.5 s · 1 step · 12 tok", "measured summary stays elapsed-based")
+  check(!separated.compactSummary.contains("650"), "completed summary never displays configured delay as latency")
+  check(separated.detailLine.contains("Safety wait 650 ms (configured)"), "detail labels configured delay")
+  check(separated.detailLine.contains("Latency 42 ms"), "detail reports measured latency")
+  check(separated.detailLine.contains("First response 120 ms"), "detail reports measured first response")
+
+  let zeroDelay = PerformanceFeedback(
+    routeLabel: "Local", isPatient: false, isActive: false, outcomeLabel: "done", dispatchDelayMs: 0)
+  check(zeroDelay.waitLabel == "Instant", "zero configured delay remains instant")
+  check(zeroDelay.compactSummary == "Local · done", "zero configured delay is not latency")
+
+  var aliasPerf = PerformanceFeedback(routeLabel: "ChatGPT", configuredDelayMs: 650, measuredLatencyMs: 88)
+  check(aliasPerf.configuredDelayMs == 650 && aliasPerf.dispatchDelayMs == 650, "configured alias maps to dispatchDelayMs")
+  check(aliasPerf.latencyMs == 88 && aliasPerf.measuredLatencyMs == 88, "latency alias maps to measuredLatencyMs")
+  aliasPerf.latencyMs = 99
+  aliasPerf.configuredDelayMs = 300
+  check(aliasPerf.measuredLatencyMs == 99 && aliasPerf.dispatchDelayMs == 300, "aliases update canonical fields")
+
+  let secretPerf = PerformanceFeedback(
+    routeLabel: "ChatGPT sk-1234567890abcdef123456", isActive: false,
+    outcomeLabel: "failed user@example.com", elapsedMs: 1000)
+  check(!secretPerf.compactSummary.contains("sk-1234567890abcdef123456"), "performance summary scrubs route secrets")
+  check(!secretPerf.compactSummary.contains("user@example.com"), "performance summary scrubs outcome secrets")
+  check(!secretPerf.detailLine.contains("sk-1234567890abcdef123456"), "performance detail scrubs route secrets")
+}
+
+// 18. Success/failure conflict handling: terminal outcomes never get masked and failures stay failures.
+do {
+  for failed in [
+    "No browser is available.",
+    "ChatGPT authorization was rejected. Reconnect your account.",
+    "Queue full (5). Approve or decline above.",
+    "The reply was not one valid JSON step.",
+  ] {
+    check(FailureDiagnostics.isFailureMessage(failed), "failure message detected: \(failed)")
+  }
+  for notice in [
+    "Done. What next?",
+    "Cancelled. What next?",
+    "Go on, I’m listening…",
+    "Saved while task runs: “open Notes”",
+    "Opening…",
+  ] {
+    check(!FailureDiagnostics.isFailureMessage(notice), "non-failure notice not misclassified: \(notice)")
+  }
+
+  let failedWins = InteractionPresentation.resolve(
+    InteractionInput(
+      hasActiveTask: true, isConfirming: true, isActivelyListening: true,
+      hasDraft: true, canSteer: true, origin: .remoteProvider("ChatGPT"),
+      taskCompleted: true, taskCancelled: true, failedCategory: .providerAuth))
+  check(failedWins.mode == .failed(.providerAuth), "failure wins over completion/cancellation/activity")
+  check(failedWins.badgeText == "Failed" && failedWins.stopLabel == nil, "failure presentation offers no stop")
+  check(failedWins.primaryStatus == FailureCategory.providerAuth.subtitle, "failure keeps honest subtitle")
+
+  let cancelledWins = InteractionPresentation.resolve(
+    InteractionInput(
+      hasActiveTask: true, isActivelyListening: true, hasDraft: true, taskCompleted: true,
+      taskCancelled: true))
+  check(cancelledWins.mode == .cancelled, "cancellation wins over completion/activity")
+  check(cancelledWins.badgeText == "Cancelled", "cancelled badge stays honest")
+
+  let completedWins = InteractionPresentation.resolve(
+    InteractionInput(
+      hasActiveTask: true, isActivelyListening: true, hasDraft: true,
+      origin: .localCommand, taskCompleted: true))
+  check(completedWins.mode == .completed(origin: .localCommand), "completion wins over stale activity flags")
+  check(completedWins.badgeText == "Completed", "completion badge stays honest")
 }
 
 print("WindwakeStatusTests: \(passed) passed, \(failed) failed")

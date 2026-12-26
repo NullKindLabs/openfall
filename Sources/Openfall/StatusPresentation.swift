@@ -55,11 +55,13 @@ enum TaskOrigin: Equatable, Sendable {
     return false
   }
 
-  private static func cleanProviderName(_ raw: String?) -> String? {
-    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+  /// Trims, bounds, and scrubs provider labels so status and diagnostics never echo secrets.
+  static func cleanProviderName(_ raw: String?) -> String? {
+    guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       return nil
     }
-    return String(trimmed.prefix(40))
+    let clean = FailureDiagnostics.sanitize(raw, maxLength: 40)
+    return clean.isEmpty ? nil : clean
   }
 }
 
@@ -410,6 +412,21 @@ struct FailureDiagnostics: Equatable, Sendable {
     return lower.isEmpty || cancelMarkers.contains(where: { lower.hasPrefix($0) || lower == $0 })
   }
 
+  /// Conservative detection for local/bar error copy when no `AgentLoop` is attached.
+  /// Informational notices (queueing, drafts, countdowns) are not failures.
+  static func isFailureMessage(_ raw: String) -> Bool {
+    let lower = sanitize(raw, maxLength: 260).lowercased()
+    guard !lower.isEmpty else { return false }
+    let failureMarkers = [
+      "denied", "allow the microphone", "microphone access", "unavailable",
+      "not available", "no browser", "no installed app", "blocked", "restricted",
+      "could not", "couldn’t", "missing", "failed", "error", "fewer than",
+      "queue full", "cannot approve", "not one valid", "no longer in the catalog",
+      "authorization was rejected", "reconnect your account", "isn’t available",
+    ]
+    return failureMarkers.contains { lower.contains($0) }
+  }
+
   static func classify(
     reason: String,
     origin: TaskOrigin,
@@ -420,7 +437,9 @@ struct FailureDiagnostics: Equatable, Sendable {
     let safeSummary = sanitize(reason, maxLength: 260, redact: redact)
     let lower = safeSummary.lowercased()
     let providerName: String = {
-      if case .remoteProvider(let name) = origin, let name, !name.isEmpty { return name }
+      if case .remoteProvider(let name) = origin, let clean = TaskOrigin.cleanProviderName(name) {
+        return clean
+      }
       if lower.contains("chatgpt") || lower.contains("openai") { return "ChatGPT" }
       if lower.contains("opencode") { return "OpenCode" }
       return "AI provider"
@@ -1123,7 +1142,85 @@ enum BusyInstructionRouter {
   }
 }
 
+/// Pure mirror of `AgentInferenceStage` / `AgentSessionPhase` provider wait stages.
+/// Status copy must stay neutral until the stage is actually known.
+enum ProviderWaitStage: Equatable, Sendable {
+  case unknown
+  case loadingCredentials
+  case awaitingProvider
+
+  var isAuthorizing: Bool { self == .loadingCredentials }
+  var isAwaitingProviderResponse: Bool { self == .awaitingProvider }
+
+  init(sessionPhase: String) {
+    switch sessionPhase {
+    case "loadingCredentials": self = .loadingCredentials
+    case "awaitingProvider": self = .awaitingProvider
+    default: self = .unknown
+    }
+  }
+}
+
+/// Honest, secret-safe provider wait copy. Only `.loadingCredentials` claims authorization
+/// work and only `.awaitingProvider` claims a provider response is pending; unknown stages
+/// stay neutral instead of inventing "Waiting for ChatGPT".
+struct ProviderWaitPresentation: Equatable, Sendable {
+  let stage: ProviderWaitStage
+  let origin: TaskOrigin
+  let providerName: String?
+  let badgeText: String
+  let statusText: String
+  let accessibilityLabel: String
+
+  var isAuthorizing: Bool { stage.isAuthorizing }
+  var isAwaitingProviderResponse: Bool { stage.isAwaitingProviderResponse }
+
+  static func resolve(
+    stage: ProviderWaitStage,
+    origin: TaskOrigin = .unknown
+  ) -> ProviderWaitPresentation {
+    let providerName: String? = {
+      if case .remoteProvider(let name) = origin {
+        return TaskOrigin.cleanProviderName(name)
+      }
+      return nil
+    }()
+    let badgeText: String
+    let statusText: String
+    let accessibilityLabel: String
+    switch stage {
+    case .unknown:
+      badgeText = "Preparing"
+      statusText = "Preparing request"
+      accessibilityLabel = "Preparing request."
+    case .loadingCredentials:
+      badgeText = "Authorizing"
+      statusText = providerName.map { "Authorizing \($0)…" } ?? "Authorizing AI provider…"
+      accessibilityLabel = providerName.map {
+        "Authorizing \($0). Checking credentials before contacting the provider."
+      } ?? "Authorizing AI provider. Checking credentials before contacting the provider."
+    case .awaitingProvider:
+      badgeText = "Waiting"
+      statusText = providerName.map { "Waiting for \($0) response" } ?? "Waiting for AI provider response"
+      accessibilityLabel = providerName.map {
+        "Waiting for \($0) response. Credentials are ready."
+      } ?? "Waiting for AI provider response. Credentials are ready."
+    }
+    return ProviderWaitPresentation(
+      stage: stage,
+      origin: origin,
+      providerName: providerName,
+      badgeText: badgeText,
+      statusText: statusText,
+      accessibilityLabel: accessibilityLabel
+    )
+  }
+}
+
 /// Strictly measured performance feedback for a request lifecycle (zero fake estimates).
+/// `dispatchDelayMs`/`configuredDelayMs` records the configured start grace (for example
+/// the 650 ms agent countdown) and is never presented as measured latency. Observed latency
+/// belongs in `measuredLatencyMs`/`latencyMs`, `firstFeedbackMs`, and `elapsedMs`.
 struct PerformanceFeedback: Equatable, Sendable {
   let requestID: UUID
   var routeLabel: String
@@ -1131,13 +1228,28 @@ struct PerformanceFeedback: Equatable, Sendable {
   var isActive: Bool
   var outcomeLabel: String?
   var sttMs: Int?
+  /// Configured start grace in milliseconds (not a measured duration).
   var dispatchDelayMs: Int?
+  /// Measured latency observed for the request, never copied from the configured grace.
+  var measuredLatencyMs: Int?
   var firstFeedbackMs: Int?
   var elapsedMs: Int?
   var modelWaitSeconds: Double?
   var actionSeconds: Double?
   var stepCount: Int
   var tokenCount: Int
+
+  /// Explicit alias for the configured start delay (legacy `dispatchDelayMs` name kept).
+  var configuredDelayMs: Int? {
+    get { dispatchDelayMs }
+    set { dispatchDelayMs = newValue }
+  }
+
+  /// Explicit alias for observed latency (mirrors `measuredLatencyMs`).
+  var latencyMs: Int? {
+    get { measuredLatencyMs }
+    set { measuredLatencyMs = newValue }
+  }
 
   init(
     requestID: UUID = UUID(),
@@ -1147,6 +1259,9 @@ struct PerformanceFeedback: Equatable, Sendable {
     outcomeLabel: String? = nil,
     sttMs: Int? = nil,
     dispatchDelayMs: Int? = nil,
+    configuredDelayMs: Int? = nil,
+    measuredLatencyMs: Int? = nil,
+    latencyMs: Int? = nil,
     firstFeedbackMs: Int? = nil,
     elapsedMs: Int? = nil,
     modelWaitSeconds: Double? = nil,
@@ -1160,7 +1275,8 @@ struct PerformanceFeedback: Equatable, Sendable {
     self.isActive = isActive
     self.outcomeLabel = outcomeLabel
     self.sttMs = sttMs
-    self.dispatchDelayMs = dispatchDelayMs
+    self.dispatchDelayMs = configuredDelayMs ?? dispatchDelayMs
+    self.measuredLatencyMs = measuredLatencyMs ?? latencyMs
     self.firstFeedbackMs = firstFeedbackMs
     self.elapsedMs = elapsedMs
     self.modelWaitSeconds = modelWaitSeconds
@@ -1188,27 +1304,46 @@ struct PerformanceFeedback: Equatable, Sendable {
     formatDuration(ms: Int((max(0, seconds) * 1000.0).rounded()))
   }
 
+  /// Configured start grace label, explicitly marked configured so it cannot read as latency.
+  /// Hook for QuickBar: keep feeding `lastStartDelayMs` as `dispatchDelayMs`/`configuredDelayMs`,
+  /// and populate `measuredLatencyMs` only from observed timing (never the configured grace).
   var waitLabel: String? {
     guard let delay = dispatchDelayMs else { return nil }
+    let clamped = max(0, delay)
     if isPatient {
-      return "Patient wait \(Self.formatDuration(ms: delay))"
+      return "Patient wait \(Self.formatDuration(ms: clamped)) (configured)"
     }
-    if delay == 0 {
+    if clamped == 0 {
       return "Instant"
     }
-    return "Safety wait \(Self.formatDuration(ms: delay))"
+    return "Safety wait \(Self.formatDuration(ms: clamped)) (configured)"
+  }
+
+  var configuredWaitLabel: String? { waitLabel }
+
+  private var safeRouteLabel: String {
+    let clean = FailureDiagnostics.sanitize(routeLabel, maxLength: 40)
+    return clean.isEmpty ? "Task" : clean
+  }
+
+  private var safeOutcomeLabel: String? {
+    guard let outcomeLabel else { return nil }
+    let clean = FailureDiagnostics.sanitize(outcomeLabel, maxLength: 24)
+    return clean.isEmpty ? nil : clean
   }
 
   var compactSummary: String {
-    var parts: [String] = [routeLabel]
-    if let outcomeLabel, !outcomeLabel.isEmpty, !isActive {
+    var parts: [String] = [safeRouteLabel]
+    if let outcomeLabel = safeOutcomeLabel, !isActive {
       parts.append(outcomeLabel)
     }
     if let elapsedMs {
       parts.append(Self.formatDuration(ms: elapsedMs))
-    } else if let delay = dispatchDelayMs, isActive {
-      parts.append(isPatient ? "patient \(Self.formatDuration(ms: delay))" : Self.formatDuration(ms: delay))
+    } else if let latency = measuredLatencyMs {
+      parts.append("Latency \(Self.formatDuration(ms: latency))")
     }
+    // Configured start delay is intentionally never shown as a bare duration here:
+    // only observed elapsed/latency values appear in the compact summary.
     if stepCount > 0 {
       parts.append(stepCount == 1 ? "1 step" : "\(stepCount) steps")
     }
@@ -1225,6 +1360,9 @@ struct PerformanceFeedback: Equatable, Sendable {
     }
     if let waitLabel {
       parts.append(waitLabel)
+    }
+    if let measuredLatencyMs {
+      parts.append("Latency \(Self.formatDuration(ms: measuredLatencyMs))")
     }
     if let firstFeedbackMs {
       parts.append("First response \(Self.formatDuration(ms: firstFeedbackMs))")
@@ -1245,7 +1383,7 @@ struct PerformanceFeedback: Equatable, Sendable {
       parts.append("\(tokenCount) tokens")
     }
     if parts.isEmpty {
-      return "\(routeLabel) · No timing recorded yet."
+      return "\(safeRouteLabel) · No timing recorded yet."
     }
     return parts.joined(separator: " · ")
   }
@@ -1353,6 +1491,56 @@ struct InteractionPresentation: Equatable, Sendable {
   let typedSubmitTitle: String
 
   static func resolve(_ input: InteractionInput) -> InteractionPresentation {
+    // Terminal outcomes win over stale activity/listening/draft flags so a failure can
+    // never be masked as success or work, and failure > cancellation > completion.
+    if let category = input.failedCategory {
+      return InteractionPresentation(
+        mode: .failed(category),
+        badgeText: "Failed",
+        primaryStatus: category.subtitle,
+        dismissLabel: "Dismiss",
+        dismissHelp: "Hide overlay (⌘W)",
+        stopLabel: nil,
+        stopHelp: nil,
+        shortcutHint: "Esc dismisses",
+        allowsTypedInput: true,
+        typedPlaceholder: "Try a different request…",
+        typedSubmitTitle: "Run"
+      )
+    }
+
+    if input.taskCancelled {
+      return InteractionPresentation(
+        mode: .cancelled,
+        badgeText: "Cancelled",
+        primaryStatus: "Stopped before finishing",
+        dismissLabel: "Dismiss",
+        dismissHelp: "Hide overlay (⌘W)",
+        stopLabel: nil,
+        stopHelp: nil,
+        shortcutHint: "Esc dismisses",
+        allowsTypedInput: true,
+        typedPlaceholder: "What next?",
+        typedSubmitTitle: "Run"
+      )
+    }
+
+    if input.taskCompleted {
+      return InteractionPresentation(
+        mode: .completed(origin: input.origin),
+        badgeText: "Completed",
+        primaryStatus: "Done",
+        dismissLabel: "Dismiss",
+        dismissHelp: "Hide overlay (⌘W)",
+        stopLabel: nil,
+        stopHelp: nil,
+        shortcutHint: "Esc dismisses",
+        allowsTypedInput: true,
+        typedPlaceholder: "What next?",
+        typedSubmitTitle: "Run"
+      )
+    }
+
     if input.hasActiveTask {
       if input.isConfirming {
         return InteractionPresentation(
@@ -1530,54 +1718,6 @@ struct InteractionPresentation: Equatable, Sendable {
         shortcutHint: "Return runs · Esc clears draft",
         allowsTypedInput: true,
         typedPlaceholder: "What should I do?",
-        typedSubmitTitle: "Run"
-      )
-    }
-
-    if let category = input.failedCategory {
-      return InteractionPresentation(
-        mode: .failed(category),
-        badgeText: "Failed",
-        primaryStatus: category.subtitle,
-        dismissLabel: "Dismiss",
-        dismissHelp: "Hide overlay (⌘W)",
-        stopLabel: nil,
-        stopHelp: nil,
-        shortcutHint: "Esc dismisses",
-        allowsTypedInput: true,
-        typedPlaceholder: "Try a different request…",
-        typedSubmitTitle: "Run"
-      )
-    }
-
-    if input.taskCancelled {
-      return InteractionPresentation(
-        mode: .cancelled,
-        badgeText: "Cancelled",
-        primaryStatus: "Stopped before finishing",
-        dismissLabel: "Dismiss",
-        dismissHelp: "Hide overlay (⌘W)",
-        stopLabel: nil,
-        stopHelp: nil,
-        shortcutHint: "Esc dismisses",
-        allowsTypedInput: true,
-        typedPlaceholder: "What next?",
-        typedSubmitTitle: "Run"
-      )
-    }
-
-    if input.taskCompleted {
-      return InteractionPresentation(
-        mode: .completed(origin: input.origin),
-        badgeText: "Completed",
-        primaryStatus: "Done",
-        dismissLabel: "Dismiss",
-        dismissHelp: "Hide overlay (⌘W)",
-        stopLabel: nil,
-        stopHelp: nil,
-        shortcutHint: "Esc dismisses",
-        allowsTypedInput: true,
-        typedPlaceholder: "What next?",
         typedSubmitTitle: "Run"
       )
     }

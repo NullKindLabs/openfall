@@ -95,6 +95,7 @@ struct AgentCard: View {
             .foregroundStyle(Look.quiet)
             .lineLimit(1)
             .truncationMode(.middle)
+            .accessibilityLabel(statusSubtitleAccessibility)
           if !loop.log.isEmpty {
             Button(showsSteps ? "Hide steps" : loop.log.count == 1 ? "1 step" : "\(loop.log.count) steps") {
               showsSteps.toggle()
@@ -153,8 +154,12 @@ struct AgentCard: View {
     }
   }
 
+  private var liveStatus: String {
+    FailureDiagnostics.sanitize(observationStatus(), maxLength: 220)
+  }
+
   private var statusSubtitle: String {
-    let liveStatus = observationStatus().trimmingCharacters(in: .whitespacesAndNewlines)
+    let live = liveStatus
     return switch phase {
     case .idle: ""
     case .startingMic: "Starting microphone on this Mac"
@@ -162,16 +167,15 @@ struct AgentCard: View {
     case .listening: "Microphone live"
     case .transcribing: "Local processing on this Mac"
     case .preparing(_, let prepOrigin):
-      if !liveStatus.isEmpty {
-        liveStatus
-      } else if case .remoteProvider(let name) = prepOrigin, let name, !name.isEmpty {
-        "Waiting for \(name) response"
+      if !live.isEmpty {
+        live
       } else {
-        "Remote request · waiting for next step"
+        let origin = prepOrigin == .unknown ? runOrigin : prepOrigin
+        TaskPhase.providerWait(loop: loop, origin: origin).statusText
       }
     case .acting(let target, let detail, _):
-      if !liveStatus.isEmpty {
-        liveStatus
+      if !live.isEmpty {
+        live
       } else if let target, !detail.lowercased().contains(target.lowercased()) {
         "\(target) · \(detail)"
       } else {
@@ -183,6 +187,14 @@ struct AgentCard: View {
     case .cancelled: "No further actions"
     case .failed: failureDiagnostics?.category.subtitle ?? "Task stopped with an error"
     }
+  }
+
+  private var statusSubtitleAccessibility: String {
+    if case .preparing = phase, liveStatus.isEmpty {
+      let origin = phase.origin == .unknown ? runOrigin : phase.origin
+      return TaskPhase.providerWait(loop: loop, origin: origin).accessibilityLabel
+    }
+    return statusSubtitle
   }
 
   // MARK: Steps
