@@ -198,16 +198,148 @@ private final class TrustedRedirectDelegate: NSObject, URLSessionTaskDelegate, S
   }
 }
 
+/// Incremental byte-level SSE line decoder per HTML Living Standard §9.2.6.
+/// Splits strictly on ASCII LF, CR, and CRLF (never Unicode U+2028/U+2029/U+0085),
+/// preserves empty delimiter lines, strips one leading UTF-8 BOM, and handles
+/// arbitrary chunk boundaries including split CRLF pairs and split multi-byte UTF-8.
+public struct SSELineDecoder: Sendable {
+  public static let defaultMaxLineBytes = 16 * 1024 * 1024
+
+  private var lineBytes: [UInt8] = []
+  private var pendingCR = false
+  private var emittedAnyLine = false
+  private var strippedBOM = false
+  private let maxLineBytes: Int
+
+  public init(maxLineBytes: Int = SSELineDecoder.defaultMaxLineBytes) {
+    self.maxLineBytes = max(1, maxLineBytes)
+  }
+
+  public mutating func feed(_ byte: UInt8) throws -> String? {
+    if byte == 0x0A {
+      if pendingCR {
+        pendingCR = false
+        return nil
+      }
+      return finalizeLine()
+    }
+    if byte == 0x0D {
+      pendingCR = true
+      return finalizeLine()
+    }
+    pendingCR = false
+    guard lineBytes.count < maxLineBytes else {
+      throw Problem(
+        "Response stream line exceeded maximum size (\(maxLineBytes) bytes). Nothing was executed."
+      )
+    }
+    lineBytes.append(byte)
+    return nil
+  }
+
+  public mutating func feed<S: Sequence>(_ bytes: S) throws -> [String] where S.Element == UInt8 {
+    var lines: [String] = []
+    for byte in bytes {
+      if let line = try feed(byte) {
+        lines.append(line)
+      }
+    }
+    return lines
+  }
+
+  public mutating func finish() -> String? {
+    pendingCR = false
+    guard !lineBytes.isEmpty else { return nil }
+    stripLeadingBOMIfNeeded()
+    emittedAnyLine = true
+    guard !lineBytes.isEmpty else { return nil }
+    let line = String(decoding: lineBytes, as: UTF8.self)
+    lineBytes.removeAll(keepingCapacity: false)
+    return line
+  }
+
+  public static func lines(
+    from data: Data,
+    maxLineBytes: Int = SSELineDecoder.defaultMaxLineBytes
+  ) throws -> [String] {
+    var decoder = SSELineDecoder(maxLineBytes: maxLineBytes)
+    var lines = try decoder.feed(data)
+    if let trailing = decoder.finish() {
+      lines.append(trailing)
+    }
+    return lines
+  }
+
+  public static func lineStream(
+    from chunks: AsyncThrowingStream<Data, Error>,
+    maxLineBytes: Int = SSELineDecoder.defaultMaxLineBytes
+  ) -> AsyncThrowingStream<String, Error> {
+    AsyncThrowingStream<String, Error> { continuation in
+      let task = Task {
+        var decoder = SSELineDecoder(maxLineBytes: maxLineBytes)
+        var count = 0
+        do {
+          for try await chunk in chunks {
+            for byte in chunk {
+              count &+= 1
+              if count & 0xFF == 0 {
+                try Task.checkCancellation()
+              }
+              if let line = try decoder.feed(byte) {
+                try Task.checkCancellation()
+                continuation.yield(line)
+              }
+            }
+          }
+          try Task.checkCancellation()
+          if let trailing = decoder.finish() {
+            continuation.yield(trailing)
+          }
+          continuation.finish()
+        } catch {
+          continuation.finish(throwing: error)
+        }
+      }
+      continuation.onTermination = { @Sendable _ in task.cancel() }
+    }
+  }
+
+  private mutating func stripLeadingBOMIfNeeded() {
+    guard !emittedAnyLine, !strippedBOM, lineBytes.count >= 3,
+      lineBytes[0] == 0xEF, lineBytes[1] == 0xBB, lineBytes[2] == 0xBF
+    else { return }
+    strippedBOM = true
+    lineBytes.removeFirst(3)
+  }
+
+  private mutating func finalizeLine() -> String {
+    stripLeadingBOMIfNeeded()
+    emittedAnyLine = true
+    let line = String(decoding: lineBytes, as: UTF8.self)
+    lineBytes.removeAll(keepingCapacity: true)
+    return line
+  }
+}
+
 /// One shared ephemeral URLSession: no cookies, no disk cache, no stored credentials, strict redirects.
 public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
   private let session: URLSession
   private let redirectDelegate = TrustedRedirectDelegate()
 
-  public init() {
+  public convenience init() {
+    self.init(protocolClasses: nil)
+  }
+
+  /// Creates an ephemeral transport preserving all cookie, cache, and redirect invariants.
+  /// `protocolClasses` lets offline tests exercise the real URLSession streaming path.
+  public init(protocolClasses: [AnyClass]?) {
     let settings = URLSessionConfiguration.ephemeral
     settings.httpShouldSetCookies = false
     settings.httpCookieAcceptPolicy = .never
     settings.urlCache = nil
+    if let protocolClasses {
+      settings.protocolClasses = protocolClasses
+    }
     session = URLSession(configuration: settings, delegate: redirectDelegate, delegateQueue: nil)
   }
 
@@ -237,10 +369,24 @@ public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
       }
       let stream = AsyncThrowingStream<String, Error> { continuation in
         let task = Task {
+          // Read raw bytes instead of `bytes.lines`: Swift's AsyncLineSequence drops empty
+          // lines, which destroys mandatory SSE blank-line event delimiters.
+          var decoder = SSELineDecoder()
+          var count = 0
           do {
-            for try await line in bytes.lines {
-              try Task.checkCancellation()
-              continuation.yield(line)
+            for try await byte in bytes {
+              count &+= 1
+              if count & 0xFF == 0 {
+                try Task.checkCancellation()
+              }
+              if let line = try decoder.feed(byte) {
+                try Task.checkCancellation()
+                continuation.yield(line)
+              }
+            }
+            try Task.checkCancellation()
+            if let trailing = decoder.finish() {
+              continuation.yield(trailing)
             }
             continuation.finish()
           } catch {
@@ -252,18 +398,31 @@ public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
       return (http, stream)
     #else
       let (data, http) = try await data(for: request)
-      let text = String(decoding: data, as: UTF8.self)
-      let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(
-        String.init)
       let stream = AsyncThrowingStream<String, Error> { continuation in
-        for line in lines {
-          if Task.isCancelled {
-            continuation.finish(throwing: CancellationError())
-            return
+        let task = Task {
+          var decoder = SSELineDecoder()
+          var count = 0
+          do {
+            for byte in data {
+              count &+= 1
+              if count & 0xFF == 0 {
+                try Task.checkCancellation()
+              }
+              if let line = try decoder.feed(byte) {
+                try Task.checkCancellation()
+                continuation.yield(line)
+              }
+            }
+            try Task.checkCancellation()
+            if let trailing = decoder.finish() {
+              continuation.yield(trailing)
+            }
+            continuation.finish()
+          } catch {
+            continuation.finish(throwing: error)
           }
-          continuation.yield(line)
         }
-        continuation.finish()
+        continuation.onTermination = { @Sendable _ in task.cancel() }
       }
       return (http, stream)
     #endif
