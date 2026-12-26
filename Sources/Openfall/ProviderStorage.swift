@@ -80,6 +80,54 @@ final class ChatGPTKeychainStore: SIWCCredentialStore, Sendable {
   }
 }
 
+/// Storage abstraction for non-OpenCode/non-ChatGPT provider API keys. Secrets never enter UserDefaults or ModelSelection.
+protocol ProviderAPIKeyStoring: Sendable {
+  func load(for account: ProviderAccountRef) -> String?
+  @discardableResult
+  func save(_ key: String, for account: ProviderAccountRef) -> Bool
+  func remove(for account: ProviderAccountRef)
+}
+
+/// Keychain-backed store for cloud/local provider API keys, keyed by non-secret account profileKey.
+final class KeychainProviderAPIKeyStore: ProviderAPIKeyStoring, Sendable {
+  private static let service = "app.openfall.desktop.providers"
+
+  private func query(for account: ProviderAccountRef) -> [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: Self.service,
+      kSecAttrAccount as String: account.profileKey,
+    ]
+  }
+
+  func load(for account: ProviderAccountRef) -> String? {
+    var req = query(for: account)
+    req[kSecReturnData as String] = true
+    var result: CFTypeRef?
+    guard SecItemCopyMatching(req as CFDictionary, &result) == errSecSuccess,
+      let data = result as? Data
+    else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+
+  @discardableResult
+  func save(_ key: String, for account: ProviderAccountRef) -> Bool {
+    let base = query(for: account)
+    let update: [String: Any] = [kSecValueData as String: Data(key.utf8)]
+    let status = SecItemUpdate(base as CFDictionary, update as CFDictionary)
+    if status == errSecSuccess { return true }
+    guard status == errSecItemNotFound else { return false }
+    var add = base
+    add[kSecValueData as String] = Data(key.utf8)
+    add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+  }
+
+  func remove(for account: ProviderAccountRef) {
+    SecItemDelete(query(for: account) as CFDictionary)
+  }
+}
+
 /// Non-secret disk cache for per-profile model catalogs. Contains no tokens or keys.
 final class FileCatalogStorage: ModelCatalogStorage, @unchecked Sendable {
   private let directory: URL
@@ -149,6 +197,14 @@ final class ProviderPreferences {
     static let activeChatGPTProfileID = "siwc.activeProfileID.v1"
     static let pendingRegistration = "siwc.pendingRegistration.v1"
     static let hasMigratedLegacyModel = "provider.migratedLegacyModel.v1"
+    static let savedAccounts = "providers.savedAccounts.v1"
+    static let activeAccountByProvider = "providers.activeAccountByProvider.v1"
+    static let egressMode = "providers.egressMode.v1"
+    static let modelRoutes = "providers.modelRoutes.v1"
+    static let fallbackPolicy = "providers.fallbackPolicy.v1"
+    static let budgetPolicy = "providers.budgetPolicy.v1"
+    static let capabilityOverrides = "providers.capabilityOverrides.v1"
+    static let hybridCloudPermissionPersistent = "providers.hybridCloudPermissionPersistent.v1"
   }
 
   private let defaults: UserDefaults
@@ -254,6 +310,135 @@ final class ProviderPreferences {
   private func loadModelMap() -> [String: SavedModelChoice] {
     guard let data = defaults.data(forKey: Keys.selectedModels),
       let decoded = try? JSONDecoder().decode([String: SavedModelChoice].self, from: data)
+    else { return [:] }
+    return decoded
+  }
+
+  // MARK: Saved accounts, egress, routing, and budgets (non-secret only)
+
+  var savedAccounts: [ProviderAccountRef] {
+    get {
+      guard let data = defaults.data(forKey: Keys.savedAccounts),
+        let decoded = try? JSONDecoder().decode([ProviderAccountRef].self, from: data)
+      else { return [] }
+      return decoded
+    }
+    set {
+      if let data = try? JSONEncoder().encode(newValue) {
+        defaults.set(data, forKey: Keys.savedAccounts)
+      }
+    }
+  }
+
+  func activeAccountID(for provider: Provider) -> String? {
+    let map = loadActiveAccountMap()
+    return map[provider.rawValue]
+  }
+
+  func setActiveAccountID(_ accountID: String?, for provider: Provider) {
+    var map = loadActiveAccountMap()
+    if let accountID {
+      map[provider.rawValue] = accountID
+    } else {
+      map.removeValue(forKey: provider.rawValue)
+    }
+    if let data = try? JSONEncoder().encode(map) {
+      defaults.set(data, forKey: Keys.activeAccountByProvider)
+    }
+  }
+
+  private func loadActiveAccountMap() -> [String: String] {
+    guard let data = defaults.data(forKey: Keys.activeAccountByProvider),
+      let decoded = try? JSONDecoder().decode([String: String].self, from: data)
+    else { return [:] }
+    return decoded
+  }
+
+  var egressMode: ProviderEgressMode {
+    get {
+      guard let raw = defaults.string(forKey: Keys.egressMode),
+        let mode = ProviderEgressMode(rawValue: raw)
+      else { return .cloud }
+      return mode
+    }
+    set { defaults.set(newValue.rawValue, forKey: Keys.egressMode) }
+  }
+
+  var hybridCloudPermissionPersistent: Bool {
+    get { defaults.bool(forKey: Keys.hybridCloudPermissionPersistent) }
+    set { defaults.set(newValue, forKey: Keys.hybridCloudPermissionPersistent) }
+  }
+
+  var modelRoutes: ProviderModelRoutes {
+    get {
+      guard let data = defaults.data(forKey: Keys.modelRoutes),
+        let decoded = try? JSONDecoder().decode(ProviderModelRoutes.self, from: data)
+      else { return ProviderModelRoutes() }
+      return decoded
+    }
+    set {
+      if let data = try? JSONEncoder().encode(newValue) {
+        defaults.set(data, forKey: Keys.modelRoutes)
+      }
+    }
+  }
+
+  var fallbackPolicy: ProviderFallbackPolicy {
+    get {
+      guard let data = defaults.data(forKey: Keys.fallbackPolicy),
+        let decoded = try? JSONDecoder().decode(ProviderFallbackPolicy.self, from: data)
+      else { return .none }
+      return decoded
+    }
+    set {
+      if let data = try? JSONEncoder().encode(newValue) {
+        defaults.set(data, forKey: Keys.fallbackPolicy)
+      }
+    }
+  }
+
+  var budgetPolicy: ProviderBudgetPolicy {
+    get {
+      guard let data = defaults.data(forKey: Keys.budgetPolicy),
+        let decoded = try? JSONDecoder().decode(ProviderBudgetPolicy.self, from: data)
+      else { return .unlimited }
+      return decoded
+    }
+    set {
+      if let data = try? JSONEncoder().encode(newValue) {
+        defaults.set(data, forKey: Keys.budgetPolicy)
+      }
+    }
+  }
+
+  static func capabilityOverrideKey(provider: Provider, modelID: String) -> String {
+    "\(provider.rawValue)::\(modelID)"
+  }
+
+  func capabilityOverride(provider: Provider, modelID: String) -> ModelCapabilities? {
+    loadCapabilityOverrides()[Self.capabilityOverrideKey(provider: provider, modelID: modelID)]
+  }
+
+  func setCapabilityOverride(
+    _ capabilities: ModelCapabilities?,
+    provider: Provider,
+    modelID: String
+  ) {
+    var map = loadCapabilityOverrides()
+    let key = Self.capabilityOverrideKey(provider: provider, modelID: modelID)
+    if let capabilities {
+      map[key] = capabilities
+    } else {
+      map.removeValue(forKey: key)
+    }
+    if let data = try? JSONEncoder().encode(map) {
+      defaults.set(data, forKey: Keys.capabilityOverrides)
+    }
+  }
+
+  private func loadCapabilityOverrides() -> [String: ModelCapabilities] {
+    guard let data = defaults.data(forKey: Keys.capabilityOverrides),
+      let decoded = try? JSONDecoder().decode([String: ModelCapabilities].self, from: data)
     else { return [:] }
     return decoded
   }

@@ -202,6 +202,8 @@ cat > "$staged_app/Contents/Info.plist" <<'PLIST'
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Windwake listens to your spoken requests. Audio is transcribed on this Mac and is not sent to the cloud. Text from requests and read windows may be sent to your chosen AI provider.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Windwake reads calendar events only after you explicitly enable calendar automation triggers. Calendar details are matched locally and are not sent to an AI provider.</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>When you explicitly switch from Accessibility-only to Screenshot, Live, or Adaptive mode, Windwake uses Screen Recording to capture your selected window, app, or display with exclusions. Audio is never recorded, optional replay video stays local on this Mac, and still frames are sent to your vision-capable AI provider only with explicit consent.</string>
 	<key>NSPrincipalClass</key>

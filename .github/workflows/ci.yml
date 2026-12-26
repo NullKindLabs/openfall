@@ -2,79 +2,425 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      version:
+        description: Base version for a manual test-only build (never publishes)
+        required: false
+        default: 0.0.1-dev
+        type: string
 
+# Read-only token for every job: no releases, tags, deployments, PR comments or
+# repository writes. No repository secrets are referenced anywhere in this file.
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  privacy:
-    name: Static privacy and script checks (Linux)
+  meta:
+    name: Resolve exact PR head SHA and test version
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+      short_commit: ${{ steps.meta.outputs.short_commit }}
+      version: ${{ steps.meta.outputs.version }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      pr_number: ${{ steps.meta.outputs.pr_number }}
+      event_ref: ${{ steps.meta.outputs.event_ref }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Check shell script syntax
+      - name: Resolve tested commit and non-publishing test version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DISPATCH_SHA: ${{ github.sha }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+          EVENT_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          bash -n scripts/build-app.sh scripts/build-dmg.sh scripts/check-privacy.sh scripts/check-readiness.sh scripts/check-layout.sh scripts/check-packaging-offline.sh
-          for script in scripts/build-speech-helper.sh scripts/verify-speech-bundle.sh scripts/check-voice*.sh; do
-            if [ -f "$script" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            commit="$PR_HEAD_SHA"
+            [ -n "$commit" ] || { echo "error: pull_request head SHA is missing" >&2; exit 1; }
+            [ -n "$PR_NUMBER" ] || { echo "error: pull_request number is missing" >&2; exit 1; }
+            case "$PR_NUMBER" in
+              *[!0-9]*) echo "error: pull_request number is not numeric: $PR_NUMBER" >&2; exit 1 ;;
+            esac
+            short="${commit:0:12}"
+            version="0.0.1-pr.${PR_NUMBER}.${short}"
+            event_ref="refs/pull/${PR_NUMBER}/head"
+            pr_number="$PR_NUMBER"
+          else
+            commit="$DISPATCH_SHA"
+            [ -n "$commit" ] || { echo "error: workflow_dispatch commit SHA is missing" >&2; exit 1; }
+            short="${commit:0:12}"
+            base="${DISPATCH_VERSION:-0.0.1-dev}"
+            version="${base}.${short}"
+            event_ref="$EVENT_REF"
+            pr_number=""
+          fi
+          case "$commit" in
+            *[!0-9a-f]*) echo "error: commit SHA is not lowercase hex: $commit" >&2; exit 1 ;;
+          esac
+          if [ "${#commit}" -ne 40 ]; then
+            echo "error: commit SHA must be 40 hex characters (got '${#commit}')" >&2
+            exit 1
+          fi
+          case "$version" in
+            [0-9]*) ;;
+            *) echo "error: version must start with a digit: $version" >&2; exit 1 ;;
+          esac
+          case "$version" in
+            *[!0-9A-Za-z.+~-]*) echo "error: unsupported characters in version: $version" >&2; exit 1 ;;
+            *..*) echo "error: version must not contain '..': $version" >&2; exit 1 ;;
+          esac
+          if [ "${#version}" -gt 80 ]; then
+            echo "error: version is longer than 80 characters: $version" >&2
+            exit 1
+          fi
+          {
+            echo "commit=$commit"
+            echo "short_commit=$short"
+            echo "version=$version"
+            echo "checkout_ref=$commit"
+            echo "pr_number=$pr_number"
+            echo "event_ref=$event_ref"
+          } >> "$GITHUB_OUTPUT"
+          echo "Exact commit: $commit"
+          echo "Test version: $version (test artifacts only; never publishes/tags/releases)"
+          echo "Event ref: $event_ref"
+
+  linux:
+    name: Linux checks, desktop tests and test artifact
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out exact PR head SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Verify exact checked-out commit and Linux runner
+        env:
+          EXPECTED_COMMIT: ${{ needs.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          echo "expected commit: $EXPECTED_COMMIT"
+          echo "checked out commit: $actual"
+          echo "runner: $(uname -a)"
+          if [ "$actual" != "$EXPECTED_COMMIT" ]; then
+            echo "error: checkout $actual does not match exact PR head $EXPECTED_COMMIT" >&2
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Ensure PyYAML for workflow syntax validation (public package, no secrets)
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --disable-pip-version-check --quiet pyyaml
+
+      - name: Run offline static, packaging, capture, speech, read-only, control and workflow checks (logged)
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-run-logged.py offline-privacy -- bash scripts/check-privacy.sh
+          python3 scripts/ci-run-logged.py offline-packaging -- bash scripts/check-packaging-offline.sh
+          python3 scripts/ci-run-logged.py offline-capture -- bash scripts/check-capture-offline.sh
+          python3 scripts/ci-run-logged.py offline-voice -- bash scripts/check-voice-offline.sh
+          python3 scripts/ci-run-logged.py offline-readonly -- python3 scripts/check-readonly-offline.py
+          python3 scripts/ci-run-logged.py offline-control -- python3 scripts/check-control-offline.py .
+          python3 scripts/ci-run-logged.py offline-workflows -- python3 scripts/check-workflows-offline.py .
+
+      - name: Validate workflow syntax and non-publishing guardrails (logged)
+        run: python3 scripts/ci-run-logged.py workflow-check -- python3 scripts/ci-check-workflows.py
+
+      - name: Run CI packaging script selftest (logged)
+        run: python3 scripts/ci-run-logged.py ci-selftest -- python3 scripts/ci-test-artifacts.py selftest
+
+      - name: Compile Python CI and offline scripts (logged)
+        run: >-
+          python3 scripts/ci-run-logged.py py-compile --
+          python3 -m py_compile
+          scripts/ci-run-logged.py
+          scripts/ci-test-artifacts.py
+          scripts/ci-check-workflows.py
+          scripts/check-ci-checksums.py
+          scripts/check-capture-offline.py
+          scripts/check-voice-offline.py
+          scripts/check-readonly-offline.py
+          scripts/check-control-offline.py
+          scripts/check-workflows-offline.py
+
+      - name: Check shell script syntax (logged)
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-run-logged.py shell-syntax -- bash -c '
+            set -euo pipefail
+            shopt -s nullglob
+            scripts=(scripts/*.sh desktop/scripts/*.sh)
+            if [ "${#scripts[@]}" -eq 0 ]; then
+              echo "error: no shell scripts found" >&2
+              exit 1
+            fi
+            for script in "${scripts[@]}"; do
+              echo "bash -n $script"
               bash -n "$script"
+            done
+          '
+
+      - name: Install Linux desktop runtime and test packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi gir1.2-gtk-4.0 gir1.2-atspi-2.0 gir1.2-secret-1 \
+            libgtk-4-1 libatspi2.0-0 libsecret-1-0 libx11-6 libxtst6 libegl1 libgl1 \
+            libxcb-cursor0 libfontconfig1 libdbus-1-3 xvfb dbus-x11 xauth at-spi2-core \
+            xdg-desktop-portal xdg-utils pipewire-bin
+
+      - name: Install Linux desktop Python dependencies (logged)
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-run-logged.py pip-linux -- \
+            python3 -m pip install -r desktop/requirements-dev.txt
+
+      - name: Run Linux desktop engine, adapter and offscreen Qt tests (logged, no provider keys)
+        env:
+          PYTHONPATH: desktop:/usr/lib/python3/dist-packages
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY WINDWAKE_CLOUD_API_KEY WINDWAKE_LOCAL_API_KEY || true
+          python3 scripts/ci-run-logged.py desktop-tests -- \
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" \
+            bash desktop/scripts/test.sh -rs
+
+      - name: Build Linux desktop test package and .deb (logged)
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY WINDWAKE_CLOUD_API_KEY WINDWAKE_LOCAL_API_KEY || true
+          PYTHONPATH="desktop:/usr/lib/python3/dist-packages" \
+            python3 scripts/ci-run-logged.py package-linux -- bash desktop/scripts/package-linux.sh
+
+      - name: Smoke-test Linux package archive and .deb (logged, no provider keys)
+        run: |
+          set -euo pipefail
+          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY WINDWAKE_CLOUD_API_KEY WINDWAKE_LOCAL_API_KEY || true
+          PYTHONPATH="desktop:/usr/lib/python3/dist-packages" \
+            python3 scripts/ci-run-logged.py package-smoke -- bash desktop/scripts/verify-linux-package.sh
+
+      - name: Stage Linux x64 test artifact with checksums
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          CI_EVENT_REF: ${{ needs.meta.outputs.event_ref }}
+          CI_PR_NUMBER: ${{ needs.meta.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          tarball="desktop/dist/linux/Windwake-linux-x86_64.tar.gz"
+          if [ ! -f "$tarball" ]; then
+            echo "error: missing Linux package $tarball" >&2
+            ls -la desktop/dist/linux 2>/dev/null || true
+            exit 1
+          fi
+          files=(--file "$tarball")
+          for deb in desktop/dist/linux/windwake_*_amd64.deb; do
+            if [ -f "$deb" ]; then
+              files+=(--file "$deb")
             fi
           done
+          python3 scripts/ci-test-artifacts.py stage --platform linux --arch x64 \
+            --version "$VERSION" --commit "$COMMIT" \
+            --out .ci-artifacts/linux "${files[@]}"
 
-      - name: Run offline privacy audit
-        run: ./scripts/check-privacy.sh
+      - name: Upload internal Linux staging artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-linux-${{ needs.meta.outputs.commit }}
+          path: .ci-artifacts/linux
+          retention-days: 3
+          if-no-files-found: error
 
-      - name: Run offline packaging regression checks
-        run: ./scripts/check-packaging-offline.sh
+      - name: Upload Linux failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windwake-failure-logs-linux-${{ needs.meta.outputs.commit }}
+          path: .ci-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
 
-  macos:
-    name: Offline checks and DMG build (Apple silicon)
-    # macos-26 is GitHub's arm64 macOS 26 image with the Xcode 26 / Swift 6.2
-    # and macOS 26 SDK needed by Windwake; fail if a runner lacks Apple silicon.
-    runs-on: macos-26
-    timeout-minutes: 40
+  windows:
+    name: Windows 11 compatible checks, desktop tests and test artifact
+    needs: meta
+    runs-on: windows-2025
+    timeout-minutes: 45
     steps:
-      - name: Check out repository
+      - name: Check out exact PR head SHA
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.meta.outputs.checkout_ref }}
           persist-credentials: false
 
-      - name: Verify Apple silicon runner and show toolchain versions
+      - name: Verify exact checked-out commit and Windows runner
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.meta.outputs.commit }}
         run: |
           set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          echo "expected commit: $EXPECTED_COMMIT"
+          echo "checked out commit: $actual"
+          echo "runner: $(uname -a)"
+          if [ "$actual" != "$EXPECTED_COMMIT" ]; then
+            echo "error: checkout $actual does not match exact PR head $EXPECTED_COMMIT" >&2
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Windows desktop Python dependencies (logged)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/ci-run-logged.py pip-upgrade -- python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci-run-logged.py pip-windows -- python -m pip install -r desktop/requirements-dev.txt -r desktop/requirements-windows.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows desktop engine and adapter tests (logged, offscreen Qt, no provider keys)
+        shell: pwsh
+        run: |
+          Remove-Item Env:OPENCODE_API_KEY, Env:OPENCODE_GO_API_KEY, Env:OPENAI_API_KEY, Env:ANTHROPIC_API_KEY, Env:DEEPSEEK_API_KEY, Env:WINDWAKE_CLOUD_API_KEY, Env:WINDWAKE_LOCAL_API_KEY -ErrorAction SilentlyContinue
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:WINDWAKE_DISABLE_HOTKEY = "1"
+          python scripts/ci-run-logged.py desktop-tests -- python -m pytest desktop/tests -q -rs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows 11 compatible test package with PyInstaller (logged)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          Remove-Item Env:OPENCODE_API_KEY, Env:OPENCODE_GO_API_KEY, Env:OPENAI_API_KEY, Env:ANTHROPIC_API_KEY, Env:DEEPSEEK_API_KEY, Env:WINDWAKE_CLOUD_API_KEY, Env:WINDWAKE_LOCAL_API_KEY -ErrorAction SilentlyContinue
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:WINDWAKE_DISABLE_HOTKEY = "1"
+          python scripts/ci-run-logged.py package-windows -- powershell -NoProfile -ExecutionPolicy Bypass -File desktop\scripts\package-windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Windows package checksums and archive layout (logged)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/ci-run-logged.py package-smoke -- python scripts/check-ci-checksums.py desktop/dist/windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Windows x64 test artifact with checksums
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          CI_EVENT_REF: ${{ needs.meta.outputs.event_ref }}
+          CI_PR_NUMBER: ${{ needs.meta.outputs.pr_number }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = "desktop/dist/windows/Windwake-windows-x64.zip"
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) {
+            Get-ChildItem -LiteralPath "desktop/dist/windows" -Recurse -ErrorAction SilentlyContinue | Out-String | Write-Output
+            throw "missing Windows package $zip"
+          }
+          $stageArgs = @(
+            "scripts/ci-test-artifacts.py", "stage",
+            "--platform", "windows", "--arch", "x64",
+            "--version", $env:VERSION, "--commit", $env:COMMIT,
+            "--out", ".ci-artifacts/windows",
+            "--file", $zip
+          )
+          Get-ChildItem -LiteralPath "desktop/dist/windows" -Filter "Windwake-Setup-*.exe" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            $stageArgs += @("--file", $_.FullName)
+          }
+          & python @stageArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload internal Windows staging artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-windows-${{ needs.meta.outputs.commit }}
+          path: .ci-artifacts/windows
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload Windows failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windwake-failure-logs-windows-${{ needs.meta.outputs.commit }}
+          path: .ci-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
+
+  macos:
+    name: macOS Apple Silicon checks, DMG and test artifact
+    needs: meta
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out exact PR head SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Verify exact commit, Apple silicon runner and toolchain versions
+        env:
+          EXPECTED_COMMIT: ${{ needs.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          echo "expected commit: $EXPECTED_COMMIT"
+          echo "checked out commit: $actual"
+          echo "runner architecture: $(uname -m)"
+          if [ "$actual" != "$EXPECTED_COMMIT" ]; then
+            echo "error: checkout $actual does not match exact PR head $EXPECTED_COMMIT" >&2
+            exit 1
+          fi
           arch="$(uname -m)"
-          echo "runner architecture: $arch"
           if [ "$arch" != "arm64" ]; then
-            echo "error: Windwake checks and packaging must run on Apple silicon (got $arch)" >&2
+            echo "error: macOS checks and packaging must run on Apple silicon (got $arch)" >&2
             exit 1
           fi
           xcodebuild -version
           swift --version
+          python3 --version
 
-      - name: Run offline privacy audit
-        run: ./scripts/check-privacy.sh
-
-      - name: Run offline Swift checks
+      - name: Run offline checks and Swift tests without provider keys (logged)
         run: |
           set -euo pipefail
           unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY || true
-          swift run OpenfallChecks
-
-      - name: Run offline voice session checks
-        run: ./scripts/check-voice-session.sh
+          python3 scripts/ci-run-logged.py offline-privacy -- bash scripts/check-privacy.sh
+          python3 scripts/ci-run-logged.py offline-packaging -- bash scripts/check-packaging-offline.sh
+          python3 scripts/ci-run-logged.py offline-capture -- bash scripts/check-capture-offline.sh
+          python3 scripts/ci-run-logged.py offline-voice -- bash scripts/check-voice-offline.sh
+          python3 scripts/ci-run-logged.py offline-readonly -- python3 scripts/check-readonly-offline.py
+          python3 scripts/ci-run-logged.py swift-checks -- swift run OpenfallChecks
+          python3 scripts/ci-run-logged.py voice-session -- bash scripts/check-voice-session.sh
 
       - name: Restore cached Afterquill speech bundle
         id: speech-cache
@@ -83,21 +429,208 @@ jobs:
           path: .build/speech-bundle
           key: macos-arm64-speech-${{ hashFiles('scripts/build-speech-helper.sh', 'scripts/verify-speech-bundle.sh') }}
 
-      - name: Build and verify pinned Afterquill speech bundle (transcription-only)
+      - name: Build and verify pinned Afterquill speech bundle (transcription-only, logged)
         if: steps.speech-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          ./scripts/build-speech-helper.sh --out .build/speech-bundle
-          ./scripts/verify-speech-bundle.sh .build/speech-bundle --expected-arch arm64
+          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY || true
+          python3 scripts/ci-run-logged.py speech-helper -- bash scripts/build-speech-helper.sh --out .build/speech-bundle
+          python3 scripts/ci-run-logged.py speech-verify -- bash scripts/verify-speech-bundle.sh .build/speech-bundle --expected-arch arm64
 
-      - name: Build release app, DMG and SHA256SUMS.txt (build only)
+      - name: Build release app, DMG and SHA256SUMS.txt (logged, build only)
         env:
-          VERSION: 0.0.1-ci
+          VERSION: ${{ needs.meta.outputs.version }}
           DIST_DIR: ${{ github.workspace }}/dist
           WINDWAKE_SPEECH_DIR: ${{ github.workspace }}/.build/speech-bundle
         run: |
           set -euo pipefail
-          ./scripts/build-app.sh
-          ./scripts/build-dmg.sh
-          (cd dist && test -f "Windwake-${VERSION}-arm64.dmg" && shasum -a 256 -c SHA256SUMS.txt)
-          ls -lh dist
+          unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY || true
+          python3 scripts/ci-run-logged.py build-app -- bash scripts/build-app.sh
+          python3 scripts/ci-run-logged.py build-dmg -- bash scripts/build-dmg.sh
+
+      - name: Verify DMG and SHA256SUMS.txt for exact test version
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          expected="Windwake-${VERSION}-arm64.dmg"
+          test -f "$expected"
+          test -f SHA256SUMS.txt
+          [ "$(wc -l < SHA256SUMS.txt | tr -d ' ')" = "1" ]
+          actual="$(shasum -a 256 "$expected" | awk '{print $1}')"
+          expected_line="$(cat SHA256SUMS.txt)"
+          [ "$expected_line" = "$actual  $expected" ]
+          shasum -a 256 -c SHA256SUMS.txt
+          hdiutil verify "$expected"
+          ls -lh
+
+      - name: Stage macOS arm64 test artifact with checksums
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          CI_EVENT_REF: ${{ needs.meta.outputs.event_ref }}
+          CI_PR_NUMBER: ${{ needs.meta.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-run-logged.py stage-macos -- \
+            python3 scripts/ci-test-artifacts.py stage --platform macos --arch arm64 \
+            --version "$VERSION" --commit "$COMMIT" \
+            --out .ci-artifacts/macos \
+            --file "dist/Windwake-${VERSION}-arm64.dmg"
+
+      - name: Upload internal macOS staging artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-macos-${{ needs.meta.outputs.commit }}
+          path: .ci-artifacts/macos
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload macOS failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windwake-failure-logs-macos-${{ needs.meta.outputs.commit }}
+          path: .ci-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
+
+  deliver:
+    name: Gate checks and deliver downloadable test artifacts
+    needs: [meta, macos, windows, linux]
+    if: ${{ always() && needs.meta.result == 'success' && needs.macos.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out exact PR head SHA for packaging scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Verify exact checked-out commit
+        env:
+          EXPECTED_COMMIT: ${{ needs.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_COMMIT" ]; then
+            echo "error: checkout $actual does not match exact PR head $EXPECTED_COMMIT" >&2
+            exit 1
+          fi
+          echo "Verified exact commit $actual"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download macOS staging artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: staging-macos-${{ needs.meta.outputs.commit }}
+          path: staging/macos
+
+      - name: Download Windows staging artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: staging-windows-${{ needs.meta.outputs.commit }}
+          path: staging/windows
+
+      - name: Download Linux staging artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: staging-linux-${{ needs.meta.outputs.commit }}
+          path: staging/linux
+
+      - name: Verify all platform artifacts, exact commit and checksums (logged)
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          CI_EVENT_REF: ${{ needs.meta.outputs.event_ref }}
+          CI_PR_NUMBER: ${{ needs.meta.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-run-logged.py finalize -- python3 scripts/ci-test-artifacts.py finalize \
+            --staging staging --out final \
+            --version "$VERSION" --commit "$COMMIT" \
+            --expected macos:arm64 --expected windows:x64 --expected linux:x64 \
+            --retention-days 30
+
+      - name: Independently verify per-platform checksum manifests (logged)
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-run-logged.py verify-macos -- python3 scripts/check-ci-checksums.py final/macos
+          python3 scripts/ci-run-logged.py verify-windows -- python3 scripts/check-ci-checksums.py final/windows
+          python3 scripts/ci-run-logged.py verify-linux -- python3 scripts/check-ci-checksums.py final/linux
+
+      - name: Upload macOS arm64 test artifact (30 day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: windwake-macos-arm64-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.commit }}
+          path: final/macos
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload Windows x64 test artifact (30 day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: windwake-windows-x64-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.commit }}
+          path: final/windows
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload Linux x64 test artifact (30 day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: windwake-linux-x64-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.commit }}
+          path: final/linux
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload combined checksums and retrieval notes (30 day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: windwake-checksums-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.commit }}
+          path: final/checksums
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Write artifact retrieval summary
+        run: |
+          set -euo pipefail
+          {
+            echo "## Windwake PR test artifacts (non-publishing)"
+            echo ""
+            echo "- Exact tested commit: \`${{ needs.meta.outputs.commit }}\`"
+            echo "- Test version: \`${{ needs.meta.outputs.version }}\`"
+            echo "- Final artifact retention: 30 days (staging 3 days, failure logs 14 days)"
+            echo "- Nothing is tagged, released, published, merged or deployed."
+            echo ""
+            echo "Download from the **Artifacts** section of this workflow run:"
+            echo ""
+            echo "- \`windwake-macos-arm64-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.commit }}\` (unsigned DMG + SHA256SUMS.txt + BUILD-INFO.txt)"
+            echo "- \`windwake-windows-x64-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.commit }}\` (Windows 11 compatible test package + SHA256SUMS.txt + BUILD-INFO.txt)"
+            echo "- \`windwake-linux-x64-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.commit }}\` (Linux x64 test package + SHA256SUMS.txt + BUILD-INFO.txt)"
+            echo "- \`windwake-checksums-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.commit }}\` (combined SHA256SUMS.txt + RETRIEVAL.txt)"
+            echo ""
+            echo "Verify each extracted artifact with \`shasum -a 256 -c SHA256SUMS.txt\`, \`sha256sum -c SHA256SUMS.txt\`, or \`python scripts/check-ci-checksums.py <dir>\`."
+            echo "See \`docs/next-ci.md\` for retrieval, verification and Windows/macOS/Linux notes."
+            echo ""
+            echo "### Combined SHA256SUMS.txt"
+            echo '```'
+            cat final/checksums/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload delivery failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windwake-failure-logs-deliver-${{ needs.meta.outputs.commit }}
+          path: .ci-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true

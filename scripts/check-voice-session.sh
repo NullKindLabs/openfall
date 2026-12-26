@@ -42,7 +42,13 @@ bin="$tmp/check-voice-session"
 swiftc -D DEBUG -swift-version 6 -o "$bin" \
   "$root/Tests/SpeechTests/WindwakeSpeechTests.swift" \
   "$root/Sources/Openfall/LocalSpeech.swift" \
-  "$root/Sources/Openfall/VoiceSession.swift"
+  "$root/Sources/Openfall/VoiceSession.swift" \
+  "$root/Sources/Openfall/SpokenResponse.swift" \
+  "$root/Sources/Openfall/VoiceText.swift" \
+  "$root/Sources/Openfall/VoiceLanguage.swift" \
+  "$root/Sources/Openfall/VoiceDictionary.swift" \
+  "$root/Sources/Openfall/VoiceFollowUp.swift" \
+  "$root/Sources/Openfall/VoicePerformance.swift"
 
 status=0
 "$bin" "$silent" "$fixture" || status=$?

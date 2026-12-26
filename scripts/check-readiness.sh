@@ -40,6 +40,7 @@ run_step() {
 }
 
 run_step "00-check-privacy" "$root/scripts/check-privacy.sh"
+run_step "00a-check-readonly" python3 "$root/scripts/check-readonly-offline.py" "$root"
 run_step "01-openfall-checks" swift run OpenfallChecks
 run_step "02-build-openfall" swift build --product Openfall
 

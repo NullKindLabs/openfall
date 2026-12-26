@@ -13,6 +13,9 @@ import OpenfallCore
   import ScreenCaptureKit
   import UniformTypeIdentifiers
 #endif
+#if canImport(IOKit)
+  import IOKit.ps
+#endif
 
 struct CaptureDisplayOption: Identifiable, Equatable, Sendable {
   let id: UInt32
@@ -107,7 +110,10 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       IsSecureEventInputEnabled()
     }
 
-    static func listTargets(exclusions: CaptureExclusions) async throws -> ShareableInventory {
+    static func listTargets(
+      exclusions: CaptureExclusions,
+      privacyPolicy: PrivacyPolicy = .default
+    ) async throws -> ShareableInventory {
       guard preflightPermission() else { throw ScreenCaptureServiceError.permissionDenied }
       let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
       let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -143,6 +149,12 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         guard !exclusions.isOwnApp(bundleID: owner.bundleIdentifier, name: ownerName),
           !exclusions.isAlwaysBlocked(name: ownerName, bundleID: owner.bundleIdentifier)
         else { return nil }
+        if privacyPolicy.excludePrivateBrowsing,
+          PrivateBrowsingDetector.isPrivateBrowsingWindow(
+            appName: ownerName, bundleID: owner.bundleIdentifier, windowTitle: window.title)
+        {
+          return nil
+        }
         return CaptureWindowOption(
           windowID: window.windowID,
           appName: ownerName,
@@ -163,7 +175,8 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       frontTaskBundleID: String?,
       frontTaskPID: pid_t?,
       frontTaskWindowTitle: String? = nil,
-      allowedTaskApps: Set<String>
+      allowedTaskApps: Set<String>,
+      privacyPolicy: PrivacyPolicy = .default
     ) async throws -> (filter: SCContentFilter, meta: ResolvedCaptureMetadata, width: Int, height: Int) {
       let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
       let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -217,6 +230,12 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         guard !exclusions.isExcludedWindow(windowID: window.windowID, ownerName: appName, ownerBundleID: bundleID) else {
           throw ScreenCaptureServiceError.targetExcluded(appName)
         }
+        if privacyPolicy.excludePrivateBrowsing,
+          PrivateBrowsingDetector.isPrivateBrowsingWindow(
+            appName: appName, bundleID: bundleID, windowTitle: window.title)
+        {
+          throw ScreenCaptureServiceError.targetExcluded("Private browsing window")
+        }
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let meta = ResolvedCaptureMetadata(
           targetAppName: appName,
@@ -249,6 +268,12 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         guard !exclusions.isExcludedWindow(windowID: window.windowID, ownerName: resolvedName, ownerBundleID: resolvedBundle) else {
           throw ScreenCaptureServiceError.targetExcluded(resolvedName)
         }
+        if privacyPolicy.excludePrivateBrowsing,
+          PrivateBrowsingDetector.isPrivateBrowsingWindow(
+            appName: resolvedName, bundleID: resolvedBundle, windowTitle: window.title)
+        {
+          throw ScreenCaptureServiceError.targetExcluded("Private browsing window")
+        }
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let meta = ResolvedCaptureMetadata(
           targetAppName: resolvedName,
@@ -275,8 +300,15 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         guard let display = content.displays.first else {
           throw ScreenCaptureServiceError.targetNotFound("display")
         }
-        let excludedWindows = content.windows.filter {
-          exclusions.userExcludedWindowIDs.contains($0.windowID)
+        let excludedWindows = content.windows.filter { window in
+          if exclusions.userExcludedWindowIDs.contains(window.windowID) { return true }
+          if privacyPolicy.excludePrivateBrowsing {
+            let owner = window.owningApplication
+            return PrivateBrowsingDetector.isPrivateBrowsingWindow(
+              appName: owner?.applicationName, bundleID: owner?.bundleIdentifier,
+              windowTitle: window.title)
+          }
+          return false
         }
         let filter = SCContentFilter(
           display: display,
@@ -304,11 +336,19 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         let excludedWindows = content.windows.filter { window in
           let owner = window.owningApplication
           if owner?.processID == ownPID { return true }
-          return exclusions.isExcludedWindow(
+          if exclusions.isExcludedWindow(
             windowID: window.windowID,
             ownerName: owner?.applicationName,
             ownerBundleID: owner?.bundleIdentifier
-          )
+          ) { return true }
+          if privacyPolicy.excludePrivateBrowsing,
+            PrivateBrowsingDetector.isPrivateBrowsingWindow(
+              appName: owner?.applicationName, bundleID: owner?.bundleIdentifier,
+              windowTitle: window.title)
+          {
+            return true
+          }
+          return false
         }
         let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
         let meta = ResolvedCaptureMetadata(
@@ -345,7 +385,8 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       height: Int,
       policy: CapturePolicy,
       forLiveStream: Bool,
-      recordingReplay: Bool
+      recordingReplay: Bool,
+      framesPerSecond: Int32? = nil
     ) -> SCStreamConfiguration {
       let scaled = scaledDimensions(width: width, height: height, maxDimension: policy.maxImageDimension)
       let config = SCStreamConfiguration()
@@ -359,7 +400,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       config.scalesToFit = true
       config.queueDepth = forLiveStream ? 3 : 1
       if forLiveStream {
-        let fps: Int32 = recordingReplay ? 15 : 2
+        let fps: Int32 = max(1, framesPerSecond ?? (recordingReplay ? 15 : 2))
         config.minimumFrameInterval = CMTime(value: 1, timescale: fps)
       }
       return config
@@ -372,7 +413,9 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       frontTaskPID: pid_t?,
       frontTaskWindowTitle: String? = nil,
       allowedTaskApps: Set<String>,
-      taskID: UUID?
+      taskID: UUID?,
+      privacyPolicy: PrivacyPolicy = .default,
+      redactionPlan: ScreenshotRedactionPlan = ScreenshotRedactionPlan()
     ) async throws -> (frame: CapturedFrame, meta: ResolvedCaptureMetadata) {
       guard preflightPermission() else { throw ScreenCaptureServiceError.permissionDenied }
       guard !isSecureInputActive() else { throw ScreenCaptureServiceError.sensitiveInputActive }
@@ -384,7 +427,8 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         frontTaskBundleID: frontTaskBundleID,
         frontTaskPID: frontTaskPID,
         frontTaskWindowTitle: frontTaskWindowTitle,
-        allowedTaskApps: allowedTaskApps
+        allowedTaskApps: allowedTaskApps,
+        privacyPolicy: privacyPolicy
       )
       try Task.checkCancellation()
       guard !isSecureInputActive() else { throw ScreenCaptureServiceError.sensitiveInputActive }
@@ -401,7 +445,10 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       )
       try Task.checkCancellation()
       guard !isSecureInputActive() else { throw ScreenCaptureServiceError.sensitiveInputActive }
-      guard let encoded = encodeJPEG(image, maxDimension: policy.maxImageDimension, maxBytes: policy.maxImageBytes) else {
+      guard let encoded = encodeJPEG(
+        image, maxDimension: policy.maxImageDimension, maxBytes: policy.maxImageBytes,
+        redactionPlan: redactionPlan
+      ) else {
         throw ScreenCaptureServiceError.encodingFailed
       }
       let frame = CapturedFrame(
@@ -424,12 +471,47 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       return (frame, resolved.meta)
     }
 
+    /// Applies opaque redaction rectangles (normalized top-left coordinates) before encoding.
+    /// Fails closed (returns nil) instead of returning an unredacted image when redaction is
+    /// requested and the bitmap context cannot be created.
+    static func applyingRedaction(_ image: CGImage, plan: ScreenshotRedactionPlan) -> CGImage? {
+      guard plan.hasWork else { return image }
+      let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+      guard let context = CGContext(
+        data: nil,
+        width: image.width,
+        height: image.height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+      ) else { return nil }
+      let fullRect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+      if plan.redactWholeFrame {
+        context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        context.fill(fullRect)
+        return context.makeImage()
+      }
+      context.draw(image, in: fullRect)
+      context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+      for region in plan.regions where region.isValid {
+        let width = CGFloat(region.width) * CGFloat(image.width)
+        let height = CGFloat(region.height) * CGFloat(image.height)
+        let x = CGFloat(region.x) * CGFloat(image.width)
+        let y = (1 - CGFloat(region.y) - CGFloat(region.height)) * CGFloat(image.height)
+        context.fill(CGRect(x: x, y: y, width: width, height: height))
+      }
+      return context.makeImage()
+    }
+
     static func encodeJPEG(
       _ cgImage: CGImage,
       maxDimension: Int,
-      maxBytes: Int
+      maxBytes: Int,
+      redactionPlan: ScreenshotRedactionPlan = ScreenshotRedactionPlan()
     ) -> (data: Data, width: Int, height: Int)? {
       let sized = resizeIfNeeded(cgImage, maxDimension: maxDimension) ?? cgImage
+      guard let redacted = applyingRedaction(sized, plan: redactionPlan) else { return nil }
       let qualities: [CGFloat] = [0.78, 0.62, 0.46, 0.32]
       for quality in qualities {
         let buffer = NSMutableData()
@@ -440,11 +522,11 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
           nil
         ) else { return nil }
         let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-        CGImageDestinationAddImage(dest, sized, props as CFDictionary)
+        CGImageDestinationAddImage(dest, redacted, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { continue }
         let data = buffer as Data
         if data.count <= maxBytes {
-          return (data, sized.width, sized.height)
+          return (data, redacted.width, redacted.height)
         }
       }
       return nil
@@ -473,12 +555,63 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
     fileprivate static func jpegFromPixelBuffer(
       _ pixelBuffer: CVPixelBuffer,
       maxDimension: Int,
-      maxBytes: Int
+      maxBytes: Int,
+      redactionPlan: ScreenshotRedactionPlan = ScreenshotRedactionPlan()
     ) -> (data: Data, width: Int, height: Int)? {
       let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
       let context = CIContext(options: [.useSoftwareRenderer: false])
       guard let cgImage = context.createCGImage(ciImage, from: ciImage.extent) else { return nil }
-      return encodeJPEG(cgImage, maxDimension: maxDimension, maxBytes: maxBytes)
+      return encodeJPEG(
+        cgImage, maxDimension: maxDimension, maxBytes: maxBytes, redactionPlan: redactionPlan)
+    }
+
+    /// Current macOS power/thermal snapshot used for adaptive sampling and battery savings.
+    static func currentPowerState() -> PowerState {
+      let process = ProcessInfo.processInfo
+      let thermal: PowerState.ThermalState
+      switch process.thermalState {
+      case .nominal: thermal = .nominal
+      case .fair: thermal = .fair
+      case .serious: thermal = .serious
+      case .critical: thermal = .critical
+      @unknown default: thermal = .serious
+      }
+      var batteryLevel: Double?
+      var onBattery: Bool?
+      #if canImport(IOKit)
+        if let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let sources = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef]
+        {
+          for source in sources {
+            guard
+              let rawDescription = IOPSGetPowerSourceDescription(blob, source)?
+                .takeUnretainedValue()
+            else { continue }
+            let description = rawDescription as NSDictionary
+            let typeKey = kIOPSTypeKey as String
+            let batteryType = kIOPSInternalBatteryType as String
+            guard (description[typeKey] as? String) == batteryType else { continue }
+            let currentKey = kIOPSCurrentCapacityKey as String
+            let maxKey = kIOPSMaxCapacityKey as String
+            let stateKey = kIOPSPowerSourceStateKey as String
+            let batteryValue = kIOPSBatteryPowerValue as String
+            if let current = description[currentKey] as? Int,
+              let maximum = description[maxKey] as? Int, maximum > 0
+            {
+              batteryLevel = min(max(Double(current) / Double(maximum), 0), 1)
+              if let state = description[stateKey] as? String {
+                onBattery = state == batteryValue
+              }
+              break
+            }
+          }
+        }
+      #endif
+      return PowerState(
+        batteryLevel: batteryLevel,
+        isLowPowerMode: process.isLowPowerModeEnabled,
+        thermalState: thermal,
+        isOnBattery: onBattery)
     }
 
     fileprivate static func signatureFromPixelBuffer(_ pixelBuffer: CVPixelBuffer) -> VisualFrameSignature? {
@@ -523,6 +656,9 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
     private let onStats: @Sendable (Stats) -> Void
     private let onError: @Sendable (String) -> Void
     private let onReplayFinished: @Sendable (ScreenReplayRecord) -> Void
+    private let redactionPlan: ScreenshotRedactionPlan
+    private let performancePolicy: PerformancePolicy
+    private let powerProvider: () -> PowerState
 
     private var stream: SCStream?
     private var recordingOutput: SCRecordingOutput?
@@ -530,7 +666,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
     private var replayVideoURL: URL?
     private var replayRelativePath: String?
     private var recordingStartedAt: Date?
-    private var detector: FrameChangeDetector
+    private var sampler: AdaptiveFrameSampler
     private var frameBuffer: BoundedFrameBuffer<CapturedFrame>
     private var frameEpoch: UInt64 = 0
     private var isStopped = false
@@ -548,7 +684,10 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       sensitivityCheck: @escaping @Sendable () -> Bool,
       onStats: @escaping @Sendable (Stats) -> Void,
       onError: @escaping @Sendable (String) -> Void,
-      onReplayFinished: @escaping @Sendable (ScreenReplayRecord) -> Void
+      onReplayFinished: @escaping @Sendable (ScreenReplayRecord) -> Void,
+      redactionPlan: ScreenshotRedactionPlan = ScreenshotRedactionPlan(),
+      performancePolicy: PerformancePolicy = .default,
+      powerProvider: @escaping () -> PowerState = { PowerState() }
     ) {
       self.policy = policy
       self.meta = meta
@@ -558,10 +697,13 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       self.onStats = onStats
       self.onError = onError
       self.onReplayFinished = onReplayFinished
-      self.detector = FrameChangeDetector(
-        threshold: policy.changeThreshold,
-        minimumIntervalSeconds: policy.sampleIntervalSeconds
-      )
+      self.redactionPlan = redactionPlan
+      self.performancePolicy = performancePolicy
+      self.powerProvider = powerProvider
+      var sampling = performancePolicy.adaptiveSampling
+      sampling.baseIntervalSeconds = min(max(policy.sampleIntervalSeconds, 0.25), 30.0)
+      sampling.maximumIntervalSeconds = max(sampling.maximumIntervalSeconds, sampling.baseIntervalSeconds)
+      self.sampler = AdaptiveFrameSampler(threshold: policy.changeThreshold, policy: sampling)
       self.frameBuffer = BoundedFrameBuffer(capacity: policy.maxBufferedFrames)
       super.init()
     }
@@ -569,13 +711,19 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
     // Consume the non-Sendable filter on the caller's actor before suspending.
     @MainActor
     func configure(filter: SCContentFilter, width: Int, height: Int) throws {
-      let recordVideo = policy.localReplayRecordingEnabled
+      let replayRequested = policy.localReplayRecordingEnabled
+      let plan = PerformanceAdvisor.plan(
+        policy: performancePolicy, power: powerProvider(), mode: policy.mode,
+        replayRequested: replayRequested)
+      let recordVideo = replayRequested && plan.allowReplayRecording
+      let targetFPS = recordVideo ? plan.recordingFramesPerSecond : plan.liveFramesPerSecond
       let config = ScreenCaptureService.makeStreamConfiguration(
         width: width,
         height: height,
         policy: policy,
         forLiveStream: true,
-        recordingReplay: recordVideo
+        recordingReplay: recordVideo,
+        framesPerSecond: Int32(max(1, targetFPS))
       )
       let stream = SCStream(filter: filter, configuration: config, delegate: self)
       try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -648,7 +796,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         throw CancellationError()
       }
 
-      if policy.localReplayRecordingEnabled {
+      if lock.withLock({ recordingOutput != nil }) {
         startCapMonitor()
       }
       emitStats()
@@ -658,15 +806,15 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       lock.lock()
       frameEpoch &+= 1
       frameBuffer.clear()
-      detector.reset()
+      sampler.reset()
       lock.unlock()
     }
 
-    func takeLatestFrame() -> CapturedFrame? {
+    func takeLatestFrame() -> (frame: CapturedFrame, redaction: ScreenshotRedactionAttestation)? {
       lock.lock()
       defer { lock.unlock() }
-      guard !isStopped else { return nil }
-      return frameBuffer.takeLatest()
+      guard !isStopped, let frame = frameBuffer.takeLatest() else { return nil }
+      return (frame, redactionPlan.attestation)
     }
 
     @discardableResult
@@ -784,7 +932,7 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       if let id = replaySessionID, let url = replayVideoURL, let rel = replayRelativePath,
         let startedAt = recordingStartedAt
       {
-        details = (id, url, rel, startedAt, detector.sampledCount)
+        details = (id, url, rel, startedAt, sampler.sampledCount)
         replaySessionID = nil
         replayVideoURL = nil
         replayRelativePath = nil
@@ -830,9 +978,9 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       }
       let seconds = recordingStartedAt.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0
       let stats = Stats(
-        sampledFrames: detector.sampledCount,
-        droppedIdleFrames: detector.skippedIdleCount,
-        droppedCooldownFrames: detector.skippedCooldownCount,
+        sampledFrames: sampler.sampledCount,
+        droppedIdleFrames: sampler.skippedIdleCount,
+        droppedCooldownFrames: sampler.skippedCooldownCount,
         isRecording: recordingOutput != nil,
         recordingSeconds: seconds
       )
@@ -888,7 +1036,8 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
         lock.unlock()
         return
       }
-      let eval = detector.evaluate(signature: signature, at: nowSeconds)
+      let eval = sampler.evaluate(
+        signature: signature, at: nowSeconds, power: powerProvider())
       lock.unlock()
       guard eval.shouldSample else {
         emitStats()
@@ -898,7 +1047,8 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
       guard let encoded = ScreenCaptureService.jpegFromPixelBuffer(
         pixelBuffer,
         maxDimension: policy.maxImageDimension,
-        maxBytes: policy.maxImageBytes
+        maxBytes: policy.maxImageBytes,
+        redactionPlan: redactionPlan
       ) else { return }
 
       if sensitivityCheck() {
@@ -1034,5 +1184,6 @@ enum ScreenCaptureServiceError: LocalizedError, Sendable {
     static func preflightPermission() -> Bool { false }
     static func requestPermission() -> Bool { false }
     static func isSecureInputActive() -> Bool { false }
+    static func currentPowerState() -> PowerState { PowerState() }
   }
 #endif

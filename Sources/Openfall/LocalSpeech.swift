@@ -5,6 +5,9 @@
 #endif
 import Dispatch
 import Foundation
+#if os(macOS)
+  import IOKit.ps
+#endif
 import Observation
 
 // MARK: - Errors
@@ -1330,7 +1333,8 @@ final class AfterquillTranscriber: SpeechTranscribing, @unchecked Sendable {
   }
 
   static func sanitizeLanguage(_ code: String) -> String {
-    let lower = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let mapped = SpeechLanguageOption.whisperCode(for: code)
+    let lower = mapped.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !lower.isEmpty, lower.count <= 16,
       lower.utf8.allSatisfy({
         ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 45
@@ -1744,12 +1748,52 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   }
 }
 
+// MARK: - Power Source Monitoring
+
+enum SpeechPowerMonitor {
+  /// True when the Mac is running from a battery. Falls back to false when IOKit has no
+  /// power-source description (desktop Macs, unavailable sandbox).
+  static func isOnBatteryPower() -> Bool {
+    #if os(macOS)
+      guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+        let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
+      else { return false }
+      for source in sources {
+        guard
+          let description = IOPSGetPowerSourceDescription(snapshot, source)?
+            .takeUnretainedValue() as? [String: Any]
+        else { continue }
+        if let state = description[kIOPSPowerSourceStateKey as String] as? String,
+          state == (kIOPSBatteryPowerValue as String)
+        {
+          return true
+        }
+      }
+      return false
+    #else
+      return false
+    #endif
+  }
+
+  static func thermalPressure() -> ThermalPressure {
+    switch ProcessInfo.processInfo.thermalState {
+    case .nominal: .nominal
+    case .fair: .fair
+    case .serious: .serious
+    case .critical: .critical
+    @unknown default: .nominal
+    }
+  }
+}
+
 // MARK: - Observable Service Coordinator
 
 @MainActor @Observable final class LocalSpeechService {
   static let shared = LocalSpeechService()
   nonisolated static let defaultModelID = "whisper-small-q5_1"
   static let languageKey = "windwake.speech.language"
+  static let performanceKey = "windwake.speech.performance"
+  static let dictionaryFileName = "personal-dictionary.json"
 
   private(set) var readiness: SpeechReadiness
   private(set) var catalogModels: [SpeechModelDescriptor] = []
@@ -1762,6 +1806,18 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   private(set) var installingModelID: String?
   private(set) var installProgressText = ""
   private(set) var lastError: String?
+  private(set) var performance = SpeechPerformanceSettings()
+  private(set) var latencySummary = SpeechLatencySummary.empty
+  private(set) var latencySamples: [SpeechLatencySample] = []
+  private(set) var isWarmHelperRunning = false
+  private(set) var isWarming = false
+  private(set) var warmHelperAvailable = false
+  private(set) var lastWarmupSummary: String?
+  private(set) var isOnBattery = false
+  private(set) var isLowPowerMode = false
+  private(set) var thermalPressure: ThermalPressure = .nominal
+  private(set) var personalDictionary = PersonalDictionary.empty
+  private(set) var dictionaryNotice: String?
 
   var isReady: Bool { readiness.isReady }
   var compatibleInstalledModels: [SpeechModelDescriptor] {
@@ -1770,6 +1826,25 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   var selectedModel: SpeechModelDescriptor? {
     guard let selectedModelID else { return nil }
     return compatibleInstalledModels.first { $0.id == selectedModelID }
+  }
+  var languageOption: SpeechLanguageOption {
+    SpeechLanguageOption.resolve(language)
+  }
+  var performanceDecision: SpeechPerformanceDecision {
+    SpeechPowerPolicy.decide(
+      settings: performance,
+      power: SpeechPowerInput(
+        isLowPowerMode: isLowPowerMode, isOnBattery: isOnBattery, thermal: thermalPressure))
+  }
+  var allowsPartialTranscription: Bool { performanceDecision.allowsPartialTranscription }
+  var allowsWarmHelper: Bool { performanceDecision.allowsWarmHelper }
+  var performanceSummary: String {
+    var parts: [String] = []
+    parts.append(performanceDecision.allowsWarmHelper ? "Warm helper on" : "Warm helper off")
+    parts.append(
+      performanceDecision.allowsPartialTranscription ? "Partial text on" : "Partial text off")
+    if let reason = performanceDecision.reason { parts.append(reason) }
+    return parts.joined(separator: " · ")
   }
 
   @ObservationIgnored let runtimePaths: SpeechRuntimePaths
@@ -1784,6 +1859,9 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
   @ObservationIgnored private var installTask: Task<Void, Never>?
   @ObservationIgnored private var activeTranscriptionTask: Task<SpeechTranscript, Error>?
+  @ObservationIgnored private var latencyTracker = SpeechLatencyTracker()
+  @ObservationIgnored private var warmIdleTask: Task<Void, Never>?
+  @ObservationIgnored private var warmTask: Task<Bool, Never>?
 
   init(
     runtimePaths: SpeechRuntimePaths = .bundleDefault(),
@@ -1813,9 +1891,21 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       )
     self.migrationNotice = SpeechPreferencesMigration.run(defaults: userDefaults)
     self.selectedModelID = userDefaults.string(forKey: SpeechPreferencesMigration.selectedModelKey)
-    self.language = AfterquillTranscriber.sanitizeLanguage(
+    self.language = SpeechLanguageOption.normalizedSetting(
       userDefaults.string(forKey: Self.languageKey) ?? "auto"
     )
+    if let data = userDefaults.data(forKey: Self.performanceKey),
+      let saved = try? JSONDecoder().decode(SpeechPerformanceSettings.self, from: data)
+    {
+      self.performance = saved
+    }
+    if let savedDictionary = Self.loadDictionary(at: dataDirectory) {
+      self.personalDictionary = savedDictionary
+    }
+    self.warmHelperAvailable = runtimePaths.warmHelperURL != nil
+    self.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    self.isOnBattery = SpeechPowerMonitor.isOnBatteryPower()
+    self.thermalPressure = SpeechPowerMonitor.thermalPressure()
     self.readiness =
       runtimePaths.validate(requireSandbox: requireSandbox) ?? .noModelInstalled
   }
@@ -1888,9 +1978,276 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   }
 
   func setLanguage(_ code: String) {
-    let sanitized = AfterquillTranscriber.sanitizeLanguage(code)
-    language = sanitized
-    defaults.set(sanitized, forKey: Self.languageKey)
+    let normalized = SpeechLanguageOption.normalizedSetting(code)
+    language = normalized
+    defaults.set(normalized, forKey: Self.languageKey)
+  }
+
+  // MARK: Performance, power, warm helper & latency
+
+  func updatePerformance(_ change: (inout SpeechPerformanceSettings) -> Void) {
+    var next = performance
+    change(&next)
+    performance = next
+    persistPerformance()
+    refreshPowerState()
+    if performanceDecision.allowsWarmHelper {
+      warmIdleTask?.cancel()
+      warmIdleTask = nil
+    } else {
+      releaseWarmState()
+    }
+  }
+
+  func setWarmHelperEnabled(_ enabled: Bool) {
+    updatePerformance { $0.warmHelperEnabled = enabled }
+    if enabled {
+      Task { @MainActor [weak self] in
+        _ = await self?.warmUpIfAppropriate()
+      }
+    }
+  }
+
+  func setPartialTranscriptionEnabled(_ enabled: Bool) {
+    updatePerformance { $0.partialTranscriptionEnabled = enabled }
+  }
+
+  func setBatterySaverEnabled(_ enabled: Bool) {
+    updatePerformance { $0.batterySaverEnabled = enabled }
+  }
+
+  func setAllowWarmHelperOnBattery(_ enabled: Bool) {
+    updatePerformance { $0.allowWarmHelperOnBattery = enabled }
+  }
+
+  func setBoostsQuietSpeech(_ enabled: Bool) {
+    updatePerformance { $0.boostsQuietSpeech = enabled }
+  }
+
+  func setSensitivity(_ sensitivity: SpeechSensitivity) {
+    updatePerformance { $0.sensitivity = sensitivity }
+  }
+
+  func refreshPowerState() {
+    let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    let battery = SpeechPowerMonitor.isOnBatteryPower()
+    let thermal = SpeechPowerMonitor.thermalPressure()
+    if lowPower != isLowPowerMode { isLowPowerMode = lowPower }
+    if battery != isOnBattery { isOnBattery = battery }
+    if thermal != thermalPressure { thermalPressure = thermal }
+    if !performanceDecision.allowsWarmHelper, isWarmHelperRunning || isWarming {
+      releaseWarmState()
+    }
+  }
+
+  private func persistPerformance() {
+    guard let data = try? JSONEncoder().encode(performance) else { return }
+    defaults.set(data, forKey: Self.performanceKey)
+  }
+
+  func releaseWarmState() {
+    warmIdleTask?.cancel()
+    warmIdleTask = nil
+    warmTask?.cancel()
+    warmTask = nil
+    isWarmHelperRunning = false
+    isWarming = false
+  }
+
+  /// Warms the bundled local speech runtime with a tiny private silent WAV through the verified
+  /// Afterquill transcriber, so the first real phrase does not pay model/pipeline setup.
+  /// The bundled `hewn-whisper-helper` presence is checked and gated; when idle or when power
+  /// policy says no (Low Power Mode, battery saver, thermal pressure) the warm state is released.
+  @discardableResult
+  func warmUpIfAppropriate() async -> Bool {
+    if let warmTask { return await warmTask.value }
+    refreshPowerState()
+    guard performanceDecision.allowsWarmHelper, warmHelperAvailable, !isWarming,
+      !isTranscribing, !isWarmHelperRunning
+    else { return false }
+    guard isReady, runtimePaths.validate(requireSandbox: requireSandbox) == nil,
+      let modelID = resolvedActiveModelID()
+    else { return false }
+    isWarming = true
+    warmIdleTask?.cancel()
+    warmIdleTask = nil
+    let probe = Task { @MainActor [weak self] in
+      guard let self else { return false }
+      return await self.runWarmupProbe(modelID: modelID)
+    }
+    warmTask = probe
+    let result = await probe.value
+    if warmTask == nil || !isWarming { warmTask = nil }
+    return result
+  }
+
+  private func runWarmupProbe(modelID: String) async -> Bool {
+    let directory: URL
+    do {
+      directory = try SpeechTempFiles.createPrivateDirectory(prefix: "WindwakeWarmup")
+    } catch {
+      isWarming = false
+      warmTask = nil
+      return false
+    }
+    defer {
+      SpeechTempFiles.removeIfPresent(directory)
+      isWarming = false
+      warmTask = nil
+    }
+    guard
+      let file = try? SpeechTempFiles.writePrivateWAV(
+        Self.warmupWAV(), in: directory, name: "warmup.wav")
+    else { return false }
+    let started = Date()
+    var warmed = false
+    do {
+      _ = try await transcriber.transcribe(
+        wavURL: file, modelID: modelID, language: "auto", timeout: .seconds(20))
+      warmed = true
+    } catch SpeechError.noSpeech {
+      // Silence is expected for the warm-up probe; the model and pipeline still loaded.
+      warmed = true
+    } catch SpeechError.busy {
+      warmed = false
+    } catch is CancellationError {
+      warmed = false
+    } catch {
+      lastWarmupSummary = "Warm-up failed: \(error.localizedDescription)"
+      warmed = false
+    }
+    guard warmed, !Task.isCancelled else { return false }
+    isWarmHelperRunning = true
+    let elapsedMs = max(0, Date().timeIntervalSince(started) * 1000)
+    lastWarmupSummary = String(format: "Warm in %.0f ms", elapsedMs)
+    scheduleWarmIdleRelease()
+    return true
+  }
+
+  private func scheduleWarmIdleRelease() {
+    warmIdleTask?.cancel()
+    let seconds = min(max(performance.idleReleaseSeconds, 10), 600)
+    let milliseconds = Int(seconds * 1000)
+    warmIdleTask = Task { @MainActor [weak self] in
+      do {
+        try await Task.sleep(for: .milliseconds(milliseconds))
+      } catch {
+        return
+      }
+      guard let self else { return }
+      self.isWarmHelperRunning = false
+      self.warmIdleTask = nil
+    }
+  }
+
+  private static func warmupWAV() -> Data {
+    let sampleCount = 1_920  // 120 ms at 16 kHz mono 16-bit PCM
+    let dataSize = UInt32(sampleCount * 2)
+    var data = Data(capacity: 44 + sampleCount * 2)
+    func add<T: FixedWidthInteger>(_ value: T) {
+      withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+    }
+    data.append(contentsOf: "RIFF".utf8)
+    add(UInt32(36) + dataSize)
+    data.append(contentsOf: "WAVEfmt ".utf8)
+    add(UInt32(16))
+    add(UInt16(1))
+    add(UInt16(1))
+    add(UInt32(16_000))
+    add(UInt32(32_000))
+    add(UInt16(2))
+    add(UInt16(16))
+    data.append(contentsOf: "data".utf8)
+    add(dataSize)
+    data.append(Data(count: sampleCount * 2))
+    return data
+  }
+
+  func recordLatency(_ sample: SpeechLatencySample) {
+    latencyTracker.record(sample)
+    latencySamples = latencyTracker.samples
+    latencySummary = latencyTracker.summary
+  }
+
+  func resetLatencyStats() {
+    latencyTracker.reset()
+    latencySamples = []
+    latencySummary = .empty
+  }
+
+  // MARK: Personal dictionary (local only)
+
+  func applyPersonalDictionary(to text: String) -> DictionaryApplication {
+    personalDictionary.apply(to: text)
+  }
+
+  @discardableResult
+  func addDictionaryEntry(spoken: String, replacement: String, isSnippet: Bool) -> Bool {
+    var next = personalDictionary
+    guard next.upsert(spoken: spoken, replacement: replacement, isSnippet: isSnippet) != nil else {
+      dictionaryNotice =
+        "Enter a spoken phrase (up to 60 characters) and a replacement (up to 2,000 characters)."
+      return false
+    }
+    personalDictionary = next
+    persistDictionary()
+    dictionaryNotice = nil
+    return true
+  }
+
+  func removeDictionaryEntry(id: UUID) {
+    var next = personalDictionary
+    next.remove(id: id)
+    personalDictionary = next
+    persistDictionary()
+  }
+
+  func setDictionaryEntryEnabled(id: UUID, isEnabled: Bool) {
+    var next = personalDictionary
+    next.setEnabled(id: id, isEnabled: isEnabled)
+    personalDictionary = next
+    persistDictionary()
+  }
+
+  func importDictionary(from data: Data) -> Bool {
+    do {
+      personalDictionary = try PersonalDictionary.decode(from: data)
+      persistDictionary()
+      dictionaryNotice = nil
+      return true
+    } catch {
+      dictionaryNotice = "That file isn’t a valid Windwake personal dictionary."
+      return false
+    }
+  }
+
+  func exportDictionaryData() -> Data? {
+    try? personalDictionary.encodedJSON()
+  }
+
+  func clearDictionaryNotice() {
+    dictionaryNotice = nil
+  }
+
+  private func persistDictionary() {
+    let url = dataDirectory.appendingPathComponent(Self.dictionaryFileName, isDirectory: false)
+    do {
+      try FileManager.default.createDirectory(
+        at: dataDirectory, withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+      let data = try personalDictionary.encodedJSON()
+      try data.write(to: url, options: [.atomic])
+      try? FileManager.default.setAttributes(
+        [.posixPermissions: 0o600], ofItemAtPath: url.path(percentEncoded: false))
+    } catch {
+      dictionaryNotice = "Could not save the personal dictionary."
+    }
+  }
+
+  private static func loadDictionary(at directory: URL) -> PersonalDictionary? {
+    let url = directory.appendingPathComponent(dictionaryFileName, isDirectory: false)
+    guard let data = try? Data(contentsOf: url), data.count <= 2_000_000 else { return nil }
+    return try? PersonalDictionary.decode(from: data)
   }
 
   func installModel(_ id: String) async {
@@ -1977,7 +2334,8 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     _ wavURL: URL,
     language overrideLanguage: String? = nil,
     modelID overrideModelID: String? = nil,
-    timeout: Duration = .seconds(180)
+    timeout: Duration = .seconds(180),
+    isProvisional: Bool = false
   ) async throws -> SpeechTranscript {
     if let runtimeProblem = runtimePaths.validate(requireSandbox: requireSandbox) {
       readiness = runtimeProblem
@@ -1999,11 +2357,20 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       readiness = .selectedModelMissing(modelID)
       throw SpeechError.modelUnavailable(modelID)
     }
+    if let warm = warmTask {
+      // A real phrase always wins over a warm-up probe.
+      warm.cancel()
+      _ = await warm.value
+      warmTask = nil
+    }
     guard !isTranscribing else {
       throw SpeechError.busy
     }
 
     let lang = AfterquillTranscriber.sanitizeLanguage(overrideLanguage ?? language)
+    let startedAt = Date()
+    let audioInfo = try? SpeechWAVValidator.validateFile(at: wavURL)
+    let warmAtStart = isWarmHelperRunning
     let runner = transcriber
     isTranscribing = true
     let task = Task.detached(priority: .userInitiated) {
@@ -2016,11 +2383,25 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       }
       isTranscribing = false
     }
-    return try await withTaskCancellationHandler {
+    let transcript = try await withTaskCancellationHandler {
       try await task.value
     } onCancel: {
       task.cancel()
     }
+    let elapsedMs = max(0, Date().timeIntervalSince(startedAt) * 1000)
+    let workerMs = (transcript.workerElapsedMs ?? transcript.totalElapsedMs).map { Double($0) }
+    recordLatency(
+      SpeechLatencySample(
+        modelID: transcript.modelID,
+        audioDurationMs: (audioInfo?.durationSeconds ?? 0) * 1000,
+        workerElapsedMs: workerMs,
+        totalElapsedMs: elapsedMs,
+        wasProvisional: isProvisional,
+        wasWarm: warmAtStart,
+        usedDictionary: false,
+        at: Date()
+      ))
+    return transcript
   }
 
   func cancelTranscription() {

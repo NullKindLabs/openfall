@@ -12,8 +12,7 @@ struct ModelPickerView: View {
   @State private var customError: String?
 
   private var filteredModels: [ModelDescriptor] {
-    guard let models = providers.catalog?.models else { return [] }
-    return models.filter { $0.matches(search: query) }
+    providers.displayedModels.filter { $0.matches(search: query) }
   }
 
   var body: some View {
@@ -72,8 +71,7 @@ struct ModelPickerView: View {
             .font(Look.ours(11.5, .medium))
         }
       }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
+      .buttonStyle(WordButton())
       .disabled(providers.isLoadingCatalog || (providers.provider == .chatGPT && providers.activeChatGPTProfile == nil))
       .accessibilityLabel("Refresh model catalog")
     }
@@ -94,8 +92,7 @@ struct ModelPickerView: View {
         providers.keepMissingModelAsCustom()
         onSelected?()
       }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
+      .buttonStyle(WordButton())
     }
     .padding(9)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -138,9 +135,13 @@ struct ModelPickerView: View {
         .accessibilityLabel("Clear search")
       }
     }
-    .padding(.horizontal, 8)
-    .padding(.vertical, 6)
-    .background(Look.fill, in: RoundedRectangle(cornerRadius: 8))
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
+    .background(Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .strokeBorder(Look.line, lineWidth: 0.8)
+    }
   }
 
   @ViewBuilder private var modelList: some View {
@@ -190,7 +191,7 @@ struct ModelPickerView: View {
             .lineLimit(1)
           if model.displayName != model.id {
             Text(model.id)
-              .font(.system(size: 10.5, design: .monospaced))
+              .font(Look.mono(10.5, .regular))
               .foregroundStyle(Look.quiet)
               .lineLimit(1)
           }
@@ -200,10 +201,17 @@ struct ModelPickerView: View {
           Text("Unverified")
             .font(Look.ours(10, .medium))
             .foregroundStyle(Look.amber)
-        } else if model.capabilities.supportsReasoning && !model.capabilities.reasoningEfforts.isEmpty {
-          Text("Reasoning")
-            .font(Look.ours(10, .medium))
-            .foregroundStyle(Look.quiet)
+        } else {
+          if model.capabilities.supportsImageInput {
+            Text("Vision")
+              .font(Look.ours(10, .medium))
+              .foregroundStyle(Look.falls)
+          }
+          if model.capabilities.supportsReasoning {
+            Text("Reasoning")
+              .font(Look.ours(10, .medium))
+              .foregroundStyle(Look.quiet)
+          }
         }
       }
       .padding(.horizontal, 8)
@@ -225,12 +233,11 @@ struct ModelPickerView: View {
         HStack(spacing: 8) {
           TextField("Exact provider model ID", text: $providers.customModelInput)
             .textFieldStyle(.roundedBorder)
-            .font(.system(size: 12, design: .monospaced))
+            .font(Look.mono(12, .regular))
             .onSubmit { applyCustom() }
             .accessibilityLabel("Custom model ID")
           Button("Use ID") { applyCustom() }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(WordButton())
             .disabled(providers.customModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         Text("Sent verbatim. Optional reasoning parameters are omitted until verified in a catalog.")
@@ -241,6 +248,47 @@ struct ModelPickerView: View {
           Text(customError)
             .font(Look.ours(11))
             .foregroundStyle(Look.amber)
+        }
+        if let selected = providers.selectedModel, !selected.isCustom {
+          Divider().padding(.vertical, 2)
+          Text("Capabilities for \(selected.displayName)")
+            .font(Look.ours(11.5, .semibold))
+            .foregroundStyle(Look.ink)
+          Toggle(
+            "Vision-capable model",
+            isOn: Binding(
+              get: { selected.capabilities.supportsImageInput },
+              set: { enabled in
+                providers.setSelectedModelCapabilityOverride(
+                  supportsVision: enabled,
+                  supportsReasoning: selected.capabilities.supportsReasoning)
+              }
+            )
+          )
+          .font(Look.ours(11.5))
+          Toggle(
+            "Reasoning model",
+            isOn: Binding(
+              get: { selected.capabilities.supportsReasoning },
+              set: { enabled in
+                providers.setSelectedModelCapabilityOverride(
+                  supportsVision: selected.capabilities.supportsImageInput,
+                  supportsReasoning: enabled)
+              }
+            )
+          )
+          .font(Look.ours(11.5))
+          Button("Reset capabilities") {
+            providers.clearSelectedModelCapabilityOverride()
+          }
+          .buttonStyle(WordButton())
+          .disabled(selected.isCustom)
+          Text(
+            "Overrides are explicit user attestations, kept locally. Captured images still require active-task visual consent and a verified model."
+          )
+          .font(Look.ours(11))
+          .foregroundStyle(Look.quiet)
+          .fixedSize(horizontal: false, vertical: true)
         }
       }
       .padding(.top, 6)

@@ -79,6 +79,22 @@ import OpenfallCore
   private(set) var consentSummary: String = "Remote visual upload off"
   var showsReplaySheet = false
 
+  /// Privacy-center policy synced by `PrivacyController` (defaults are fail-closed even before sync).
+  var privacyPolicy: PrivacyPolicy = .default {
+    didSet {
+      guard privacyPolicy != oldValue else { return }
+      if privacyPolicy.capture != oldValue.capture {
+        stateGeneration &+= 1
+        consentGeneration &+= 1
+        lastAuthorizedConsentGeneration = nil
+        lastAuthorizedStateGeneration = nil
+        clearPendingConsent(notifyDismissed: true)
+        scheduleLiveSessionStop(reason: "Capture privacy settings changed.", abortedForSensitivity: false)
+      }
+      refreshStatus()
+    }
+  }
+
   @ObservationIgnored let consentStore = VisualConsentStore()
   @ObservationIgnored let replayStore: ScreenReplayStore
   @ObservationIgnored var currentSelection: () -> ModelSelection? = { nil }
@@ -86,6 +102,12 @@ import OpenfallCore
   @ObservationIgnored var onConsentDismissed: ((UUID) -> Void)?
   @ObservationIgnored var onConsentResolved: ((UUID, Bool) -> Void)?
   @ObservationIgnored var onConsentSheetRequested: (() -> Void)?
+  /// Platform power snapshot used for adaptive sampling and battery savings.
+  @ObservationIgnored var powerStateProvider: () -> PowerState = { ScreenCaptureService.currentPowerState() }
+  /// Called with redacted still frames for optional workspace screenshot history.
+  @ObservationIgnored var onScreenshotRecorded: ((CapturedFrame, ScreenshotRedactionAttestation) -> Void)?
+  /// Called when a local replay recording finishes.
+  @ObservationIgnored var onReplayRecorded: ((ScreenReplayRecord) -> Void)?
 
   @ObservationIgnored private var activeTaskID: UUID?
   @ObservationIgnored private var activeTarget: ActiveCaptureTarget?
@@ -97,6 +119,7 @@ import OpenfallCore
   @ObservationIgnored private var lastAuthorizedConsentGeneration: UInt64?
   @ObservationIgnored private var lastAuthorizedStateGeneration: UInt64?
   @ObservationIgnored private var pendingStopTask: Task<Void, Never>?
+  @ObservationIgnored private var pendingPreviewRedaction: ScreenshotRedactionAttestation?
   @ObservationIgnored private var terminateObserver: NSObjectProtocol?
   #if canImport(ScreenCaptureKit)
     @ObservationIgnored private var liveSession: LiveCaptureSession?
@@ -166,7 +189,8 @@ import OpenfallCore
         return
       }
       do {
-        let inventory = try await ScreenCaptureService.listTargets(exclusions: policy.exclusions)
+        let inventory = try await ScreenCaptureService.listTargets(
+          exclusions: policy.exclusions, privacyPolicy: privacyPolicy)
         availableDisplays = inventory.displays
         availableApps = inventory.apps
         availableWindows = inventory.windows
@@ -344,6 +368,7 @@ import OpenfallCore
     pendingConsentTaskID = nil
     pendingConsentRequestID = nil
     pendingPreviewGeneration = nil
+    pendingPreviewRedaction = nil
     showsConsentSheet = false
     if notifyDismissed, let reqID {
       onConsentDismissed?(reqID)
@@ -375,6 +400,15 @@ import OpenfallCore
 
   private func refreshConsentSummary() {
     consentSummary = consentStore.current()?.summary ?? "Remote visual upload off"
+  }
+
+  /// Private mode never records local replay video.
+  private var effectiveCapturePolicy: CapturePolicy {
+    var result = policy
+    if privacyPolicy.privateMode {
+      result.localReplayRecordingEnabled = false
+    }
+    return result
   }
 
   // MARK: Task Lifecycle & Capture
@@ -412,7 +446,8 @@ import OpenfallCore
     refreshConsentSummary()
     checkPermission()
 
-    guard policy.mode.usesScreenCapture else {
+    let activePolicy = effectiveCapturePolicy
+    guard activePolicy.mode.usesScreenCapture else {
       status = .accessibilityOnly
       onStatusMessage?("")
       return
@@ -424,7 +459,7 @@ import OpenfallCore
     }
 
     // Start task-scoped live stream only when Live/Adaptive streaming is enabled and target is allowed/explicit.
-    if policy.mode == .live || (policy.mode == .adaptive && policy.localReplayRecordingEnabled) {
+    if activePolicy.mode == .live || (activePolicy.mode == .adaptive && activePolicy.localReplayRecordingEnabled) {
       let gen = stateGeneration
       Task { [weak self] in
         await self?.startLiveStreamIfNeeded(taskID: taskID, generation: gen)
@@ -441,16 +476,28 @@ import OpenfallCore
       preResolved: (filter: SCContentFilter, meta: ResolvedCaptureMetadata, width: Int, height: Int)? = nil
     ) async {
       await pendingStopTask?.value
+      let activePolicy = effectiveCapturePolicy
+      let performancePlan = PerformanceAdvisor.plan(
+        policy: privacyPolicy.performance,
+        power: powerStateProvider(),
+        mode: activePolicy.mode,
+        replayRequested: activePolicy.localReplayRecordingEnabled)
       guard activeTaskID == taskID,
         stateGeneration == generation,
         liveSession == nil,
         !Task.isCancelled,
-        policy.mode.usesScreenCapture,
-        policy.mode == .live || (policy.mode == .adaptive && policy.localReplayRecordingEnabled)
+        activePolicy.mode.usesScreenCapture,
+        activePolicy.mode == .live || (activePolicy.mode == .adaptive && activePolicy.localReplayRecordingEnabled)
       else { return }
 
       guard !ScreenCaptureService.isSecureInputActive() else {
         status = .pausedSensitive(reason: "Secure input active")
+        onStatusMessage?(status.label)
+        return
+      }
+
+      guard performancePlan.allowLiveStream else {
+        status = .pausedSensitive(reason: performancePlan.reason)
         onStatusMessage?(status.label)
         return
       }
@@ -461,13 +508,14 @@ import OpenfallCore
           resolved = preResolved
         } else {
           resolved = try await ScreenCaptureService.resolveFilter(
-            selection: policy.target,
-            exclusions: policy.exclusions,
+            selection: activePolicy.target,
+            exclusions: activePolicy.exclusions,
             frontTaskAppName: activeTarget?.appName,
             frontTaskBundleID: activeTarget?.bundleID,
             frontTaskPID: activeTarget?.pid,
             frontTaskWindowTitle: activeTarget?.windowTitle,
-            allowedTaskApps: activeAllowedApps
+            allowedTaskApps: activeAllowedApps,
+            privacyPolicy: privacyPolicy
           )
         }
 
@@ -475,12 +523,12 @@ import OpenfallCore
           stateGeneration == generation,
           liveSession == nil,
           !Task.isCancelled,
-          policy.mode.usesScreenCapture,
-          policy.mode == .live || (policy.mode == .adaptive && policy.localReplayRecordingEnabled),
+          activePolicy.mode.usesScreenCapture,
+          activePolicy.mode == .live || (activePolicy.mode == .adaptive && activePolicy.localReplayRecordingEnabled),
           !ScreenCaptureService.isSecureInputActive()
         else { return }
 
-        guard !policy.exclusions.isExcludedWindow(
+        guard !activePolicy.exclusions.isExcludedWindow(
           windowID: resolved.meta.targetWindowID,
           ownerName: resolved.meta.targetAppName,
           ownerBundleID: resolved.meta.targetBundleID
@@ -499,8 +547,30 @@ import OpenfallCore
         let instanceID = UUID()
         // Only the label crosses into onStats. SCContentFilter stays out of the callback.
         let targetLabel = resolved.meta.targetLabel
+        var sessionPolicy = activePolicy
+        sessionPolicy.localReplayRecordingEnabled =
+          activePolicy.localReplayRecordingEnabled && performancePlan.allowReplayRecording
+        let sessionRecordsReplay = sessionPolicy.localReplayRecordingEnabled
+        let capturePrivacyAssessment = PrivacyPolicyEngine.captureAssessment(
+          policy: privacyPolicy,
+          appName: resolved.meta.targetAppName,
+          bundleID: resolved.meta.targetBundleID,
+          windowTitle: activeTarget?.windowTitle,
+          observedText: nil)
+        if case .pause(let reason) = capturePrivacyAssessment.decision {
+          status = .pausedSensitive(reason: reason)
+          onStatusMessage?(status.label)
+          return
+        }
+        var sessionRedaction = capturePrivacyAssessment.redactionPlan
+        if privacyPolicy.capture.redaction.redactWholeFrameForSensitiveContent
+          && !privacyPolicy.capture.pauseOnSensitiveContent
+        {
+          sessionRedaction = ScreenshotRedactionPlan(
+            regions: sessionRedaction.regions, redactWholeFrame: true)
+        }
         let session = LiveCaptureSession(
-          policy: policy,
+          policy: sessionPolicy,
           meta: resolved.meta,
           taskID: taskID,
           replayStore: replayStore,
@@ -535,12 +605,16 @@ import OpenfallCore
                 self.lastReplay = record
               }
               self.replays = self.replayStore.list()
+              self.onReplayRecorded?(record)
             }
-          }
+          },
+          redactionPlan: sessionRedaction,
+          performancePolicy: privacyPolicy.performance,
+          powerProvider: powerStateProvider
         )
         liveSession = session
         liveSessionID = instanceID
-        if policy.target == .frontTaskWindow {
+        if activePolicy.target == .frontTaskWindow {
           activeTarget = ActiveCaptureTarget(
             appName: resolved.meta.targetAppName,
             bundleID: resolved.meta.targetBundleID,
@@ -564,7 +638,7 @@ import OpenfallCore
           target: targetLabel,
           sampledFrames: 0,
           droppedIdleFrames: 0,
-          isRecording: policy.localReplayRecordingEnabled,
+          isRecording: sessionRecordsReplay,
           recordingSeconds: 0
         )
         onStatusMessage?(status.label)
@@ -600,9 +674,21 @@ import OpenfallCore
       }
       let gen = stateGeneration
       let taskID = activeTaskID
-      let policySnapshot = policy
+      let policySnapshot = effectiveCapturePolicy
       let selectionSnapshot = currentSelection()
-      status = .capturingStill(target: policy.target.displayLabel)
+      let previewPrivacy = privacyPolicy
+      let privacyAssessment = PrivacyPolicyEngine.captureAssessment(
+        policy: previewPrivacy,
+        appName: activeTarget?.appName ?? policySnapshot.target.displayLabel,
+        bundleID: activeTarget?.bundleID,
+        windowTitle: activeTarget?.windowTitle,
+        observedText: nil)
+      if case .pause(let reason) = privacyAssessment.decision {
+        status = .pausedSensitive(reason: reason)
+        onStatusMessage?(status.label)
+        return
+      }
+      status = .capturingStill(target: policySnapshot.target.displayLabel)
       do {
         let result = try await ScreenCaptureService.captureStill(
           policy: policySnapshot,
@@ -611,15 +697,18 @@ import OpenfallCore
           frontTaskPID: activeTarget?.pid,
           frontTaskWindowTitle: activeTarget?.windowTitle,
           allowedTaskApps: activeAllowedApps,
-          taskID: taskID
+          taskID: taskID,
+          privacyPolicy: previewPrivacy,
+          redactionPlan: privacyAssessment.redactionPlan
         )
         guard !Task.isCancelled,
           stateGeneration == gen,
           activeTaskID == taskID,
-          policy == policySnapshot,
-          policy.mode.usesScreenCapture,
+          effectiveCapturePolicy == policySnapshot,
+          privacyPolicy == previewPrivacy,
+          policySnapshot.mode.usesScreenCapture,
           !ScreenCaptureService.isSecureInputActive(),
-          !policy.exclusions.isExcludedWindow(
+          !policySnapshot.exclusions.isExcludedWindow(
             windowID: result.frame.targetWindowID,
             ownerName: result.frame.targetAppName,
             ownerBundleID: result.frame.targetBundleID
@@ -633,9 +722,13 @@ import OpenfallCore
         pendingConsentSelection = selectionSnapshot
         pendingConsentRequestID = nil
         pendingPreviewGeneration = gen
+        pendingPreviewRedaction = privacyAssessment.redactionPlan.attestation
         pendingConsentReason = "Preview ready. Nothing is sent until you approve."
         showsConsentSheet = true
         lastError = nil
+        if !previewPrivacy.privateMode {
+          onScreenshotRecorded?(result.frame, privacyAssessment.redactionPlan.attestation)
+        }
         refreshStatus()
       } catch is CancellationError {
         refreshStatus()
@@ -769,10 +862,26 @@ import OpenfallCore
     }
     checkPermission()
     activeAllowedApps = allowedApps
+    let privacyCaptureSnapshot = privacyPolicy.capture
 
     let running = resolveRunningApp(named: screen.app)
     let hasSecureField = VisualAdaptationPolicy.hasSecureField(in: screen)
     var isSensitive = ScreenCaptureService.isSecureInputActive() || hasSecureField
+    let privacyAssessment = PrivacyPolicyEngine.captureAssessment(
+      policy: privacyPolicy,
+      appName: screen.app,
+      bundleID: running.bundleID,
+      windowTitle: screen.window,
+      observedText: screen.rendered)
+    if case .pause(let privacyReason) = privacyAssessment.decision {
+      stateGeneration &+= 1
+      lastAuthorizedStateGeneration = nil
+      clearPendingConsent(notifyDismissed: true)
+      await stopLiveSession(reason: privacyReason, abortedForSensitivity: true)
+      status = .pausedSensitive(reason: privacyReason)
+      onStatusMessage?(status.label)
+      return .noteOnly(privacyReason)
+    }
     let initialBundleID = running.bundleID
     let initialPID = running.pid
     let policySnapshot = policy
@@ -809,7 +918,8 @@ import OpenfallCore
             frontTaskBundleID: initialBundleID,
             frontTaskPID: initialPID,
             frontTaskWindowTitle: screen.window,
-            allowedTaskApps: allowedApps
+            allowedTaskApps: allowedApps,
+            privacyPolicy: privacyPolicy
           )
           guard activeTaskID == taskID, !Task.isCancelled, policy == policySnapshot else {
             return .noteOnly("Task or capture settings changed; skipping stale visual context.")
@@ -1025,13 +1135,16 @@ import OpenfallCore
     case .captureLocalOnly(_, let reason):
       #if canImport(ScreenCaptureKit)
         if permissionGranted,
-          let frame = await captureBestFrame(
+          let captured = await captureBestFrame(
             taskID: taskID,
             expectedGeneration: gen,
             expectedTarget: currentTarget,
-            allowedApps: allowedApps
+            allowedApps: allowedApps,
+            redactionPlan: privacyAssessment.redactionPlan
           )
         {
+          let frame = captured.frame
+          _ = captured.redaction
           guard activeTaskID == taskID,
             stateGeneration == gen,
             !Task.isCancelled,
@@ -1046,6 +1159,7 @@ import OpenfallCore
             pendingConsentSelection = selection
             pendingConsentRequestID = nil
             pendingPreviewGeneration = gen
+            pendingPreviewRedaction = captured.redaction
             pendingConsentReason = reason
             return .noteOnly(reason)
           }
@@ -1055,6 +1169,7 @@ import OpenfallCore
           pendingConsentSelection = selection
           pendingConsentRequestID = requestID
           pendingPreviewGeneration = gen
+          pendingPreviewRedaction = captured.redaction
           pendingConsentReason = reason
           showsConsentSheet = true
           onConsentSheetRequested?()
@@ -1087,16 +1202,24 @@ import OpenfallCore
         return pending
       }()
       let frame: CapturedFrame?
+      var frameRedaction: ScreenshotRedactionAttestation?
       if let approvedPendingFrame {
         frame = approvedPendingFrame
+        frameRedaction = pendingPreviewRedaction
       } else {
         #if canImport(ScreenCaptureKit)
-          frame = await captureBestFrame(
+          if let captured = await captureBestFrame(
             taskID: taskID,
             expectedGeneration: gen,
             expectedTarget: currentTarget,
-            allowedApps: allowedApps
-          )
+            allowedApps: allowedApps,
+            redactionPlan: privacyAssessment.redactionPlan
+          ) {
+            frame = captured.frame
+            frameRedaction = captured.redaction
+          } else {
+            frame = nil
+          }
         #else
           frame = nil
         #endif
@@ -1105,6 +1228,7 @@ import OpenfallCore
         stateGeneration == gen,
         !Task.isCancelled,
         policy == policySnapshot,
+        privacyPolicy.capture == privacyCaptureSnapshot,
         !ScreenCaptureService.isSecureInputActive()
       else {
         return .noteOnly("Capture cancelled, revoked, or target changed before upload; continuing with Accessibility only.")
@@ -1118,7 +1242,11 @@ import OpenfallCore
         selection: selection,
         consentStore: consentStore,
         activeTaskID: taskID,
-        allowedTargetApps: allowedApps
+        allowedTargetApps: allowedApps,
+        privacyPolicy: privacyPolicy,
+        targetWindowTitle: screen.window,
+        observedText: screen.rendered,
+        redaction: frameRedaction
       )
       refreshConsentSummary()
       switch verdict {
@@ -1135,6 +1263,7 @@ import OpenfallCore
           pendingConsentSelection = selection
           pendingConsentRequestID = requestID
           pendingPreviewGeneration = gen
+          pendingPreviewRedaction = frameRedaction
           pendingConsentReason = message
           showsConsentSheet = true
           onConsentSheetRequested?()
@@ -1167,6 +1296,21 @@ import OpenfallCore
       lastAuthorizedConsentGeneration == consentGeneration,
       lastAuthorizedStateGeneration == stateGeneration
     else { return false }
+
+    if privacyPolicy.excludePrivateBrowsing,
+      PrivateBrowsingDetector.isPrivateBrowsingWindow(
+        appName: screen.app, bundleID: nil, windowTitle: screen.window)
+    {
+      return false
+    }
+    if privacyPolicy.capture.pauseOnSensitiveContent,
+      SensitiveContentDetector.containsSensitiveContent(screen.rendered)
+    {
+      return false
+    }
+    if privacyPolicy.capture.requireRedactionAttestation && !frame.redactionApplied {
+      return false
+    }
 
     if policy.target == .frontTaskWindow {
       guard CaptureTargetTracker.isAppAllowed(screen.app, allowedApps: allowedApps) else {
@@ -1238,8 +1382,9 @@ import OpenfallCore
       taskID: UUID,
       expectedGeneration: UInt64,
       expectedTarget: ActiveCaptureTarget,
-      allowedApps: Set<String>
-    ) async -> CapturedFrame? {
+      allowedApps: Set<String>,
+      redactionPlan: ScreenshotRedactionPlan
+    ) async -> (frame: CapturedFrame, redaction: ScreenshotRedactionAttestation)? {
       guard activeTaskID == taskID,
         stateGeneration == expectedGeneration,
         !Task.isCancelled,
@@ -1251,7 +1396,7 @@ import OpenfallCore
         let sampled = session.takeLatestFrame()
       {
         if CaptureTargetTracker.isFrameMatchingTarget(
-          frame: sampled,
+          frame: sampled.frame,
           policyTarget: policy.target,
           currentTarget: expectedTarget,
           sessionPID: session.meta.targetPID,
@@ -1259,9 +1404,9 @@ import OpenfallCore
           allowedApps: allowedApps
         ),
           !policy.exclusions.isExcludedWindow(
-            windowID: sampled.targetWindowID,
-            ownerName: sampled.targetAppName,
-            ownerBundleID: sampled.targetBundleID
+            windowID: sampled.frame.targetWindowID,
+            ownerName: sampled.frame.targetAppName,
+            ownerBundleID: sampled.frame.targetBundleID
           ),
           !ScreenCaptureService.isSecureInputActive()
         {
@@ -1280,7 +1425,9 @@ import OpenfallCore
           frontTaskPID: expectedTarget.pid,
           frontTaskWindowTitle: expectedTarget.windowTitle,
           allowedTaskApps: allowedApps,
-          taskID: taskID
+          taskID: taskID,
+          privacyPolicy: privacyPolicy,
+          redactionPlan: redactionPlan
         )
         guard activeTaskID == taskID,
           stateGeneration == expectedGeneration,
@@ -1304,8 +1451,12 @@ import OpenfallCore
           refreshStatus()
           return nil
         }
+        let attestation = redactionPlan.attestation
+        if !privacyPolicy.privateMode {
+          onScreenshotRecorded?(result.frame, attestation)
+        }
         refreshStatus()
-        return result.frame
+        return (frame: result.frame, redaction: attestation)
       } catch is CancellationError {
         refreshStatus()
         return nil

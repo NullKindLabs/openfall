@@ -95,7 +95,42 @@ struct SpeechSettingsSection: View {
       Text("Speech recognition")
     } footer: {
       Text("Speech audio is transcribed locally on this Mac using Windwake’s bundled Afterquill helper and whisper-cli worker. Audio is never sent to an AI provider.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
+    }
+
+    Section {
+      let option = service.languageOption
+      Picker(
+        selection: Binding(
+          get: { service.language },
+          set: { service.setLanguage($0) }
+        )
+      ) {
+        ForEach(SpeechLanguageOption.allCases, id: \.rawValue) { choice in
+          Text(choice.displayName).tag(choice.rawValue)
+        }
+      } label: {
+        Text("Spoken language")
+        Text(option.detail)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .disabled(service.isTranscribing)
+      if option.isCodeSwitched {
+        Label(
+          "Hinglish uses the multilingual auto-detect path. Command verbs such as “kholo” and “batao” are mapped locally; dictation keeps the words and script as heard.",
+          systemImage: "character.bubble"
+        )
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+      }
+    } header: {
+      Text("Language")
+    } footer: {
+      Text("Language detection and Hinglish normalization happen on this Mac. Audio never goes to an AI provider.")
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
 
     Section {
@@ -168,7 +203,8 @@ struct SpeechSettingsSection: View {
       Text("Models")
     } footer: {
       Text("Weights are never bundled inside Windwake. Downloads start only when you press Download.")
-        .foregroundStyle(.secondary)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
     }
     .fileImporter(isPresented: $showingImporter, allowedContentTypes: modelTypes) { result in
       switch result {
@@ -185,6 +221,8 @@ struct SpeechSettingsSection: View {
     .task {
       await service.refresh()
     }
+
+    VoiceConfigurationSections(service: service)
   }
 }
 
@@ -195,13 +233,13 @@ struct SpeechModelPicker: View {
   var body: some View {
     HStack(spacing: 8) {
       Text("Speech model")
-        .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(Color.white.opacity(0.72))
+        .font(Look.ours(11.5, .medium))
+        .foregroundStyle(Look.ink.opacity(0.84))
       Spacer(minLength: 8)
       if service.compatibleInstalledModels.isEmpty {
         Text("No model installed")
-          .font(.system(size: 11.5))
-          .foregroundStyle(Color.white.opacity(0.48))
+          .font(Look.ours(11.5))
+          .foregroundStyle(Look.quiet)
           .accessibilityLabel("No local speech model installed")
       } else {
         Picker(

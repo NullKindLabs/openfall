@@ -13,6 +13,7 @@ struct AgentCard: View {
   var onReviewVisualConsent: (() -> Void)?
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorScheme) private var colorScheme
   @State private var textHeight: CGFloat = 18
   @State private var reply = ""
   @State private var copied = false
@@ -29,6 +30,9 @@ struct AgentCard: View {
           AirflowProgressLine(height: 2.5)
         }
         if showsSteps, !loop.log.isEmpty { steps }
+        if loop.state.isActive {
+          ControlAgentActions(loop: loop)
+        }
         detail
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -38,7 +42,9 @@ struct AgentCard: View {
           let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
           shape.fill(Look.surface.opacity(0.96))
             .overlay { shape.strokeBorder(Look.surfaceStroke, lineWidth: 1) }
-            .shadow(color: Color.black.opacity(0.24), radius: 18, x: 0, y: 8)
+            .shadow(
+              color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.12),
+              radius: 18, x: 0, y: 8)
         }
       }
       .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: loop.state)
@@ -100,7 +106,10 @@ struct AgentCard: View {
           .help("Stop (Esc)")
           .testButton("Agent Stop")
         } else {
-          if case .finished(let answer) = loop.state { copyButton(answer) }
+          if case .finished(let answer) = loop.state {
+            copyButton(answer)
+            readAloudButton(answer)
+          }
           if case .stopped = loop.state, let onRetry {
             Button("Retry", action: onRetry)
               .buttonStyle(WordButton(isMain: true))
@@ -119,6 +128,10 @@ struct AgentCard: View {
   }
 
   private var statusSubtitle: String {
+    if loop.isPaused {
+      return loop.pauseReason.isEmpty
+        ? "Paused · Nothing new runs until you resume" : loop.pauseReason
+    }
     let liveStatus = observationStatus().trimmingCharacters(in: .whitespacesAndNewlines)
     return switch phase {
     case .idle: ""
@@ -392,6 +405,26 @@ struct AgentCard: View {
     }
     .buttonStyle(WordButton())
     .accessibilityLabel(copied ? "Answer copied" : "Copy answer")
+  }
+
+  private func readAloudButton(_ text: String) -> some View {
+    let speaking = SpokenResponse.shared.isSpeaking
+    return Button {
+      if speaking {
+        SpokenResponse.shared.stop()
+      } else {
+        let language = SpeechLanguageOption.resolve(LocalSpeechService.shared.language)
+          .speechVoiceLanguage
+        _ = SpokenResponse.shared.speak(text, language: language)
+      }
+    } label: {
+      Image(systemName: speaking ? "speaker.slash.fill" : "speaker.wave.2")
+        .foregroundStyle(speaking ? Look.falls : Look.quiet)
+    }
+    .buttonStyle(SymbolButton())
+    .accessibilityLabel(speaking ? "Stop reading answer aloud" : "Read answer aloud")
+    .accessibilityHint("Uses the local system speech synthesizer.")
+    .help(speaking ? "Stop speaking" : "Read answer aloud")
   }
 
   private func long(_ text: String, _ font: Font, limit: CGFloat) -> some View {

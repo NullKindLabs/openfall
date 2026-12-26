@@ -1,5 +1,30 @@
 import Foundation
 
+/// How much room noise and how soft a voice the segmenter tolerates.
+/// `.balanced` keeps the original Windwake tuning; `.quiet` catches soft speech;
+/// `.noisy` tolerates louder rooms by ending phrases only well above the room's own noise.
+public enum SpeechNoiseProfile: String, CaseIterable, Codable, Equatable, Sendable {
+  case quiet
+  case balanced
+  case noisy
+
+  public var label: String {
+    switch self {
+    case .quiet: "Quiet speech"
+    case .balanced: "Balanced"
+    case .noisy: "Noisy room"
+    }
+  }
+
+  public var detail: String {
+    switch self {
+    case .quiet: "More sensitive for softly spoken or distant microphones."
+    case .balanced: "Default tuning for everyday rooms and headsets."
+    case .noisy: "Ignores more background noise before a phrase starts or ends."
+    }
+  }
+}
+
 /// Cuts a 16 kHz microphone stream into spoken phrases by loudness against the room's own noise.
 /// Keeps nothing but a short run-up while nobody speaks.
 public struct SpeechSegmenter: Sendable {
@@ -16,6 +41,11 @@ public struct SpeechSegmenter: Sendable {
 
   /// The quiet that ends a phrase, in seconds. May change while someone speaks.
   public var pause: Double
+  /// Room noise / quiet speech profile. Changing it keeps the learned noise floor.
+  public var profile: SpeechNoiseProfile
+  /// Boosts very quiet phrases before handing them to the local transcriber.
+  public var boostsQuietSpeech: Bool
+
   private var quietFrames: Int { max(5, Int(pause / 0.02)) }
   private var pending: [Float] = []
   private var before: [[Float]] = []
@@ -28,7 +58,59 @@ public struct SpeechSegmenter: Sendable {
   /// 0 to 1, for a level display.
   public private(set) var level: Float = 0
 
-  public init(pause: Double = 0.8) { self.pause = pause }
+  public init(
+    pause: Double = 0.8,
+    profile: SpeechNoiseProfile = .balanced,
+    boostsQuietSpeech: Bool = true
+  ) {
+    self.pause = pause
+    self.profile = profile
+    self.boostsQuietSpeech = boostsQuietSpeech
+  }
+
+  private var loudFloor: Float {
+    switch profile {
+    case .quiet: -62
+    case .balanced: -50
+    case .noisy: -44
+    }
+  }
+  private var loudOverNoise: Float {
+    switch profile {
+    case .quiet: 5
+    case .balanced: 10
+    case .noisy: 8
+    }
+  }
+  private var endOverNoise: Float {
+    switch profile {
+    case .quiet: 4
+    case .balanced: 7
+    case .noisy: 6
+    }
+  }
+  private var endFloor: Float {
+    switch profile {
+    case .quiet: -62
+    case .balanced: -53
+    case .noisy: -47
+    }
+  }
+  private var onsetFrames: Int {
+    profile == .quiet ? 3 : 4
+  }
+  private var minimumSpeechFrames: Int {
+    profile == .quiet ? 8 : 10
+  }
+
+  /// Speech heard so far in the phrase that is currently in progress, including the run-up.
+  /// Empty while nobody is speaking. Display/provisional transcription only.
+  public var inProgressSamples: [Float] {
+    isSpeaking ? speech : []
+  }
+
+  /// The learned room noise floor in dB, for diagnostics.
+  public var noiseFloor: Float { noise }
 
   public mutating func process(_ samples: [Float]) -> [Event] {
     pending += samples
@@ -48,7 +130,7 @@ public struct SpeechSegmenter: Sendable {
     power /= Float(frame.count)
     let loudness = max(-90, 10 * log10(power + 1e-10))
     level = min(1, max(0, (loudness + 60) / 45))
-    let isLoud = loudness > max(noise + 10, -50)
+    let isLoud = loudness > max(noise + loudOverNoise, loudFloor)
     if !isSpeaking {
       // Falls quickly to a quieter room, rises slowly, so speech does not count as noise.
       noise += (loudness - noise) * (loudness < noise ? 0.2 : 0.01)
@@ -56,7 +138,7 @@ public struct SpeechSegmenter: Sendable {
       before.append(frame)
       if before.count > Self.runUp { before.removeFirst() }
       loudRun = isLoud ? loudRun + 1 : max(0, loudRun - 1)
-      guard loudRun >= 4 else { return nil }
+      guard loudRun >= onsetFrames else { return nil }
       isSpeaking = true
       speech = before.flatMap { $0 }
       before = []
@@ -67,18 +149,43 @@ public struct SpeechSegmenter: Sendable {
     speech += frame
     if isLoud { loudTotal += 1 }
     // Speech ends a little above where it began, or a loud room would never end it.
-    quietRun = loudness > max(noise + 7, -53) ? 0 : quietRun + 1
+    quietRun = loudness > max(noise + endOverNoise, endFloor) ? 0 : quietRun + 1
     let isLong = speech.count >= Self.longest * Self.frame
     guard quietRun >= quietFrames || isLong else { return nil }
     let phrase = speech
-    let wasSpeech = loudTotal >= 10
+    let wasSpeech = loudTotal >= minimumSpeechFrames
     // What stayed loud for 30 s is the room, not a person.
     if isLong { noise = min(-25, loudness) }
     isSpeaking = false
     speech = []
     loudRun = 0
     loudTotal = 0
-    return wasSpeech ? .ended(phrase) : .dropped
+    guard wasSpeech else { return .dropped }
+    return .ended(boostsQuietSpeech ? Self.boostedQuietSpeech(phrase) : phrase)
+  }
+
+  /// Lifts very quiet speech toward a comfortable level for the local transcriber without
+  /// touching normal-volume phrases. Never amplifies silence or non-finite samples.
+  public static func boostedQuietSpeech(_ samples: [Float]) -> [Float] {
+    var peak: Float = 0
+    var energy: Float = 0
+    var count = 0
+    for sample in samples where sample.isFinite {
+      let magnitude = abs(sample)
+      if magnitude > peak { peak = magnitude }
+      energy += sample * sample
+      count += 1
+    }
+    guard count > 0, peak > 0.0005 else { return samples }
+    let rms = (energy / Float(count)).squareRoot()
+    let gainRMS = 0.08 / max(rms, 0.0001)
+    let gainPeak = 0.55 / peak
+    let gain = min(max(min(gainRMS, gainPeak), 1), 18)
+    guard gain > 1.15 else { return samples }
+    return samples.map { sample in
+      guard sample.isFinite else { return 0 }
+      return max(-1, min(1, sample * gain))
+    }
   }
 
   /// A 16-bit mono WAV file of the samples.
@@ -126,6 +233,156 @@ public enum WakePhrase {
     if text.firstMatch(of: openfallBare) != nil { return nil }
     guard let match = text.wholeMatch(of: openfall) else { return nil }
     return String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// Matches any user-configured wake phrase at the start of a phrase first (with an optional
+  /// greeting such as "hey", "hi", or "okay"), then falls back to the built-in Windwake/Openfall names.
+  /// Returns what follows the wake phrase, empty when only the name was said, nil when none matched.
+  public static func command(in text: String, customAliases: [String]) -> String? {
+    if let custom = WakePhraseRules.command(in: text, customAliases: customAliases) {
+      return custom
+    }
+    return command(in: text)
+  }
+}
+
+/// One user-configured wake phrase. Stored locally in `WakeAliasStore`; never uploaded.
+public struct WakePhraseAlias: Identifiable, Codable, Equatable, Sendable {
+  public let id: UUID
+  public var phrase: String
+  public var isEnabled: Bool
+
+  public init(id: UUID = UUID(), phrase: String, isEnabled: Bool = true) {
+    self.id = id
+    self.phrase = phrase
+    self.isEnabled = isEnabled
+  }
+}
+
+/// Validation and matching for custom wake phrases (multiple aliases supported).
+public enum WakePhraseRules {
+  public static let builtInAliases = ["Hey Windwake", "Hey Openfall"]
+  public static let maxAliases = 8
+  public static let minCharacterCount = 2
+  public static let maxCharacterCount = 40
+  public static let maxWordCount = 5
+  private static let greetings: Set<String> = ["hey", "hi", "okay", "ok", "a", "hello"]
+
+  /// Returns a clean single-space phrase, or nil when it is empty, too long, punctuation-heavy,
+  /// or only a greeting.
+  public static func normalizedPhrase(_ raw: String) -> String? {
+    let collapsed = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    guard collapsed.count >= minCharacterCount, collapsed.count <= maxCharacterCount else {
+      return nil
+    }
+    var words: [String] = []
+    var current = ""
+    var sawLetterOrNumber = false
+    for character in collapsed {
+      if character.isLetter || character.isNumber {
+        current.append(character)
+        sawLetterOrNumber = true
+      } else if character == "-" || character == "'" {
+        guard !current.isEmpty else { return nil }
+        current.append(character)
+      } else if character == " " {
+        if !current.isEmpty {
+          words.append(current)
+          current = ""
+        }
+      } else {
+        return nil
+      }
+    }
+    if !current.isEmpty { words.append(current) }
+    guard sawLetterOrNumber, !words.isEmpty, words.count <= maxWordCount else { return nil }
+    let lowered = words.map { $0.lowercased() }
+    guard !lowered.allSatisfy(greetings.contains) else { return nil }
+    return words.joined(separator: " ")
+  }
+
+  /// True when the phrase is one of the built-in Windwake/Openfall names (with or without greeting).
+  public static func isBuiltInAlias(_ raw: String) -> Bool {
+    let words = tokens(in: raw).map { $0.word.lowercased() }
+    guard !words.isEmpty else { return false }
+    let withoutGreeting = greetings.contains(words[0]) ? Array(words.dropFirst()) : words
+    let joined = withoutGreeting.joined(separator: " ")
+    return ["windwake", "wind wake", "openfall", "open fall"].contains(joined)
+  }
+
+  /// Returns what follows a custom alias at the start of `text`, nil when none matched.
+  public static func command(in text: String, customAliases: [String]) -> String? {
+    let aliases =
+      customAliases
+      .compactMap { normalizedPhrase($0) }
+      .sorted { lhs, rhs in
+        if lhs.count != rhs.count { return lhs.count > rhs.count }
+        return lhs.lowercased() < rhs.lowercased()
+      }
+    guard !aliases.isEmpty else { return nil }
+    let textTokens = tokens(in: text)
+    guard !textTokens.isEmpty else { return nil }
+    for alias in aliases {
+      let aliasWords = tokens(in: alias).map { $0.word.lowercased() }
+      guard !aliasWords.isEmpty, textTokens.count >= aliasWords.count else { continue }
+      let start: Int?
+      if matches(textTokens, aliasWords, at: 0) {
+        start = 0
+      } else if textTokens.count > aliasWords.count,
+        greetings.contains(textTokens[0].word.lowercased()),
+        matches(textTokens, aliasWords, at: 1)
+      {
+        start = 1
+      } else {
+        start = nil
+      }
+      guard let start else { continue }
+      let lastIndex = start + aliasWords.count - 1
+      var rest = text[textTokens[lastIndex].range.upperBound...]
+      while let first = rest.first,
+        first.isWhitespace || ",.!?:;-".contains(first)
+      {
+        rest = rest.dropFirst()
+      }
+      return String(rest)
+    }
+    return nil
+  }
+
+  struct Token {
+    let word: String
+    let range: Range<String.Index>
+  }
+
+  static func tokens(in text: String) -> [Token] {
+    var result: [Token] = []
+    var index = text.startIndex
+    while index < text.endIndex {
+      let character = text[index]
+      if character.isLetter || character.isNumber {
+        let start = index
+        var word = String(character)
+        index = text.index(after: index)
+        while index < text.endIndex {
+          let next = text[index]
+          guard next.isLetter || next.isNumber else { break }
+          word.append(next)
+          index = text.index(after: index)
+        }
+        result.append(Token(word: word, range: start..<index))
+      } else {
+        index = text.index(after: index)
+      }
+    }
+    return result
+  }
+
+  private static func matches(_ textTokens: [Token], _ aliasWords: [String], at start: Int) -> Bool {
+    guard start >= 0, start + aliasWords.count <= textTokens.count else { return false }
+    for offset in 0..<aliasWords.count {
+      if textTokens[start + offset].word.lowercased() != aliasWords[offset] { return false }
+    }
+    return true
   }
 }
 

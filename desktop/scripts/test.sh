@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+DESKTOP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+unset OPENCODE_API_KEY OPENCODE_GO_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY \
+      WINDWAKE_CLOUD_API_KEY WINDWAKE_LOCAL_API_KEY || true
+export PYTHONPATH="$DESKTOP${PYTHONPATH:+:$PYTHONPATH}"
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"
+export WINDWAKE_DISABLE_HOTKEY=1
+PYTHON_BIN="${PYTHON:-python3}"
+exec "$PYTHON_BIN" -m pytest "$DESKTOP/tests" -q "$@"

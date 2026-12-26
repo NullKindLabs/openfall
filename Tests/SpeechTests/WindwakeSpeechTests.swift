@@ -392,6 +392,9 @@ struct WindwakeSpeechTests {
       check(false, "write mock speech helper (\(error))")
     }
     chmod(mockHelper.path(percentEncoded: false), 0o755)
+    let mockWarm = bundleDir.appendingPathComponent("hewn-whisper-helper")
+    try? "#!/bin/sh\nexit 0\n".write(to: mockWarm, atomically: true, encoding: .utf8)
+    chmod(mockWarm.path(percentEncoded: false), 0o755)
 
     let paths = SpeechRuntimePaths.resolve(in: bundleDir)
     check(paths.validate(requireSandbox: false) == nil, "valid mock bundle passes runtime path check")
@@ -480,6 +483,300 @@ struct WindwakeSpeechTests {
     let uncDone = await wait(5) { !uncertainSession.isActive }
     check(uncDone && uncertainHook.value && !uncertainFinal.value, "uncertain transcript routes to onUncertain")
 
+    // 7. Conversational voice roadmap logic (offline pure rules).
+    var dictionary = PersonalDictionary.empty
+    check(
+      dictionary.upsert(spoken: "open cal", replacement: "Open Calculator", isSnippet: false) != nil,
+      "dictionary adds correction")
+    check(
+      dictionary.upsert(spoken: "my sig", replacement: "Best,\nPrakhar", isSnippet: true) != nil,
+      "dictionary adds snippet")
+    check(
+      dictionary.upsert(spoken: "new york", replacement: "NYC", isSnippet: false) != nil
+        && dictionary.upsert(spoken: "york", replacement: "Y", isSnippet: false) != nil,
+      "dictionary adds overlapping phrases")
+    let applied = dictionary.apply(to: "please OPEN CAL. my sig in new york")
+    check(
+      applied.text == "please Open Calculator. Best,\nPrakhar in NYC",
+      "dictionary applies corrections, snippets, and longest match; got \(applied.text)")
+    check(!dictionary.apply(to: "opencal").didChange, "dictionary respects word boundaries")
+    var recursive = PersonalDictionary.empty
+    recursive.upsert(spoken: "alpha", replacement: "beta", isSnippet: false)
+    recursive.upsert(spoken: "beta", replacement: "gamma", isSnippet: false)
+    check(recursive.apply(to: "alpha").text == "beta", "dictionary replacements are never re-scanned")
+    var disabledDictionary = dictionary
+    if let first = disabledDictionary.entries.first {
+      disabledDictionary.setEnabled(id: first.id, isEnabled: false)
+    }
+    check(
+      !disabledDictionary.apply(to: "open cal").text.contains("Open Calculator"),
+      "disabled dictionary entries are skipped")
+    let dictionaryJSON = try? dictionary.encodedJSON()
+    let roundTripped = dictionaryJSON.flatMap { try? PersonalDictionary.decode(from: $0) }
+    check(roundTripped == dictionary, "dictionary round-trips through local JSON")
+
+    let followContext = FollowUpContext(
+      lastRequest: "open Notes", lastAnswer: "Notes has three items.",
+      lastOptions: ["Notes", "Calendar"], lastSelection: "Hello")
+    check(
+      FollowUpResolver.resolve("what about Calendar", context: followContext)
+        == .request("open calendar"),
+      "follow-up inherits the previous command verb")
+    check(
+      FollowUpResolver.resolve("do that again", context: followContext)
+        == .repeatLast("open Notes"),
+      "repeat follow-up")
+    check(
+      FollowUpResolver.resolve("read selection", context: followContext) == .read(.selection),
+      "read selection follow-up")
+    check(
+      FollowUpResolver.resolve("read that", context: followContext) == .read(.lastAnswer),
+      "read answer follow-up")
+    check(
+      FollowUpResolver.resolve("read the second one", context: followContext) == .read(.option(2)),
+      "read option follow-up")
+    check(
+      FollowUpResolver.resolve("the second one", context: followContext)
+        == .selectOption(index: 2, text: "Calendar"),
+      "option selection follow-up")
+    check(
+      FollowUpResolver.resolve("summarize that", context: followContext)
+        == .request("summarize: Notes has three items."),
+      "anaphora follow-up uses the last answer")
+    check(
+      FollowUpResolver.resolve("open Notes", context: followContext) == .none,
+      "plain request is not rewritten")
+
+    check(ReadAloudPolicy.prepare("  hello \n world  ")?.text == "hello world", "read aloud collapses whitespace")
+    let longRead = ReadAloudPolicy.prepare(String(repeating: "a", count: 3000))
+    check(
+      longRead?.wasTruncated == true && (longRead?.text.count ?? 0) <= 2400,
+      "read aloud truncates long selections")
+    check(ReadAloudPolicy.prepare("   ") == nil, "read aloud rejects empty text")
+
+    check(
+      SensitiveFieldGuard.evaluate(nil) == .deny("Focus a text field before dictating."),
+      "dictation requires focused field context")
+    check(
+      !SensitiveFieldGuard.evaluate(
+        DictationFieldContext(
+          role: "AXSecureTextField", subrole: "AXSecureTextField", label: "Password",
+          isSecure: true)
+      ).isAllowed, "secure field denies dictation")
+    check(
+      !SensitiveFieldGuard.evaluate(
+        DictationFieldContext(role: "AXTextField", label: "Card Number")
+      ).isAllowed, "card number label denies dictation")
+    check(
+      !SensitiveFieldGuard.evaluate(DictationFieldContext(role: "AXTextField", label: "Enter PIN"))
+        .isAllowed, "PIN label denies dictation")
+    check(
+      SensitiveFieldGuard.isSensitiveLabel("cardNumber")
+        && !SensitiveFieldGuard.isSensitiveLabel("spin")
+        && !SensitiveFieldGuard.isSensitiveLabel("shipping address"),
+      "sensitive label matching is word-boundary and camel-case aware")
+    check(
+      !SensitiveFieldGuard.evaluate(
+        DictationFieldContext(role: "AXTextField", label: "Message", appName: "1Password")
+      ).isAllowed, "blocked apps deny dictation")
+    check(
+      SensitiveFieldGuard.evaluate(
+        DictationFieldContext(role: "AXTextField", label: "Message", appName: "Notes")
+      ) == .allow, "ordinary text field allows dictation")
+
+    check(
+      DictationFormatter.format("hello comma world period") == "hello, world.",
+      "spoken punctuation formatting")
+    check(
+      DictationFormatter.format("first new paragraph second") == "first\n\nsecond",
+      "spoken paragraph breaks")
+    check(
+      DictationFormatter.format("open quote hi close quote") == "\"hi\"",
+      "open and close quote formatting")
+    check(
+      DictationFormatter.prepareInsertion("world", into: "Hello") == " world",
+      "insertion adds a separator space")
+    check(
+      DictationFormatter.prepareInsertion("world", into: "Hello ") == "world",
+      "insertion respects trailing whitespace")
+    check(
+      DictationFormatter.prepareInsertion("world", into: nil) == "world",
+      "insertion without existing text")
+
+    check(
+      SpeechLanguageOption.resolve("hinglish").whisperCode == "auto",
+      "hinglish uses auto-detect whisper code")
+    check(SpeechLanguageOption.whisperCode(for: "hi-EN") == "auto", "hi-en alias maps to auto")
+    check(SpeechLanguageOption.resolve("en-IN").whisperCode == "en", "regional English maps to en")
+    check(
+      SpeechLanguageOption.normalizedSetting("Hinglish") == "hinglish",
+      "setting preserves hinglish")
+    check(
+      AfterquillTranscriber.sanitizeLanguage("hinglish") == "auto",
+      "language sanitizer maps hinglish safely")
+    check(Hinglish.script(of: "open notes खोलो") == .mixed, "mixed script detection")
+    check(Hinglish.normalizeCommand("notes kholo") == "open notes", "hinglish trailing verb")
+    check(Hinglish.normalizeCommand("kholo notes") == "open notes", "hinglish leading verb")
+    check(
+      Hinglish.normalizeCommand("weather batao") == "tell me about weather",
+      "hinglish batao command")
+    check(Hinglish.normalizeCommand("open Notes") == "open Notes", "english command untouched")
+    check(
+      Hinglish.normalizeCommand("नोट्स खोलो") == "open नोट्स", "devanagari hinglish command")
+
+    let partialPolicy = PartialTranscriptionPolicy.default
+    check(
+      !partialPolicy.shouldTranscribe(
+        speechDuration: 0.4, sinceLastPartial: nil, isFinalizing: false),
+      "partials wait for minimum speech")
+    check(
+      partialPolicy.shouldTranscribe(speechDuration: 0.6, sinceLastPartial: nil, isFinalizing: false),
+      "partials start after minimum speech")
+    check(
+      !partialPolicy.shouldTranscribe(
+        speechDuration: 1.0, sinceLastPartial: 0.5, isFinalizing: false),
+      "partials are throttled")
+    check(
+      !partialPolicy.shouldTranscribe(speechDuration: 1.0, sinceLastPartial: nil, isFinalizing: true),
+      "partials stop while finalizing")
+    let partialWindow = partialPolicy.window(from: [Float](repeating: 1, count: 16_000 * 30))
+    check(
+      partialWindow?.count == Int(partialPolicy.maxWindowSeconds) * 16_000,
+      "partial window is bounded")
+
+    var duplexGate = VoiceDuplexGate(tail: 0.35)
+    duplexGate.beginSpeaking(at: 10)
+    check(duplexGate.suppressesMicrophone(at: 10.1), "duplex gate suppresses while speaking")
+    duplexGate.endSpeaking(at: 11)
+    check(
+      duplexGate.suppressesMicrophone(at: 11.2) && !duplexGate.suppressesMicrophone(at: 11.5),
+      "duplex tail suppresses briefly")
+    var silenceTracker = HandsFreeSilenceTracker(
+      silenceDuration: 0.9, initialTimeout: 5, maxDuration: 30)
+    check(
+      silenceTracker.update(level: -60, dt: 1) == .keepListening,
+      "hands-free waits for speech")
+    check(
+      silenceTracker.update(level: -20, dt: 0.5) == .keepListening && silenceTracker.hasSpeech,
+      "hands-free detects speech")
+    check(
+      silenceTracker.update(level: -60, dt: 1.0) == .finish,
+      "hands-free finishes after silence")
+    var noSpeechTracker = HandsFreeSilenceTracker(initialTimeout: 2, maxDuration: 30)
+    check(
+      noSpeechTracker.update(level: -70, dt: 1) == .keepListening
+        && noSpeechTracker.update(level: -70, dt: 1.5) == .noSpeech,
+      "hands-free stops after initial silence")
+
+    let sampleOne = SpeechLatencySample(
+      modelID: "m", audioDurationMs: 1000, workerElapsedMs: 300, totalElapsedMs: 500)
+    let sampleTwo = SpeechLatencySample(
+      modelID: "m", audioDurationMs: 2000, workerElapsedMs: 900, totalElapsedMs: 1500,
+      wasProvisional: true)
+    var latencyTracker = SpeechLatencyTracker()
+    latencyTracker.record(sampleOne)
+    latencyTracker.record(sampleTwo)
+    let latencySummary = latencyTracker.summary
+    check(
+      latencySummary.count == 2 && latencySummary.provisionalCount == 1
+        && latencySummary.maxMs == 1500 && latencySummary.medianMs == 1000
+        && latencySummary.p95Ms == 1500,
+      "latency summary percentiles")
+    var performance = SpeechPerformanceSettings()
+    let unrestricted = SpeechPowerPolicy.decide(settings: performance, power: SpeechPowerInput())
+    check(
+      unrestricted.allowsPartialTranscription && unrestricted.allowsWarmHelper,
+      "performance unrestricted on power adapter")
+    let batteryDecision = SpeechPowerPolicy.decide(
+      settings: performance, power: SpeechPowerInput(isOnBattery: true))
+    check(
+      !batteryDecision.allowsPartialTranscription && !batteryDecision.allowsWarmHelper
+        && batteryDecision.reason == "On battery",
+      "battery saver disables partials and warm-up on battery")
+    performance.allowWarmHelperOnBattery = true
+    check(
+      SpeechPowerPolicy.decide(settings: performance, power: SpeechPowerInput(isOnBattery: true))
+        .allowsWarmHelper, "warm-on-battery override is honored")
+    let lowPowerDecision = SpeechPowerPolicy.decide(
+      settings: performance, power: SpeechPowerInput(isLowPowerMode: true))
+    check(
+      !lowPowerDecision.allowsPartialTranscription && !lowPowerDecision.allowsWarmHelper,
+      "low power mode disables partials and warm-up")
+    let thermalDecision = SpeechPowerPolicy.decide(
+      settings: performance, power: SpeechPowerInput(thermal: .serious))
+    check(
+      !thermalDecision.allowsWarmHelper && !thermalDecision.allowsPartialTranscription,
+      "thermal pressure disables warm-up and partials")
+
+    // VoiceSession follow-up, dictation, sensitive field, and display-only partial behavior.
+    let repeatStub = StubTranscriber { _, modelID, lang, _ in
+      SpeechTranscript(
+        text: "do that again", modelID: modelID, requestedLanguage: lang, detectedLanguage: "en",
+        workerElapsedMs: 1, totalElapsedMs: 1, isUncertain: false, uncertaintyReasons: [])
+    }
+    let repeatSession = VoiceSession(transcriber: repeatStub)
+    repeatSession.lastRequest = "open Notes"
+    let repeatFlag = Flag()
+    repeatSession.testFile(minWAV) { text, _ in
+      repeatFlag.text = text
+      repeatFlag.value = true
+    }
+    let repeatDone = await wait(5) { !repeatSession.isActive }
+    check(
+      repeatDone && repeatFlag.value && repeatFlag.text == "open Notes",
+      "VoiceSession resolves repeat follow-up")
+
+    let dictationStub = StubTranscriber { _, modelID, lang, _ in
+      SpeechTranscript(
+        text: "world comma again period", modelID: modelID, requestedLanguage: lang,
+        detectedLanguage: "en", workerElapsedMs: 1, totalElapsedMs: 1, isUncertain: false,
+        uncertaintyReasons: [])
+    }
+    let dictationSession = VoiceSession(transcriber: dictationStub)
+    dictationSession.interactionMode = .dictation
+    dictationSession.dictationContextProvider = {
+      DictationFieldContext(
+        role: "AXTextField", label: "Message", placeholder: "", isSecure: false,
+        appName: "Notes", existingText: "Hello")
+    }
+    let dictationFlag = Flag()
+    let dictationFinal = Flag()
+    dictationSession.onDictation = { text, _ in
+      dictationFlag.text = text
+      return true
+    }
+    dictationSession.testFile(minWAV) { _, _ in dictationFinal.value = true }
+    let dictationDone = await wait(5) { !dictationSession.isActive }
+    check(
+      dictationDone && !dictationFinal.value && dictationFlag.text == " world, again.",
+      "dictation inserts final formatted text and never calls onFinal")
+
+    let deniedSession = VoiceSession(transcriber: dictationStub)
+    deniedSession.interactionMode = .dictation
+    deniedSession.dictationContextProvider = {
+      DictationFieldContext(
+        role: "AXSecureTextField", subrole: "AXSecureTextField", label: "Password",
+        isSecure: true)
+    }
+    let deniedInserted = Flag()
+    let deniedFinal = Flag()
+    deniedSession.onDictation = { _, _ in
+      deniedInserted.value = true
+      return true
+    }
+    deniedSession.testFile(minWAV) { _, _ in deniedFinal.value = true }
+    let deniedDone = await wait(5) { !deniedSession.isActive }
+    check(
+      deniedDone && !deniedInserted.value && !deniedFinal.value
+        && deniedSession.message.contains("password"),
+      "dictation refuses secure fields")
+
+    let partialSession = VoiceSession(transcriber: dictationStub)
+    partialSession.showPartial("provisional words")
+    check(
+      partialSession.partialText == "provisional words" && !partialSession.isActive,
+      "partial text is display-only state")
+
     // LocalSpeechService removal never silently switches active model.
     if let snap {
       let manager = MockModelManager(snapshot: snap)
@@ -490,6 +787,47 @@ struct WindwakeSpeechTests {
       )
       await service.refresh()
       check(service.isReady && service.selectedModelID == "whisper-small-q5_1", "service selects installed default")
+      check(
+        service.addDictionaryEntry(spoken: "open cal", replacement: "Open Calculator", isSnippet: false),
+        "service adds dictionary entry")
+      check(
+        service.applyPersonalDictionary(to: "open cal").text == "Open Calculator",
+        "service applies dictionary correction")
+      let dictionaryURL = dataDir.appendingPathComponent("personal-dictionary.json")
+      let dictionaryAttributes = try? FileManager.default.attributesOfItem(
+        atPath: dictionaryURL.path(percentEncoded: false))
+      let dictionaryMode = (dictionaryAttributes?[.posixPermissions] as? NSNumber)?.intValue ?? 0
+      check((dictionaryMode & 0o777) == 0o600, "personal dictionary file is 0600")
+      service.setLanguage("hinglish")
+      check(
+        service.language == "hinglish" && service.languageOption == .hinglish,
+        "service persists hinglish setting")
+      service.recordLatency(sampleOne)
+      check(
+        service.latencySummary.count == 1 && service.latencySamples.count == 1,
+        "service records latency samples")
+      service.resetLatencyStats()
+      check(service.latencySummary.count == 0, "service resets latency samples")
+      service.setPartialTranscriptionEnabled(false)
+      check(!service.allowsPartialTranscription, "service performance toggle gates partials")
+      service.setPartialTranscriptionEnabled(true)
+      service.setAllowWarmHelperOnBattery(true)
+      let warmService = LocalSpeechService(
+        runtimePaths: paths, dataDirectory: tmpRoot.appendingPathComponent("warm-data", isDirectory: true),
+        userDefaults: UserDefaults(suiteName: "windwake.speech.warm.\(UUID().uuidString)")!,
+        transcriber: StubTranscriber { _, modelID, lang, _ in
+          SpeechTranscript(
+            text: "warm", modelID: modelID, requestedLanguage: lang, detectedLanguage: "en",
+            workerElapsedMs: 1, totalElapsedMs: 1, isUncertain: false, uncertaintyReasons: [])
+        },
+        modelManager: MockModelManager(snapshot: snap), requireSandbox: false)
+      await warmService.refresh()
+      warmService.setAllowWarmHelperOnBattery(true)
+      check(warmService.warmHelperAvailable, "mock bundle exposes the warm helper")
+      let warmed = await warmService.warmUpIfAppropriate()
+      check(warmed && warmService.isWarmHelperRunning, "warm helper probe warms the local runtime")
+      warmService.releaseWarmState()
+      check(!warmService.isWarmHelperRunning, "warm state releases explicitly")
       await service.removeModel("whisper-small-q5_1")
       check(!service.isReady, "service becomes not ready after active model removed")
     } else {

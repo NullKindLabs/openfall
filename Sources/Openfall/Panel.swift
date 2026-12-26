@@ -3,15 +3,15 @@ import OpenfallCore
 import SwiftUI
 
 private enum Palette {
-  static let background = Color(red: 16.0 / 255.0, green: 17.0 / 255.0, blue: 19.0 / 255.0)
-  static let surface = Color(red: 24.0 / 255.0, green: 25.0 / 255.0, blue: 30.0 / 255.0)
-  static let composerTop = Color(red: 29.0 / 255.0, green: 30.0 / 255.0, blue: 36.0 / 255.0)
-  static let composerBottom = Color(red: 21.0 / 255.0, green: 22.0 / 255.0, blue: 27.0 / 255.0)
-  static let border = Color.white.opacity(0.085)
-  static let accent = Color(red: 0.37, green: 0.42, blue: 0.82)
-  static let lavender = Color(red: 0.72, green: 0.75, blue: 1.0)
-  static let textPrimary = Color.white.opacity(0.95)
-  static let textSecondary = Color.white.opacity(0.56)
+  static let background = Look.ground
+  static let surface = Look.surface
+  static let composerTop = Look.surfaceStrong
+  static let composerBottom = Look.surface
+  static let border = Look.line
+  static let accent = Look.falls
+  static let lavender = Look.falls
+  static let textPrimary = Look.ink
+  static let textSecondary = Look.quiet
 }
 
 struct Panel: View {
@@ -39,6 +39,8 @@ struct Panel: View {
   @State private var cloudRequestID: UUID?
   @State var voice: VoiceSession
   @State private var voiceToken: UUID?
+  @State private var lastVoiceRequest = false
+  @State private var speakNextAnswer = false
 
   @State var history = [String]()
   @State private var buttons = [(String, AXUIElement)]()
@@ -63,7 +65,10 @@ struct Panel: View {
 
   init(model: AppModel? = nil) {
     self.model = model
-    _voice = State(initialValue: VoiceSession(speech: model?.speech))
+    let session = VoiceSession(speech: model?.speech)
+    VoicePreferencesStore.shared.apply(to: session, speech: model?.speech)
+    session.selectionProvider = { VoiceAccessibility.selectedText() }
+    _voice = State(initialValue: session)
     _bar = State(initialValue: QuickBar(speech: model?.speech))
   }
 
@@ -101,6 +106,7 @@ struct Panel: View {
     guard !busy, !agentActive else { return }
     cancelVoice()
     let request = goal
+    let spokenRequest = lastVoiceRequest
     reset()
     guard let selection = activeProviders.selectionSnapshot() else {
       showSettings = true
@@ -108,6 +114,7 @@ struct Panel: View {
       return
     }
     showSettings = false
+    speakNextAnswer = spokenRequest
     status =
       agent.start(
         goal: request, target: target, selection: selection,
@@ -140,6 +147,20 @@ struct Panel: View {
       .accessibilityLabel("Saved workflows")
       .help("Saved workflows")
       .popover(isPresented: $showWorkflows) { workflowsPopover }
+      Button {
+        if voice.isSpeakingResponse {
+          voice.interruptSpeech()
+        } else {
+          _ = voice.readSelection()
+        }
+      } label: {
+        headerIcon("speaker.wave.2", active: voice.isSpeakingResponse)
+      }
+      .buttonStyle(.plain)
+      .disabled(busy)
+      .opacity(busy ? 0.42 : 1)
+      .accessibilityLabel(voice.isSpeakingResponse ? "Stop speaking" : "Read selection aloud")
+      .help("Read the selected text aloud locally, or stop speaking")
       // With the home window, settings are there.
       if model == nil { Button {
         showWorkflows = false
@@ -160,10 +181,10 @@ struct Panel: View {
   private func headerIcon(_ name: String, active: Bool) -> some View {
     Image(systemName: name)
       .font(.system(size: 12, weight: .semibold))
-      .foregroundStyle(active ? Palette.lavender : Color.white.opacity(0.66))
+      .foregroundStyle(active ? Palette.lavender : Look.quiet)
       .frame(width: 26, height: 26)
       .background(
-        active ? Palette.accent.opacity(0.22) : Color.white.opacity(0.052),
+        active ? Palette.accent.opacity(0.22) : Look.surface.opacity(0.78),
         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
       )
       .overlay {
@@ -186,7 +207,7 @@ struct Panel: View {
             reset()
           }),
         prompt: Text("What should Windwake do?")
-          .foregroundStyle(Color.white.opacity(0.32)),
+          .foregroundStyle(Look.quiet.opacity(0.75)),
         axis: .vertical
       )
       .textFieldStyle(.plain)
@@ -205,7 +226,9 @@ struct Panel: View {
           busy: busy,
           onRecord: { startVoice() },
           onFinish: { finishVoice() },
-          onCancel: { cancelVoice() })
+          onCancel: { cancelVoice() },
+          onInterruptSpeech: { voice.interruptSpeech() })
+        dictateButton
         if showsPreview { previewButton }
       }
     }
@@ -226,7 +249,7 @@ struct Panel: View {
       RoundedRectangle(cornerRadius: 16, style: .continuous)
         .strokeBorder(goalFocused ? Palette.accent.opacity(0.72) : Palette.border, lineWidth: 1)
     }
-    .shadow(color: Color.black.opacity(0.28), radius: 12, x: 0, y: 5)
+    .shadow(color: Color.black.opacity(0.18), radius: 12, x: 0, y: 5)
   }
 
   private var targetSelector: some View {
@@ -252,14 +275,14 @@ struct Panel: View {
         Spacer(minLength: 0)
         Image(systemName: "chevron.up.chevron.down")
           .font(.system(size: 7.5, weight: .bold))
-          .foregroundStyle(Color.white.opacity(0.45))
+          .foregroundStyle(Look.quiet)
       }
       .font(.system(size: 11.5, weight: .medium))
-      .foregroundStyle(Color.white.opacity(0.86))
+      .foregroundStyle(Look.ink)
       .padding(.horizontal, 8)
       .frame(width: 124, height: 24, alignment: .leading)
       .background(
-        Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous)
       )
       .overlay {
         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -277,6 +300,32 @@ struct Panel: View {
     .help("Target app · \(target)")
   }
 
+  private var dictateButton: some View {
+    Button {
+      startDictationInFocusedField()
+    } label: {
+      Image(systemName: "text.cursor")
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(Look.quiet)
+        .frame(width: 26, height: 26)
+        .background(
+          Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .overlay {
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .strokeBorder(Palette.border, lineWidth: 0.75)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .disabled(busy || voice.isActive)
+    .opacity(busy || voice.isActive ? 0.42 : 1)
+    .accessibilityLabel("Dictate into focused field")
+    .accessibilityHint("Inserts final, non-sensitive dictated text into the focused text field.")
+    .help("Dictate into the focused non-sensitive text field")
+    .testButton("Dictate")
+  }
+
   private var resetButton: some View {
     Button {
       goal = ""
@@ -284,10 +333,10 @@ struct Panel: View {
     } label: {
       Image(systemName: "xmark")
         .font(.system(size: 9.5, weight: .bold))
-        .foregroundStyle(Color.white.opacity(0.62))
+        .foregroundStyle(Look.quiet)
         .frame(width: 24, height: 24)
         .background(
-          Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+          Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay {
           RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -344,7 +393,7 @@ struct Panel: View {
           .foregroundStyle(Palette.textSecondary)
           .padding(.horizontal, 6)
           .padding(.vertical, 2)
-          .background(Color.white.opacity(0.055), in: Capsule())
+          .background(Look.fill, in: Capsule())
       }
       .foregroundStyle(Palette.lavender)
       savedWorkflowsSection
@@ -353,179 +402,226 @@ struct Panel: View {
     .padding(12)
     .frame(width: 360, alignment: .leading)
     .background(Palette.surface)
-    .preferredColorScheme(.dark)
+  }
+
+  private var panelProviderSummary: String {
+    switch activeProviders.provider {
+    case .go:
+      "Go is designed for coding workflows. Check your plan’s balance fallback setting."
+    case .console:
+      "Console requests use paid credits."
+    case .chatGPT:
+      "Optional ChatGPT plan usage via Sign in with ChatGPT."
+    case .openAI, .anthropic, .gemini, .openRouter, .groq, .mistral, .deepSeek:
+      "\(activeProviders.provider.planLabel) via \(activeProviders.provider.shortName)."
+    case .customEndpoint:
+      "Self-hosted endpoint: HTTPS required, HTTP only on loopback."
+    case .ollama, .lmStudio, .llamaCpp, .mlx, .localOpenAICompatible:
+      "Local loopback provider on this Mac; requests stay on the machine."
+    }
   }
 
   private var settingsPopover: some View {
     VStack(alignment: .leading, spacing: 12) {
-      HStack(spacing: 6) {
-        Image(systemName: "gearshape")
-          .font(.system(size: 10.5, weight: .semibold))
-        Text("Settings")
-          .font(.system(size: 12, weight: .semibold))
-        Spacer(minLength: 8)
-        Text("\(tokens) reported tokens")
-          .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-          .foregroundStyle(Palette.textSecondary)
-          .padding(.horizontal, 7)
-          .padding(.vertical, 3)
-          .background(Color.white.opacity(0.05), in: Capsule())
-          .overlay { Capsule().strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75) }
-      }
-      .foregroundStyle(Palette.lavender)
-      VStack(alignment: .leading, spacing: 8) {
-        Picker(
-          "Provider",
-          selection: Binding(
-            get: { activeProviders.provider },
-            set: { newProvider in
-              activeProviders.provider = newProvider
-              provider = newProvider
-              reset()
-              cancelCloudRequest()
-              connection = ""
-            })
-        ) {
-          ForEach(Provider.allCases) { Text($0.rawValue).tag($0) }
-        }
-        .pickerStyle(.menu)
-        .fixedSize()
-        Text(
-          activeProviders.provider == .go
-            ? "Go is designed for coding workflows. Check your plan’s balance fallback setting."
-            : activeProviders.provider == .console
-              ? "Console requests use paid credits."
-              : "Optional ChatGPT plan usage via Sign in with ChatGPT."
-        )
-        .font(.system(size: 11))
-        .foregroundStyle(Palette.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
-        if activeProviders.provider.isOpenCode {
-          SecureField(
-            "OpenCode key · session only",
-            text: Binding(
-              get: { activeProviders.key },
-              set: {
-                activeProviders.key = $0
-                key = $0
-                connection = ""
-              })
-          )
-          .textFieldStyle(.roundedBorder)
-        } else {
-          ChatGPTConnectionView(providers: activeProviders)
-        }
-        HStack(spacing: 8) {
-          Text("Model")
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(Color.white.opacity(0.72))
-          Spacer(minLength: 8)
-          ModelPickerPopoverButton(providers: activeProviders, isTaskRunning: agentActive)
-        }
-        HStack(spacing: 8) {
-          Button(activeProviders.isTesting ? "Testing…" : "Test connection") {
-            activeProviders.testConnection()
-          }
-          .disabled(activeProviders.selectionSnapshot() == nil || activeProviders.isTesting)
-          Text(activeProviders.connection?.text ?? connection)
-            .font(.system(size: 11))
-            .foregroundStyle(Palette.textSecondary)
-            .lineLimit(2)
-        }
-        Text("One synthetic TextEdit task. Checks auth and JSON format; may use allowance or credits.")
-          .font(.system(size: 11))
-          .foregroundStyle(Color.white.opacity(0.42))
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      .disabled(busy)
-      Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-      VStack(alignment: .leading, spacing: 8) {
-        SpeechModelPicker(service: model?.speech ?? .shared)
-        Toggle(
-          "⌥Space opens the request bar",
-          isOn: Binding(get: { bar.usesHotKey }, set: { bar.usesHotKey = $0 }))
-          .font(.system(size: 11.5, weight: .medium))
-        if bar.usesHotKey, !bar.hotKeyWorks {
-          Text("Another app already uses ⌥Space.")
-            .font(.system(size: 11)).foregroundStyle(.orange)
-        }
-        Toggle(
-          "Listen for “Hey Windwake”",
-          isOn: Binding(get: { bar.listensForName }, set: { bar.listensForName = $0 }))
-          .font(.system(size: 11.5, weight: .medium))
-          .help("Keeps the microphone on while Windwake runs")
-        Toggle(
-          "Find my sites in the browser history",
-          isOn: Binding(get: { visited.isUsed }, set: { visited.isUsed = $0 }))
-          .font(.system(size: 11.5, weight: .medium))
-          .help("Searched on this Mac. For a task, the few closest page names and addresses go to your AI provider")
-        Text("Local transcription on this Mac · audio is never sent to an AI provider.")
-          .font(.system(size: 11))
-          .foregroundStyle(Color.white.opacity(0.42))
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-      Button {
-        NSWorkspace.shared.open(
-          URL(
-            string:
-              "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-      } label: {
-        HStack(spacing: 7) {
-          Image(systemName: "hand.raised")
-            .font(.system(size: 11, weight: .semibold))
-          Text("Accessibility settings")
-            .font(.system(size: 12, weight: .medium))
-          Spacer(minLength: 0)
-          Image(systemName: "arrow.up.forward")
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.36))
-        }
-        .foregroundStyle(Color.white.opacity(0.86))
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Accessibility settings")
-      .help("Open macOS Accessibility settings")
+      settingsPopoverHeader
+      settingsProviderSection
+      Rectangle().fill(Look.line).frame(height: 1)
+      settingsSpeechSection
+      Rectangle().fill(Look.line).frame(height: 1)
+      accessibilitySettingsButton
     }
     .padding(13)
     .frame(width: 344, alignment: .leading)
     .background(Palette.surface)
-    .preferredColorScheme(.dark)
+  }
+
+  private var settingsPopoverHeader: some View {
+    HStack(spacing: 6) {
+      Image(systemName: "gearshape")
+        .font(.system(size: 10.5, weight: .semibold))
+      Text("Settings")
+        .font(.system(size: 12, weight: .semibold))
+      Spacer(minLength: 8)
+      Text("\(tokens) reported tokens")
+        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+        .foregroundStyle(Palette.textSecondary)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Look.fill, in: Capsule())
+        .overlay { Capsule().strokeBorder(Look.line, lineWidth: 0.75) }
+    }
+    .foregroundStyle(Palette.lavender)
+  }
+
+  private var settingsProviderSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Picker(
+        "Provider",
+        selection: Binding(
+          get: { activeProviders.provider },
+          set: { newProvider in
+            activeProviders.provider = newProvider
+            provider = newProvider
+            reset()
+            cancelCloudRequest()
+            connection = ""
+          })
+      ) {
+        ForEach(Provider.allCases) { Text($0.rawValue).tag($0) }
+      }
+      .pickerStyle(.menu)
+      .fixedSize()
+      Text(panelProviderSummary)
+        .font(.system(size: 11))
+        .foregroundStyle(Palette.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+      if activeProviders.provider.isOpenCode {
+        SecureField(
+          "OpenCode key · session only",
+          text: Binding(
+            get: { activeProviders.key },
+            set: {
+              activeProviders.key = $0
+              key = $0
+              connection = ""
+            })
+        )
+        .textFieldStyle(.roundedBorder)
+      } else if activeProviders.provider == .chatGPT {
+        ChatGPTConnectionView(providers: activeProviders)
+      } else {
+        ProviderAccountInlineView(providers: activeProviders)
+      }
+      HStack(spacing: 8) {
+        Text("Model")
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundStyle(Look.ink.opacity(0.82))
+        Spacer(minLength: 8)
+        ModelPickerPopoverButton(providers: activeProviders, isTaskRunning: agentActive)
+      }
+      HStack(spacing: 8) {
+        Button(activeProviders.isTesting ? "Testing…" : "Test connection") {
+          activeProviders.testConnection()
+        }
+        .disabled(activeProviders.selectionSnapshot() == nil || activeProviders.isTesting)
+        Text(activeProviders.connection?.text ?? connection)
+          .font(.system(size: 11))
+          .foregroundStyle(Palette.textSecondary)
+          .lineLimit(2)
+      }
+      Text("One synthetic TextEdit task. Checks auth and JSON format; may use allowance or credits.")
+        .font(.system(size: 11))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .disabled(busy)
+  }
+
+  private var settingsSpeechSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      SpeechModelPicker(service: model?.speech ?? .shared)
+      Toggle(
+        "⌥Space opens the request bar",
+        isOn: Binding(get: { bar.usesHotKey }, set: { bar.usesHotKey = $0 }))
+        .font(.system(size: 11.5, weight: .medium))
+      if bar.usesHotKey, !bar.hotKeyWorks {
+        Text("Another app already uses ⌥Space.")
+          .font(.system(size: 11)).foregroundStyle(Look.amber)
+      }
+      Toggle(
+        "Listen for “Hey Windwake”",
+        isOn: Binding(
+          get: { bar.listensForName },
+          set: { newValue in
+            bar.listensForName = newValue
+            if newValue { model?.prepareVoiceIfNeeded() }
+          }))
+        .font(.system(size: 11.5, weight: .medium))
+        .help("Keeps the microphone on while Windwake runs")
+      Toggle(
+        "Find my sites in the browser history",
+        isOn: Binding(get: { visited.isUsed }, set: { visited.isUsed = $0 }))
+        .font(.system(size: 11.5, weight: .medium))
+        .help("Searched on this Mac. For a task, the few closest page names and addresses go to your AI provider")
+      Text("Local transcription on this Mac · audio is never sent to an AI provider.")
+        .font(.system(size: 11))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  private var accessibilitySettingsButton: some View {
+    Button {
+      NSWorkspace.shared.open(
+        URL(
+          string:
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    } label: {
+      HStack(spacing: 7) {
+        Image(systemName: "hand.raised")
+          .font(.system(size: 11, weight: .semibold))
+        Text("Accessibility settings")
+          .font(.system(size: 12, weight: .medium))
+        Spacer(minLength: 0)
+        Image(systemName: "arrow.up.forward")
+          .font(.system(size: 9, weight: .semibold))
+          .foregroundStyle(Look.quiet)
+      }
+      .foregroundStyle(Look.ink)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Accessibility settings")
+    .help("Open macOS Accessibility settings")
+  }
+
+  /// Live privacy gate for legacy local actions that call `Desktop.perform` directly.
+  private func privacyRefusal(for action: Action, target: String) -> String? {
+    guard let policy = model?.privacy.policy else { return nil }
+    switch action {
+    case .search(let query):
+      let url =
+        (try? WebSearch.url(for: query))
+        ?? URL(string: "https:" + "\u{2F}\u{2F}www.google.com/")!
+      let bundle = Desktop.apps["Safari"]
+      let verdict = PrivacyPolicyEngine.evaluateDirectAction(
+        "search",
+        context: PrivacyActionContext(
+          app: "Safari", bundleID: bundle, url: url, isBrowser: true),
+        policy: policy)
+      if case .refuse(let reason) = verdict { return reason }
+      return nil
+    case .open(let name):
+      let bundle = Desktop.apps[name]
+      let verdict = PrivacyPolicyEngine.evaluateDirectAction(
+        "open",
+        context: PrivacyActionContext(
+          app: name, bundleID: bundle,
+          isBrowser: PrivateBrowsingDetector.isBrowser(appName: name, bundleID: bundle)),
+        policy: policy)
+      if case .refuse(let reason) = verdict { return reason }
+      return nil
+    case .click, .shortcut, .scroll:
+      let bundle = Desktop.apps[target]
+      let verdict = PrivacyPolicyEngine.evaluateDirectAction(
+        "legacy action",
+        context: PrivacyActionContext(
+          app: target, bundleID: bundle,
+          isBrowser: PrivateBrowsingDetector.isBrowser(appName: target, bundleID: bundle)),
+        policy: policy)
+      if case .refuse(let reason) = verdict { return reason }
+      return nil
+    case .done, .ask:
+      return nil
+    }
   }
 
   private func proposedActionCard(_ action: Action) -> some View {
     VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 8) {
-        HStack(spacing: 5) {
-          Image(systemName: "bolt.fill")
-            .font(.system(size: 10, weight: .semibold))
-          Text("PROPOSED ACTION")
-            .font(.system(size: 10.5, weight: .semibold))
-            .tracking(0.6)
-        }
-        .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
-        Spacer(minLength: 6)
-        if let aiSource {
-          HStack(spacing: 4) {
-            Image(systemName: "sparkles").font(.system(size: 9, weight: .bold))
-            Text(aiSource).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
-          }
-          .foregroundStyle(Color(red: 0.78, green: 0.8, blue: 1.0))
-          .padding(.horizontal, 7)
-          .padding(.vertical, 3)
-          .background(
-            Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.16),
-            in: Capsule()
-          )
-          .overlay { Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75) }
-          .accessibilityElement(children: .ignore)
-          .accessibilityLabel("AI source: " + aiSource)
-        }
-      }
+      proposedActionHeader
       Text(action.description)
         .font(.system(size: 17, weight: .semibold))
-        .foregroundStyle(Color.white.opacity(0.95))
+        .foregroundStyle(Look.ink)
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -533,567 +629,172 @@ struct Panel: View {
         searchReview(query)
       }
       if action.executable {
-        HStack(spacing: 8) {
-          Spacer(minLength: 0)
-          Button {
-            run {
-              if case .search = action {
-                status = "Sending search to Google in Safari…"
-                try await Desktop.perform(action, target: "Safari", pid: pid, expected: nil)
-                self.action = nil
-                context = nil
-                target = "Safari"
-                pid = Desktop.running(target)?.processIdentifier
-                buttons = []
-                status = "Google search sent in Safari. Review the results before the next step."
-                return
-              }
-              status = "Running " + action.description + "…"
-              let element: AXUIElement?
-              if case .click(let label) = action {
-                element = buttons.first { $0.0 == label }?.1
-              } else {
-                element = nil
-              }
-              try await Desktop.perform(action, target: target, pid: pid, expected: element)
-              self.action = nil
-              context = nil
-              if case .open(let name) = action {
-                target = name
-                pid = Desktop.running(target)?.processIdentifier
-                buttons = []
-              }
-              history.append(action.description)
-              if case .open(let name) = action {
-                status =
-                  name == "Calculator"
-                  ? "Calculator is open. Its window was verified."
-                  : "Opened " + name
-              } else {
-                status =
-                  action == .shortcut("newTab")
-                  ? "Safari accepted the new page request. Check the Safari window."
-                  : "Dispatched. Check the result before previewing another step."
-              }
-            }
-          } label: {
-            Label {
-              Text("Approve and run once").font(.system(size: 12.5, weight: .semibold))
-            } icon: {
-              Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-            }
-            .accessibilityLabel("Approve and run once")
-          }
-          .buttonStyle(.borderedProminent)
-          .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
-          .controlSize(.regular)
-          .buttonBorderShape(.roundedRectangle(radius: 8))
-          .disabled(busy)
-          .testButton("Approve and run once")
-        }
+        proposedActionApprovalRow(action)
       }
     }
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
-      Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+      Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
     )
     .overlay {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
+        .strokeBorder(Look.line, lineWidth: 1)
     }
-    .environment(\.colorScheme, .dark)
+  }
+
+  private var proposedActionHeader: some View {
+    HStack(spacing: 8) {
+      HStack(spacing: 5) {
+        Image(systemName: "bolt.fill")
+          .font(.system(size: 10, weight: .semibold))
+        Text("PROPOSED ACTION")
+          .font(.system(size: 10.5, weight: .semibold))
+          .tracking(0.6)
+      }
+      .foregroundStyle(Look.falls)
+      Spacer(minLength: 6)
+      if let aiSource {
+        aiSourceBadge(aiSource)
+      }
+    }
+  }
+
+  private func aiSourceBadge(_ source: String) -> some View {
+    HStack(spacing: 4) {
+      Image(systemName: "sparkles").font(.system(size: 9, weight: .bold))
+      Text(source).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
+    }
+    .foregroundStyle(Look.falls)
+    .padding(.horizontal, 7)
+    .padding(.vertical, 3)
+    .background(
+      Look.falls.opacity(0.16),
+      in: Capsule()
+    )
+    .overlay { Capsule().strokeBorder(Look.line, lineWidth: 0.75) }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("AI source: " + source)
+  }
+
+  private func proposedActionApprovalRow(_ action: Action) -> some View {
+    HStack(spacing: 8) {
+      Spacer(minLength: 0)
+      Button {
+        approveProposedAction(action)
+      } label: {
+        approveAndRunLabel
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(Look.falls)
+      .controlSize(.regular)
+      .buttonBorderShape(.roundedRectangle(radius: 8))
+      .disabled(busy)
+      .testButton("Approve and run once")
+    }
+  }
+
+  private var approveAndRunLabel: some View {
+    Label {
+      Text("Approve and run once").font(.system(size: 12.5, weight: .semibold))
+    } icon: {
+      Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
+    }
+    .accessibilityLabel("Approve and run once")
+  }
+
+  private func approveProposedAction(_ action: Action) {
+    run {
+      if let refusal = privacyRefusal(for: action, target: target) {
+        status = "Refused: " + refusal
+        return
+      }
+      if case .search = action {
+        status = "Sending search to Google in Safari…"
+        try await Desktop.perform(action, target: "Safari", pid: pid, expected: nil)
+        self.action = nil
+        context = nil
+        target = "Safari"
+        pid = Desktop.running(target)?.processIdentifier
+        buttons = []
+        status = "Google search sent in Safari. Review the results before the next step."
+        return
+      }
+      status = "Running " + action.description + "…"
+      let element: AXUIElement?
+      if case .click(let label) = action {
+        element = buttons.first { $0.0 == label }?.1
+      } else {
+        element = nil
+      }
+      try await Desktop.perform(action, target: target, pid: pid, expected: element)
+      self.action = nil
+      context = nil
+      if case .open(let name) = action {
+        target = name
+        pid = Desktop.running(target)?.processIdentifier
+        buttons = []
+      }
+      history.append(action.description)
+      if case .open(let name) = action {
+        status =
+          name == "Calculator"
+          ? "Calculator is open. Its window was verified."
+          : "Opened " + name
+      } else {
+        status =
+          action == .shortcut("newTab")
+          ? "Safari accepted the new page request. Check the Safari window."
+          : "Dispatched. Check the result before previewing another step."
+      }
+    }
   }
 
   var body: some View {
-    ScrollView(.vertical) {
-      VStack(alignment: .leading, spacing: 14) {
-        header
-        composer
-        if !voice.message.isEmpty {
-          Text(voice.message)
-            .font(.system(size: 12))
-            .foregroundStyle(Palette.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
-            .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        Text(status)
-          .font(.system(size: 12))
-          .foregroundStyle(Palette.textSecondary)
-          .textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-          .padding(.horizontal, 4)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      AgentCard(loop: agent.loop, observationStatus: { agent.observationStatus })
-      if offerAIPlan {
-        HStack(spacing: 10) {
-          Image(systemName: "sparkles")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
-            .frame(width: 28, height: 28)
-            .background(
-              Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.18),
-              in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .overlay {
-              RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
-            }
-          VStack(alignment: .leading, spacing: 1) {
-            Text("Needs AI planning")
-              .font(.system(size: 12.5, weight: .semibold))
-              .foregroundStyle(Color.white.opacity(0.94))
-            Text("Review the exact context first. Send stays a separate action.")
-              .font(.system(size: 11))
-              .foregroundStyle(Color.white.opacity(0.56))
-              .lineLimit(2)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          Spacer(minLength: 8)
-          Button {
-            reviewContextForAI()
-          } label: {
-            Label {
-              Text("Plan with AI").font(.system(size: 12, weight: .semibold))
-            } icon: {
-              Image(systemName: "sparkles").font(.system(size: 10.5, weight: .semibold))
-            }
-            .accessibilityLabel("Plan with AI")
-          }
-          .buttonStyle(.borderedProminent)
-          .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
-          .controlSize(.regular)
-          .buttonBorderShape(.roundedRectangle(radius: 8))
-          .disabled(busy)
-          .testButton("Plan with AI")
-        }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-          Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-          RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
-        }
-        .environment(\.colorScheme, .dark)
+    panelWithAgentSync
+  }
+
+  private var panelWithAgentSync: some View {
+    panelWithModelSync
+      .onChange(of: agentActive) { handleAgentActiveChange() }
+      .onChange(of: agent.loop.state) { _, state in handleAgentStateChange(state) }
+      .onChange(of: busy) { handleBusyChange() }
+      .onChange(of: goal) { handleGoalChange() }
+  }
+
+  private var panelWithModelSync: some View {
+    panelWithLifecycle
+      .onChange(of: model?.key) { handleModelKeyChange() }
+      .onChange(of: model?.provider) { handleModelProviderChange() }
+      .onChange(of: activeProviders.activeAccount) { handleActiveAccountChange() }
+      .onChange(of: activeProviders.selectedModel) { handleSelectedModelChange() }
+  }
+
+  private var panelWithLifecycle: some View {
+    panelWithAlert
+      .onAppear {
+        guard !loaded else { return }
+        handleAppear()
       }
-      if let percentage {
-        HStack(alignment: .center, spacing: 12) {
-          VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 5) {
-              Image(systemName: "equal.circle.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
-              Text("RESULT")
-                .font(.system(size: 10.5, weight: .semibold))
-                .tracking(0.6)
-                .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
-            }
-            Text(percentage.expression)
-              .font(.system(size: 12))
-              .foregroundStyle(Color.white.opacity(0.56))
-              .lineLimit(1)
-            Text(percentage.result)
-              .font(.system(size: 26, weight: .semibold, design: .rounded))
-              .foregroundStyle(Color.white.opacity(0.95))
-              .textSelection(.enabled)
-              .lineLimit(1)
-              .minimumScaleFactor(0.6)
-          }
-          Spacer(minLength: 8)
-          Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(percentage.result, forType: .string)
-          } label: {
-            Label {
-              Text("Copy result").font(.system(size: 12, weight: .medium))
-            } icon: {
-              Image(systemName: "doc.on.doc").font(.system(size: 11, weight: .semibold))
-            }
-            .accessibilityLabel("Copy result")
-          }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-          .buttonBorderShape(.roundedRectangle(radius: 8))
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-          Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-          RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
-        }
-        .environment(\.colorScheme, .dark)
+      .onDisappear {
+        cancelVoice()
       }
-      if let sequence {
-        VStack(alignment: .leading, spacing: 10) {
-          HStack(spacing: 8) {
-            HStack(spacing: 5) {
-              Image(systemName: "list.number")
-                .font(.system(size: 10, weight: .semibold))
-              Text("SEQUENCE")
-                .font(.system(size: 10.5, weight: .semibold))
-                .tracking(0.6)
-            }
-            .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
-            if let aiSource {
-              HStack(spacing: 4) {
-                Image(systemName: "sparkles").font(.system(size: 9, weight: .bold))
-                Text(aiSource).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
-              }
-              .foregroundStyle(Color(red: 0.78, green: 0.8, blue: 1.0))
-              .padding(.horizontal, 7)
-              .padding(.vertical, 3)
-              .background(
-                Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.16),
-                in: Capsule()
-              )
-              .overlay { Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75) }
-              .accessibilityElement(children: .ignore)
-              .accessibilityLabel("AI source: " + aiSource)
-            }
-            Spacer(minLength: 6)
-            Text("Step \(min(sequence.index + 1, sequence.steps.count)) of \(sequence.steps.count)")
-              .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-              .foregroundStyle(Color.white.opacity(0.56))
-              .lineLimit(1)
-          }
-          VStack(spacing: 4) {
-            ForEach(sequence.steps.indices, id: \.self) { position in
-              if position == sequence.index,
-                case .search(let query) = sequence.steps[position]
-              {
-                VStack(alignment: .leading, spacing: 8) {
-                  HStack(spacing: 8) {
-                    Image(systemName: "circle.inset.filled")
-                      .font(.system(size: 12.5, weight: .semibold))
-                      .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
-                    Text(checklistSummary(sequence.steps[position]))
-                      .font(.system(size: 13, weight: .semibold))
-                      .foregroundStyle(Color.white.opacity(0.94))
-                      .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Text("Review")
-                      .font(.system(size: 10.5, weight: .semibold))
-                      .foregroundStyle(Color(red: 0.78, green: 0.8, blue: 1.0))
-                      .padding(.horizontal, 6)
-                      .padding(.vertical, 2)
-                      .background(
-                        Color(red: 0.3686, green: 0.4157, blue: 0.8235).opacity(0.18),
-                        in: Capsule()
-                      )
-                  }
-                  searchReview(query)
-                  HStack(spacing: 8) {
-                    Spacer(minLength: 0)
-                    Button {
-                      approveSequenceStep()
-                    } label: {
-                      Label {
-                        Text("Approve and run once").font(.system(size: 12.5, weight: .semibold))
-                      } icon: {
-                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-                      }
-                      .accessibilityLabel("Approve and run once")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
-                    .controlSize(.regular)
-                    .buttonBorderShape(.roundedRectangle(radius: 8))
-                    .disabled(busy)
-                    .testButton("Approve and run once")
-                  }
-                }
-                .padding(10)
-                .background(
-                  Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .overlay {
-                  RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.085), lineWidth: 0.75)
-                }
-              } else {
-                HStack(spacing: 8) {
-                  Image(
-                    systemName:
-                      position < sequence.index
-                      ? "checkmark.circle.fill"
-                      : position == sequence.index ? "circle.inset.filled" : "circle"
-                  )
-                  .font(.system(size: 12.5, weight: .semibold))
-                  .foregroundStyle(
-                    position < sequence.index
-                      ? Color(red: 0.39, green: 0.8, blue: 0.58)
-                      : position == sequence.index
-                        ? Color(red: 0.72, green: 0.75, blue: 1.0)
-                        : Color.white.opacity(0.42))
-                  Text(checklistSummary(sequence.steps[position]))
-                    .font(
-                      .system(size: 13, weight: position == sequence.index ? .semibold : .regular)
-                    )
-                    .foregroundStyle(
-                      position == sequence.index
-                        ? Color.white.opacity(0.94) : Color.white.opacity(0.56)
-                    )
-                    .strikethrough(position < sequence.index, color: Color.white.opacity(0.3))
-                    .lineLimit(1)
-                  Spacer(minLength: 8)
-                  if position < sequence.index {
-                    Text("Done")
-                      .font(.system(size: 11, weight: .medium))
-                      .foregroundStyle(Color.white.opacity(0.48))
-                  } else if position == sequence.index {
-                    Button {
-                      approveSequenceStep()
-                    } label: {
-                      Label {
-                        Text("Approve and run once").font(.system(size: 12.5, weight: .semibold))
-                      } icon: {
-                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-                      }
-                      .accessibilityLabel("Approve and run once")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
-                    .controlSize(.regular)
-                    .buttonBorderShape(.roundedRectangle(radius: 8))
-                    .disabled(busy)
-                    .testButton("Approve and run once")
-                  } else {
-                    Text("Next")
-                      .font(.system(size: 11, weight: .medium))
-                      .foregroundStyle(Color.white.opacity(0.48))
-                  }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, position == sequence.index ? 7 : 5)
-                .background(
-                  position == sequence.index ? Color.black.opacity(0.22) : Color.clear,
-                  in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .overlay {
-                  if position == sequence.index {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                      .strokeBorder(Color.white.opacity(0.085), lineWidth: 0.75)
-                  }
-                }
-              }
-            }
-          }
-          if canRunRemainingSteps(sequence) {
-            Button {
-              runRemainingSteps()
-            } label: {
-              Label {
-                Text("Run remaining steps").font(.system(size: 12, weight: .medium))
-              } icon: {
-                Image(systemName: "forward.end.fill").font(.system(size: 10.5, weight: .semibold))
-              }
-              .accessibilityLabel("Run remaining steps")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .buttonBorderShape(.roundedRectangle(radius: 8))
-            .disabled(busy)
-            .testButton("Run remaining steps")
-          } else if shouldExplainManualLaunches(sequence) {
-            manualApprovalNote(
-              "Run remaining steps supports Safari, Finder, Notes, Calculator and TextEdit only. Approve each remaining step separately."
-            )
-          }
-          if sequence.index == 0 {
-            Rectangle()
-              .fill(Color.white.opacity(0.07))
-              .frame(height: 1)
-            if canSaveWorkflow(sequence) {
-              workflowSaveControls(sequence)
-            } else {
-              manualApprovalNote(
-                "Saving workflows supports Safari, Finder, Notes, Calculator and TextEdit only. This target or checklist uses an installed app; approve each step manually."
-              )
-            }
-          }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-          Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-          RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
-        }
-        .environment(\.colorScheme, .dark)
+      .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification))
+      { _ in
+        cancelVoice()
       }
-      if let context, action == nil, sequence == nil {
-        VStack(alignment: .leading, spacing: 10) {
-          HStack(spacing: 8) {
-            HStack(spacing: 5) {
-              Image(systemName: "sparkles")
-                .font(.system(size: 10, weight: .semibold))
-              Text("AI REVIEW")
-                .font(.system(size: 10.5, weight: .semibold))
-                .tracking(0.6)
-            }
-            .foregroundStyle(Color(red: 0.72, green: 0.75, blue: 1.0))
-            Spacer(minLength: 6)
-            Text((reviewSelection ?? activeProviders.activeSelection)?.reviewLabel ?? "Choose a model")
-              .font(.system(size: 10.5, weight: .medium))
-              .foregroundStyle(Color.white.opacity(0.56))
-              .lineLimit(1)
-              .padding(.horizontal, 7)
-              .padding(.vertical, 3)
-              .background(Color.white.opacity(0.05), in: Capsule())
-              .overlay { Capsule().strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75) }
-          }
-          ScrollView {
-            Text(context.json)
-              .font(.system(size: 11.5, design: .monospaced))
-              .foregroundStyle(Color.white.opacity(0.88))
-              .textSelection(.enabled)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .padding(10)
-          }
-          .frame(height: 96)
-          .background(
-            Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-          )
-          .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75)
-          }
-          HStack(alignment: .center, spacing: 10) {
-            Text("Send uses only this reviewed context and never runs a proposed step.")
-              .font(.system(size: 11))
-              .foregroundStyle(Color.white.opacity(0.56))
-              .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            Button {
-              sendToPlanner()
-            } label: {
-              Label {
-                Text("Send to " + activeProviders.provider.shortName)
-                  .font(.system(size: 12.5, weight: .semibold))
-              } icon: {
-                Image(systemName: "paperplane.fill").font(.system(size: 11, weight: .semibold))
-              }
-              .accessibilityLabel("Send to " + activeProviders.provider.shortName)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(Color(red: 0.3686, green: 0.4157, blue: 0.8235))
-            .controlSize(.regular)
-            .buttonBorderShape(.roundedRectangle(radius: 8))
-            .disabled(activeProviders.selectionSnapshot() == nil || busy)
-            .testButton("Send")
-          }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-          Color.white.opacity(0.052), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-          RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.085), lineWidth: 1)
-        }
-        .environment(\.colorScheme, .dark)
-      }
-      if let action {
-        proposedActionCard(action)
-      }
-      if batchRunning {
-        HStack(spacing: 8) {
-          Button {
-            stop()
-          } label: {
-            Label {
-              Text("Stop").font(.system(size: 12, weight: .semibold))
-            } icon: {
-              Image(systemName: "stop.fill").font(.system(size: 10, weight: .bold))
-            }
-            .accessibilityLabel("Stop")
-          }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-          .buttonBorderShape(.roundedRectangle(radius: 8))
-          .keyboardShortcut(.cancelAction)
-          .testButton("Stop")
-          .environment(\.colorScheme, .dark)
-          Spacer(minLength: 0)
+      .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+        if let window = note.object as? NSWindow, window.title.hasPrefix("Windwake") {
+          cancelVoice()
         }
       }
-      if cloudTask != nil {
-        HStack(spacing: 8) {
-          Button {
-            stop()
-          } label: {
-            Label {
-              Text("Cancel").font(.system(size: 12, weight: .semibold))
-            } icon: {
-              Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
-            }
-            .accessibilityLabel("Cancel")
-          }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-          .buttonBorderShape(.roundedRectangle(radius: 8))
-          .keyboardShortcut(.cancelAction)
-          .testButton("Cancel")
-          .environment(\.colorScheme, .dark)
-          Spacer(minLength: 0)
-        }
+  }
+
+  private var panelWithAlert: some View {
+    panelScroll
+      .onChange(of: pendingDelete) {
+        if pendingDelete != nil { showWorkflows = false }
       }
-      if busy {
-        HStack(spacing: 8) {
-          ProgressView()
-            .controlSize(.small)
-            .tint(Color(red: 0.72, green: 0.75, blue: 1.0))
-          Text("Working…")
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(Color.white.opacity(0.56))
-          Spacer(minLength: 0)
-        }
-      }
-      if !history.isEmpty {
-        HStack(spacing: 6) {
-          Image(systemName: "clock.arrow.circlepath")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.45))
-          Text(history.suffix(4).joined(separator: " → "))
-            .font(.system(size: 11))
-            .foregroundStyle(Color.white.opacity(0.56))
-            .lineLimit(2)
-            .textSelection(.enabled)
-          Spacer(minLength: 0)
-        }
-      }
-      }
-      .padding(.horizontal, 22)
-      .padding(.top, 10)
-      .padding(.bottom, 22)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .onGeometryChange(for: CGFloat.self) { proxy in
-        proxy.size.height
-      } action: { height in
-        if abs(height - paletteHeight) > 0.5 { paletteHeight = height }
-      }
-    }
-    .scrollBounceBehavior(.basedOnSize)
-    .frame(height: min(max(paletteHeight, 1), paletteMaxHeight), alignment: .top)
-    // Draw into the hidden title bar's 32pt safe area without growing the window.
-    .padding(.top, -32)
-    .frame(minWidth: 500, idealWidth: 610, maxWidth: 850, alignment: .topLeading)
-    .containerBackground(Palette.background, for: .window)
-    .preferredColorScheme(.dark)
-    .tint(Palette.accent)
-    .onChange(of: pendingDelete) {
-      if pendingDelete != nil { showWorkflows = false }
-    }
       .alert(
         "Delete saved workflow?",
         isPresented: Binding(
@@ -1110,196 +811,776 @@ struct Panel: View {
       } message: { item in
         Text("Delete “\(item.name)”? This cannot be undone.")
       }
-      .onAppear {
-        guard !loaded else { return }
-        loaded = true
-        if let model {
-          agent = model.agent
-          bar = model.bar
-          visited = model.visited
+  }
+
+  private var panelScroll: some View {
+    ScrollView(.vertical) {
+      panelStack
+    }
+    .scrollBounceBehavior(.basedOnSize)
+    .frame(height: min(max(paletteHeight, 1), paletteMaxHeight), alignment: .top)
+    // Draw into the hidden title bar's 32pt safe area without growing the window.
+    .padding(.top, -32)
+    .frame(minWidth: 500, idealWidth: 610, maxWidth: 850, alignment: .topLeading)
+    .containerBackground(Palette.background, for: .window)
+    .tint(Palette.accent)
+  }
+
+  private var panelStack: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      header
+      composer
+      if !voice.message.isEmpty {
+        voiceMessageView
+      }
+      statusView
+      AgentCard(loop: agent.loop, observationStatus: { agent.observationStatus })
+      if showsControlCenter {
+        ControlCenterView(agent: agent)
+          .padding(.horizontal, 4)
+      }
+      if offerAIPlan {
+        offerAIPlanCard
+      }
+      if let percentage {
+        percentageCard(percentage)
+      }
+      if let sequence {
+        sequenceCard(sequence)
+      }
+      if let context, action == nil, sequence == nil {
+        aiReviewCard(context)
+      }
+      if let action {
+        proposedActionCard(action)
+      }
+      if batchRunning {
+        batchRunningRow
+      }
+      if cloudTask != nil {
+        cloudTaskRow
+      }
+      if busy {
+        busyRow
+      }
+      if !history.isEmpty {
+        historyRow
+      }
+    }
+    .padding(.horizontal, 22)
+    .padding(.top, 10)
+    .padding(.bottom, 22)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .onGeometryChange(for: CGFloat.self) { proxy in
+      proxy.size.height
+    } action: { height in
+      if abs(height - paletteHeight) > 0.5 { paletteHeight = height }
+    }
+  }
+
+  private var showsControlCenter: Bool {
+    agent.loop.state.isActive || agent.loop.isPaused || agent.loop.canUndo
+      || agent.numbersVisible || agent.gridVisible || agent.pointerTakenOver
+  }
+
+  private var voiceMessageView: some View {
+    Text(voice.message)
+      .font(.system(size: 12))
+      .foregroundStyle(Palette.textSecondary)
+      .fixedSize(horizontal: false, vertical: true)
+      .textSelection(.enabled)
+      .padding(.horizontal, 4)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private var statusView: some View {
+    Text(status)
+      .font(.system(size: 12))
+      .foregroundStyle(Palette.textSecondary)
+      .textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+      .padding(.horizontal, 4)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private var offerAIPlanCard: some View {
+    HStack(spacing: 10) {
+      Image(systemName: "sparkles")
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(Look.falls)
+        .frame(width: 28, height: 28)
+        .background(
+          Look.falls.opacity(0.18),
+          in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .overlay {
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .strokeBorder(Look.line, lineWidth: 0.75)
         }
-        reloadWorkflows()
-        if CommandLine.arguments.contains("--sample-calculator") {
-          goal = "I need to calculate how much 15% of 8500 is. Open the appropriate application."
+      VStack(alignment: .leading, spacing: 1) {
+        Text("Needs AI planning")
+          .font(.system(size: 12.5, weight: .semibold))
+          .foregroundStyle(Look.ink)
+        Text("Review the exact context first. Send stays a separate action.")
+          .font(.system(size: 11))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 8)
+      Button {
+        reviewContextForAI()
+      } label: {
+        planWithAILabel
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(Look.falls)
+      .controlSize(.regular)
+      .buttonBorderShape(.roundedRectangle(radius: 8))
+      .disabled(busy)
+      .testButton("Plan with AI")
+    }
+    .padding(11)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+    )
+    .overlay {
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(Look.line, lineWidth: 1)
+    }
+  }
+
+  private var planWithAILabel: some View {
+    Label {
+      Text("Plan with AI").font(.system(size: 12, weight: .semibold))
+    } icon: {
+      Image(systemName: "sparkles").font(.system(size: 10.5, weight: .semibold))
+    }
+    .accessibilityLabel("Plan with AI")
+  }
+
+  private func percentageCard(_ percentage: Percentage) -> some View {
+    let expression = percentage.expression
+    let result = percentage.result
+    return HStack(alignment: .center, spacing: 12) {
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 5) {
+          Image(systemName: "equal.circle.fill")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(Look.falls)
+          Text("RESULT")
+            .font(.system(size: 10.5, weight: .semibold))
+            .tracking(0.6)
+            .foregroundStyle(Look.falls)
         }
-        #if DEBUG
-          if CommandLine.arguments.contains("--check-workflows") {
-            Task { await checkWorkflows() }
-          }
-          if CommandLine.arguments.contains("--check-sequence") {
-            goal = "open Safari then open Calculator"
-            Task { await checkSequence() }
-          }
-          if CommandLine.arguments.contains("--check-percentage") {
-            Task { await checkPercentage() }
-          }
-          if CommandLine.arguments.contains("--check-ai-sequence") {
-            goal =
-              "For my coding workspace please launch Safari followed by Calculator, in that order."
-            Task { await checkAISequence() }
-          }
-          if CommandLine.arguments.contains("--check-batch") {
-            goal = "open Safari then open Calculator"
-            Task { await checkBatch() }
-          }
-          if CommandLine.arguments.contains("--check-search") {
-            goal = "search for C++ & Swift"
-            Task { await checkSearch() }
-          }
-          if CommandLine.arguments.contains("--check-search-plan") {
-            goal = "open Safari then search for C++ & Swift then open Calculator"
-            Task { await checkSearchPlan() }
-          }
-          if CommandLine.arguments.contains("--check-intake") {
-            Task { await checkIntake() }
-          }
-          if CommandLine.arguments.contains("--check-cancel") {
-            Task { await checkCancel() }
-          }
-          if let flag = CommandLine.arguments.firstIndex(of: "--find-sites"),
-            CommandLine.arguments.indices.contains(flag + 1)
-          {
-            // What the user's own history gives for each request; nothing is opened.
-            let start = Date()
-            let book = SiteBook(BrowserHistory.sites())
-            print("pages \(book.count), read in \(Int(Date().timeIntervalSince(start) * 1000)) ms")
-            for request in CommandLine.arguments[flag + 1].components(separatedBy: "|") {
-              let start = Date()
-              let match = book.match(request)
-              print(
-                request, "->", match.best?.url.absoluteString ?? "none clear", "| close:",
-                match.close.map(\.origin), "\(Int(Date().timeIntervalSince(start) * 1000)) ms")
-            }
-            exit(0)
-          }
-          if CommandLine.arguments.contains("--check-hotkey") {
-            Task { await BarSmoke.hotKey() }
-          }
-          if let flag = CommandLine.arguments.firstIndex(of: "--check-bar"),
-            CommandLine.arguments.indices.contains(flag + 1)
-          {
-            let folder = CommandLine.arguments[flag + 1]
-            Task { await BarSmoke.run(folder) }
-          }
-          if let flag = CommandLine.arguments.firstIndex(of: "--check-agent-ui"),
-            CommandLine.arguments.indices.contains(flag + 1)
-          {
-            let folder = CommandLine.arguments[flag + 1]
-            Task { await checkAgentUI(folder) }
-          }
-          if CommandLine.arguments.contains("--check-agent") {
-            Task { await AgentSmoke.run() }
-          }
-          if let flag = CommandLine.arguments.firstIndex(of: "--read-app"),
-            CommandLine.arguments.indices.contains(flag + 1)
-          {
-            let name = CommandLine.arguments[flag + 1]
-            Task { await AgentSmoke.read(name) }
-          }
-          if CommandLine.arguments.contains("--check-brave") {
-            Task { await checkBrave() }
-          }
-          if let flagIndex = CommandLine.arguments.firstIndex(of: "--check-voice") {
-            let arguments = CommandLine.arguments
-            let path =
-              arguments.indices.contains(flagIndex + 1) ? arguments[flagIndex + 1] : ""
-            Task { await checkVoice(path) }
-          }
-        #endif
-        if CommandLine.arguments.contains("--sample-tab") { goal = "new tab" }
-        if let model {
-          key = model.key
-          provider = model.provider
+        Text(expression)
+          .font(.system(size: 12))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(1)
+        Text(result)
+          .font(.system(size: 26, weight: .semibold, design: .rounded))
+          .foregroundStyle(Look.ink)
+          .textSelection(.enabled)
+          .lineLimit(1)
+          .minimumScaleFactor(0.6)
+      }
+      Spacer(minLength: 8)
+      Button {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(result, forType: .string)
+      } label: {
+        Label {
+          Text("Copy result").font(.system(size: 12, weight: .medium))
+        } icon: {
+          Image(systemName: "doc.on.doc").font(.system(size: 11, weight: .semibold))
+        }
+        .accessibilityLabel("Copy result")
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+      .buttonBorderShape(.roundedRectangle(radius: 8))
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+    )
+    .overlay {
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(Look.line, lineWidth: 1)
+    }
+  }
+
+  private func sequenceCard(_ sequence: SequencePlan) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      sequenceHeader(sequence)
+      VStack(spacing: 4) {
+        ForEach(sequence.steps.indices, id: \.self) { position in
+          sequenceStepRow(sequence, position: position)
+        }
+      }
+      sequenceRunControls(sequence)
+      if sequence.index == 0 {
+        Rectangle()
+          .fill(Look.line)
+          .frame(height: 1)
+        if canSaveWorkflow(sequence) {
+          workflowSaveControls(sequence)
         } else {
-          localProviders.onTokensUsed = { used in tokens += used }
-          localProviders.onDisconnectAccount = { account in
-            agent.stopIfUsing(account: account, reason: "Account disconnected.")
-            if activeCloudAccount == account || reviewSelection?.account == account {
-              cancelCloudRequest()
-            }
-          }
-          if CommandLine.arguments.contains("--key-stdin") {
-            let loadedKey = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
-              .trimmingCharacters(in: .whitespacesAndNewlines)
-            FileHandle.standardInput.closeFile()
-            localProviders.key = loadedKey
-            key = loadedKey
-            showSettings = loadedKey.isEmpty
-            FileHandle.standardError.write(
-              Data((loadedKey.isEmpty ? "Missing key\n" : "Session key loaded\n").utf8))
-          } else {
-            let envKey = ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? ""
-            localProviders.key = envKey
-            key = envKey
-          }
-          provider = localProviders.provider
-        }
-        #if DEBUG
-          if let flag = CommandLine.arguments.firstIndex(of: "--check-screen"),
-            CommandLine.arguments.indices.contains(flag + 1)
-          {
-            let task = CommandLine.arguments[flag + 1]
-            Task { await checkScreen(task) }
-          }
-          if CommandLine.arguments.contains("--check-cancel") {
-            localProviders.key = "fixture-only"
-            key = "fixture-only"
-          }
-        #endif
-      }
-      .onDisappear {
-        cancelVoice()
-      }
-      .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification))
-      { _ in
-        cancelVoice()
-      }
-      .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
-        if let window = note.object as? NSWindow, window.title.hasPrefix("Windwake") {
-          cancelVoice()
+          manualApprovalNote(
+            "Saving workflows supports Safari, Finder, Notes, Calculator and TextEdit only. This target or checklist uses an installed app; approve each step manually."
+          )
         }
       }
-      .onChange(of: model?.key) {
-        if let model {
-          if key != model.key {
-            key = model.key
-            if cloudTask != nil, activeCloudAccount?.provider.isOpenCode == true {
-              cancelCloudRequest()
-            }
-          }
-        }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+    )
+    .overlay {
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(Look.line, lineWidth: 1)
+    }
+  }
+
+  private func sequenceHeader(_ sequence: SequencePlan) -> some View {
+    HStack(spacing: 8) {
+      HStack(spacing: 5) {
+        Image(systemName: "list.number")
+          .font(.system(size: 10, weight: .semibold))
+        Text("SEQUENCE")
+          .font(.system(size: 10.5, weight: .semibold))
+          .tracking(0.6)
       }
-      .onChange(of: model?.provider) {
-        if let model {
-          if provider != model.provider {
-            provider = model.provider
-            reviewSelection = nil
-            cancelCloudRequest()
-          }
-        }
+      .foregroundStyle(Look.falls)
+      if let aiSource {
+        aiSourceBadge(aiSource)
       }
-      .onChange(of: activeProviders.activeAccount) {
-        reviewSelection = nil
-        if let activeCloudAccount, activeCloudAccount != activeProviders.activeAccount {
+      Spacer(minLength: 6)
+      Text("Step \(min(sequence.index + 1, sequence.steps.count)) of \(sequence.steps.count)")
+        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+        .foregroundStyle(Look.quiet)
+        .lineLimit(1)
+    }
+  }
+
+  @ViewBuilder
+  private func sequenceStepRow(_ sequence: SequencePlan, position: Int) -> some View {
+    if position == sequence.index,
+      case .search(let query) = sequence.steps[position]
+    {
+      sequenceSearchStepRow(sequence, position: position, query: query)
+    } else {
+      sequenceStandardStepRow(sequence, position: position)
+    }
+  }
+
+  private func sequenceSearchStepRow(
+    _ sequence: SequencePlan, position: Int, query: String
+  ) -> some View {
+    let summary = checklistSummary(sequence.steps[position])
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 8) {
+        Image(systemName: "circle.inset.filled")
+          .font(.system(size: 12.5, weight: .semibold))
+          .foregroundStyle(Look.falls)
+        Text(summary)
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(Look.ink)
+          .lineLimit(1)
+        Spacer(minLength: 8)
+        Text("Review")
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundStyle(Look.falls)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(
+            Look.falls.opacity(0.18),
+            in: Capsule()
+          )
+      }
+      searchReview(query)
+      HStack(spacing: 8) {
+        Spacer(minLength: 0)
+        sequenceApproveButton
+      }
+    }
+    .padding(10)
+    .background(
+      Look.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+    )
+    .overlay {
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .strokeBorder(Look.line, lineWidth: 0.75)
+    }
+  }
+
+  private func sequenceStandardStepRow(
+    _ sequence: SequencePlan, position: Int
+  ) -> some View {
+    let done = position < sequence.index
+    let current = position == sequence.index
+    let symbol: String =
+      done ? "checkmark.circle.fill" : current ? "circle.inset.filled" : "circle"
+    let symbolColor: Color =
+      done
+      ? Look.moss
+      : current ? Look.falls : Look.quiet
+    let weight: Font.Weight = current ? .semibold : .regular
+    let summary = checklistSummary(sequence.steps[position])
+    let summaryColor: Color = current ? Look.ink : Look.quiet
+    let rowBackground: Color = current ? Look.fill : Color.clear
+    return HStack(spacing: 8) {
+      Image(systemName: symbol)
+        .font(.system(size: 12.5, weight: .semibold))
+        .foregroundStyle(symbolColor)
+      Text(summary)
+        .font(.system(size: 13, weight: weight))
+        .foregroundStyle(summaryColor)
+        .strikethrough(done, color: Look.quiet.opacity(0.55))
+        .lineLimit(1)
+      Spacer(minLength: 8)
+      if done {
+        Text("Done")
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(Look.quiet)
+      } else if current {
+        sequenceApproveButton
+      } else {
+        Text("Next")
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(Look.quiet)
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, current ? 7 : 5)
+    .background(
+      rowBackground,
+      in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+    )
+    .overlay {
+      if current {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .strokeBorder(Look.line, lineWidth: 0.75)
+      }
+    }
+  }
+
+  private var sequenceApproveButton: some View {
+    Button {
+      approveSequenceStep()
+    } label: {
+      approveAndRunLabel
+    }
+    .buttonStyle(.borderedProminent)
+    .tint(Look.falls)
+    .controlSize(.regular)
+    .buttonBorderShape(.roundedRectangle(radius: 8))
+    .disabled(busy)
+    .testButton("Approve and run once")
+  }
+
+  @ViewBuilder
+  private func sequenceRunControls(_ sequence: SequencePlan) -> some View {
+    if canRunRemainingSteps(sequence) {
+      runRemainingStepsButton
+    } else if shouldExplainManualLaunches(sequence) {
+      manualApprovalNote(
+        "Run remaining steps supports Safari, Finder, Notes, Calculator and TextEdit only. Approve each remaining step separately."
+      )
+    }
+  }
+
+  private var runRemainingStepsButton: some View {
+    Button {
+      runRemainingSteps()
+    } label: {
+      Label {
+        Text("Run remaining steps").font(.system(size: 12, weight: .medium))
+      } icon: {
+        Image(systemName: "forward.end.fill").font(.system(size: 10.5, weight: .semibold))
+      }
+      .accessibilityLabel("Run remaining steps")
+    }
+    .buttonStyle(.bordered)
+    .controlSize(.small)
+    .buttonBorderShape(.roundedRectangle(radius: 8))
+    .disabled(busy)
+    .testButton("Run remaining steps")
+  }
+
+  private func aiReviewCard(_ context: Context) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      aiReviewHeader
+      aiReviewContextView(context)
+      aiReviewSendRow
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      Look.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+    )
+    .overlay {
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(Look.line, lineWidth: 1)
+    }
+  }
+
+  private var aiReviewHeader: some View {
+    HStack(spacing: 8) {
+      HStack(spacing: 5) {
+        Image(systemName: "sparkles")
+          .font(.system(size: 10, weight: .semibold))
+        Text("AI REVIEW")
+          .font(.system(size: 10.5, weight: .semibold))
+          .tracking(0.6)
+      }
+      .foregroundStyle(Look.falls)
+      Spacer(minLength: 6)
+      reviewModelChip
+    }
+  }
+
+  private var reviewModelChip: some View {
+    Text(reviewModelLabel)
+      .font(.system(size: 10.5, weight: .medium))
+      .foregroundStyle(Look.quiet)
+      .lineLimit(1)
+      .padding(.horizontal, 7)
+      .padding(.vertical, 3)
+      .background(Look.fill, in: Capsule())
+      .overlay { Capsule().strokeBorder(Look.line, lineWidth: 0.75) }
+  }
+
+  private var reviewModelLabel: String {
+    let selected: ModelSelection? = reviewSelection ?? activeProviders.activeSelection
+    return selected?.reviewLabel ?? "Choose a model"
+  }
+
+  private func aiReviewContextView(_ context: Context) -> some View {
+    ScrollView {
+      Text(context.json)
+        .font(.system(size: 11.5, design: .monospaced))
+        .foregroundStyle(Look.ink)
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+    }
+    .frame(height: 96)
+    .background(
+      Look.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+    )
+    .overlay {
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .strokeBorder(Look.line, lineWidth: 0.75)
+    }
+  }
+
+  private var aiReviewSendRow: some View {
+    let title = "Send to " + activeProviders.provider.shortName
+    let sendDisabled = activeProviders.selectionSnapshot() == nil || busy
+    return HStack(alignment: .center, spacing: 10) {
+      Text("Send uses only this reviewed context and never runs a proposed step.")
+        .font(.system(size: 11))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 8)
+      Button {
+        sendToPlanner()
+      } label: {
+        aiReviewSendLabel(title)
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(Look.falls)
+      .controlSize(.regular)
+      .buttonBorderShape(.roundedRectangle(radius: 8))
+      .disabled(sendDisabled)
+      .testButton("Send")
+    }
+  }
+
+  private func aiReviewSendLabel(_ title: String) -> some View {
+    Label {
+      Text(title)
+        .font(.system(size: 12.5, weight: .semibold))
+    } icon: {
+      Image(systemName: "paperplane.fill").font(.system(size: 11, weight: .semibold))
+    }
+    .accessibilityLabel(title)
+  }
+
+  private var batchRunningRow: some View {
+    HStack(spacing: 8) {
+      Button {
+        stop()
+      } label: {
+        Label {
+          Text("Stop").font(.system(size: 12, weight: .semibold))
+        } icon: {
+          Image(systemName: "stop.fill").font(.system(size: 10, weight: .bold))
+        }
+        .accessibilityLabel("Stop")
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+      .buttonBorderShape(.roundedRectangle(radius: 8))
+      .keyboardShortcut(.cancelAction)
+      .testButton("Stop")
+      Spacer(minLength: 0)
+    }
+  }
+
+  private var cloudTaskRow: some View {
+    HStack(spacing: 8) {
+      Button {
+        stop()
+      } label: {
+        Label {
+          Text("Cancel").font(.system(size: 12, weight: .semibold))
+        } icon: {
+          Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+        }
+        .accessibilityLabel("Cancel")
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+      .buttonBorderShape(.roundedRectangle(radius: 8))
+      .keyboardShortcut(.cancelAction)
+      .testButton("Cancel")
+      Spacer(minLength: 0)
+    }
+  }
+
+  private var busyRow: some View {
+    HStack(spacing: 8) {
+      ProgressView()
+        .controlSize(.small)
+        .tint(Look.falls)
+      Text("Working…")
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(Look.quiet)
+      Spacer(minLength: 0)
+    }
+  }
+
+  private var historyRow: some View {
+    HStack(spacing: 6) {
+      Image(systemName: "clock.arrow.circlepath")
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(Look.quiet)
+      Text(history.suffix(4).joined(separator: " → "))
+        .font(.system(size: 11))
+        .foregroundStyle(Look.quiet)
+        .lineLimit(2)
+        .textSelection(.enabled)
+      Spacer(minLength: 0)
+    }
+  }
+
+  private func handleAppear() {
+    loaded = true
+    if let model {
+      agent = model.agent
+      bar = model.bar
+      visited = model.visited
+    }
+    agent.confirmPointerAction = { reason in
+      await NextIntegration.confirmPointerAction(reason)
+    }
+    if model == nil {
+      agent.confirmFileDrop = { prompt in
+        await NextIntegration.confirmFileDrop(prompt)
+      }
+    }
+    reloadWorkflows()
+    if CommandLine.arguments.contains("--sample-calculator") {
+      goal = "I need to calculate how much 15% of 8500 is. Open the appropriate application."
+    }
+    #if DEBUG
+      if CommandLine.arguments.contains("--check-workflows") {
+        Task { await checkWorkflows() }
+      }
+      if CommandLine.arguments.contains("--check-sequence") {
+        goal = "open Safari then open Calculator"
+        Task { await checkSequence() }
+      }
+      if CommandLine.arguments.contains("--check-percentage") {
+        Task { await checkPercentage() }
+      }
+      if CommandLine.arguments.contains("--check-ai-sequence") {
+        goal =
+          "For my coding workspace please launch Safari followed by Calculator, in that order."
+        Task { await checkAISequence() }
+      }
+      if CommandLine.arguments.contains("--check-batch") {
+        goal = "open Safari then open Calculator"
+        Task { await checkBatch() }
+      }
+      if CommandLine.arguments.contains("--check-search") {
+        goal = "search for C++ & Swift"
+        Task { await checkSearch() }
+      }
+      if CommandLine.arguments.contains("--check-search-plan") {
+        goal = "open Safari then search for C++ & Swift then open Calculator"
+        Task { await checkSearchPlan() }
+      }
+      if CommandLine.arguments.contains("--check-intake") {
+        Task { await checkIntake() }
+      }
+      if CommandLine.arguments.contains("--check-cancel") {
+        Task { await checkCancel() }
+      }
+      if let flag = CommandLine.arguments.firstIndex(of: "--find-sites"),
+        CommandLine.arguments.indices.contains(flag + 1)
+      {
+        // What the user's own history gives for each request; nothing is opened.
+        let start = Date()
+        let book = SiteBook(BrowserHistory.sites())
+        print("pages \(book.count), read in \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+        for request in CommandLine.arguments[flag + 1].components(separatedBy: "|") {
+          let start = Date()
+          let match = book.match(request)
+          print(
+            request, "->", match.best?.url.absoluteString ?? "none clear", "| close:",
+            match.close.map(\.origin), "\(Int(Date().timeIntervalSince(start) * 1000)) ms")
+        }
+        exit(0)
+      }
+      if CommandLine.arguments.contains("--check-hotkey") {
+        Task { await BarSmoke.hotKey() }
+      }
+      if let flag = CommandLine.arguments.firstIndex(of: "--check-bar"),
+        CommandLine.arguments.indices.contains(flag + 1)
+      {
+        let folder = CommandLine.arguments[flag + 1]
+        Task { await BarSmoke.run(folder) }
+      }
+      if let flag = CommandLine.arguments.firstIndex(of: "--check-agent-ui"),
+        CommandLine.arguments.indices.contains(flag + 1)
+      {
+        let folder = CommandLine.arguments[flag + 1]
+        Task { await checkAgentUI(folder) }
+      }
+      if CommandLine.arguments.contains("--check-agent") {
+        Task { await AgentSmoke.run() }
+      }
+      if let flag = CommandLine.arguments.firstIndex(of: "--read-app"),
+        CommandLine.arguments.indices.contains(flag + 1)
+      {
+        let name = CommandLine.arguments[flag + 1]
+        Task { await AgentSmoke.read(name) }
+      }
+      if CommandLine.arguments.contains("--check-brave") {
+        Task { await checkBrave() }
+      }
+      if let flagIndex = CommandLine.arguments.firstIndex(of: "--check-voice") {
+        let arguments = CommandLine.arguments
+        let path =
+          arguments.indices.contains(flagIndex + 1) ? arguments[flagIndex + 1] : ""
+        Task { await checkVoice(path) }
+      }
+    #endif
+    if CommandLine.arguments.contains("--sample-tab") { goal = "new tab" }
+    if let model {
+      key = model.key
+      provider = model.provider
+    } else {
+      localProviders.onTokensUsed = { used in tokens += used }
+      localProviders.onDisconnectAccount = { account in
+        agent.stopIfUsing(account: account, reason: "Account disconnected.")
+        if activeCloudAccount == account || reviewSelection?.account == account {
           cancelCloudRequest()
         }
       }
-      .onChange(of: activeProviders.selectedModel) {
-        if context != nil { reviewSelection = activeProviders.activeSelection }
+      if CommandLine.arguments.contains("--key-stdin") {
+        let loadedKey = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        FileHandle.standardInput.closeFile()
+        localProviders.key = loadedKey
+        key = loadedKey
+        showSettings = loadedKey.isEmpty
+        FileHandle.standardError.write(
+          Data((loadedKey.isEmpty ? "Missing key\n" : "Session key loaded\n").utf8))
+      } else {
+        let envKey = ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? ""
+        localProviders.key = envKey
+        key = envKey
       }
-      .onChange(of: agentActive) {
-        guard !agentActive else { return }
-        tokens += agent.loop.tokens - agentTokens
-        agentTokens = agent.loop.tokens
-        status = "Ready"
+      provider = localProviders.provider
+    }
+    #if DEBUG
+      if let flag = CommandLine.arguments.firstIndex(of: "--check-screen"),
+        CommandLine.arguments.indices.contains(flag + 1)
+      {
+        let task = CommandLine.arguments[flag + 1]
+        Task { await checkScreen(task) }
       }
-      .onChange(of: busy) {
-        if busy, voiceToken != nil { cancelVoice() }
+      if CommandLine.arguments.contains("--check-cancel") {
+        localProviders.key = "fixture-only"
+        key = "fixture-only"
       }
-      .onChange(of: goal) {
-        if voiceToken != nil { cancelVoice() }
-      }
+    #endif
   }
+
+  private func handleModelKeyChange() {
+    if let model {
+      if key != model.key {
+        key = model.key
+        cancelCloudRequestIfOpenCodeAccountActive()
+      }
+    }
+  }
+
+  private func handleModelProviderChange() {
+    if let model {
+      if provider != model.provider {
+        provider = model.provider
+        reviewSelection = nil
+        cancelCloudRequest()
+      }
+    }
+  }
+
+  private func handleActiveAccountChange() {
+    reviewSelection = nil
+    if let activeCloudAccount, activeCloudAccount != activeProviders.activeAccount {
+      cancelCloudRequest()
+    }
+  }
+
+  private func handleSelectedModelChange() {
+    if context != nil { reviewSelection = activeProviders.activeSelection }
+  }
+
+  private func handleAgentActiveChange() {
+    guard !agentActive else { return }
+    tokens += agent.loop.tokens - agentTokens
+    agentTokens = agent.loop.tokens
+    status = "Ready"
+  }
+
+  private func handleAgentStateChange(_ state: AgentLoop.State) {
+    if case .finished(let answer) = state {
+      voice.recordAnswer(answer)
+      if speakNextAnswer {
+        speakNextAnswer = false
+        _ = voice.speak(answer)
+      }
+    } else if case .stopped = state {
+      speakNextAnswer = false
+    }
+  }
+
+  private func handleBusyChange() {
+    if busy, voiceToken != nil { cancelVoice() }
+  }
+
+  private func handleGoalChange() {
+    if voiceToken != nil { cancelVoice() }
+  }
+
   #if DEBUG
     func checkPercentage() async {
       try? await Task.sleep(for: .milliseconds(800))
@@ -1565,8 +1846,31 @@ struct Panel: View {
     }
   #endif
   func startVoice() {
+    voice.interactionMode = .command
+    voice.onDictation = nil
+    voice.dictationContextProvider = nil
+    voice.inputMode = VoicePreferencesStore.shared.inputMode
+    voice.language = (model?.speech ?? .shared).language
     guard let handler = beginVoiceSession() else { return }
     voice.start(onFinal: handler)
+  }
+  func startDictationInFocusedField() {
+    guard !busy, !voice.isActive else { return }
+    invalidateStalePreview()
+    voiceToken = nil
+    voice.onUncertain = nil
+    voice.onSelectOption = nil
+    voice.interactionMode = .dictation
+    voice.automaticPunctuation = true
+    voice.inputMode = VoicePreferencesStore.shared.inputMode
+    voice.dictationContextProvider = { VoiceAccessibility.dictationContext() }
+    voice.onDictation = { [self] text, _ in
+      let inserted = VoiceAccessibility.insertDictation(text)
+      if inserted { voiceToken = nil }
+      return inserted
+    }
+    voice.language = (model?.speech ?? .shared).language
+    voice.start { _, _ in }
   }
   func finishVoice() {
     guard voice.isRecording else { return }
@@ -1607,6 +1911,7 @@ struct Panel: View {
       }
       voiceToken = nil
       receiveInput(text, id: id, isFinal: true)
+      lastVoiceRequest = true
     }
   }
   func reset() {
@@ -1623,6 +1928,8 @@ struct Panel: View {
     reviewSelection = nil
     buttons = []
     pid = nil
+    lastVoiceRequest = false
+    speakNextAnswer = false
     status = "Ready"
   }
   private var workflowFileURL: URL {
@@ -1744,23 +2051,23 @@ struct Panel: View {
         HStack(spacing: 6) {
           Image(systemName: "bookmark")
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.45))
+            .foregroundStyle(Look.quiet)
           TextField("Workflow name", text: $workflowName)
             .textFieldStyle(.plain)
             .font(.system(size: 12.5))
-            .foregroundStyle(Color.white.opacity(0.94))
-            .tint(Color(red: 0.72, green: 0.75, blue: 1.0))
+            .foregroundStyle(Look.ink)
+            .tint(Look.falls)
             .disabled(busy)
             .accessibilityLabel("Workflow name")
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
         .background(
-          Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+          Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay {
           RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.085), lineWidth: 0.75)
+            .strokeBorder(Look.line, lineWidth: 0.75)
         }
         Button {
           saveWorkflow(plan)
@@ -1782,12 +2089,12 @@ struct Panel: View {
       if containsSearch(plan) {
         Text("This checklist includes search text. Saving stores that query locally on this Mac.")
           .font(.system(size: 11))
-          .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.38))
+          .foregroundStyle(Look.amber)
           .fixedSize(horizontal: false, vertical: true)
       } else {
         Text("Saves this checklist locally on this Mac. Nothing runs until you approve a step.")
           .font(.system(size: 11))
-          .foregroundStyle(Color.white.opacity(0.56))
+          .foregroundStyle(Look.quiet)
           .fixedSize(horizontal: false, vertical: true)
       }
     }
@@ -1812,11 +2119,11 @@ struct Panel: View {
     .padding(.horizontal, 10)
     .padding(.vertical, 8)
     .background(
-      Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+      Look.fill.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
     )
     .overlay {
       RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+        .strokeBorder(Look.line, lineWidth: 0.75)
     }
   }
 
@@ -1824,11 +2131,11 @@ struct Panel: View {
     VStack(alignment: .leading, spacing: 2) {
       Text(item.name)
         .font(.system(size: 12.5, weight: .semibold))
-        .foregroundStyle(Color.white.opacity(0.94))
+        .foregroundStyle(Look.ink)
         .lineLimit(1)
       Text("\(item.plan.steps.count) steps · Target \(item.target)")
         .font(.system(size: 11))
-        .foregroundStyle(Color.white.opacity(0.56))
+        .foregroundStyle(Look.quiet)
         .lineLimit(1)
       if containsSearch(item.plan) {
         HStack(spacing: 4) {
@@ -1838,7 +2145,7 @@ struct Panel: View {
             .font(.system(size: 11))
             .fixedSize(horizontal: false, vertical: true)
         }
-        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.38))
+        .foregroundStyle(Look.amber)
       }
     }
   }
@@ -1885,21 +2192,21 @@ struct Panel: View {
         HStack(spacing: 8) {
           Image(systemName: "bookmark")
             .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.45))
+            .foregroundStyle(Look.quiet)
           Text("No saved workflows.")
             .font(.system(size: 12.5))
-            .foregroundStyle(Color.white.opacity(0.56))
+            .foregroundStyle(Look.quiet)
           Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-          Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+          Look.fill.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .overlay {
           RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+            .strokeBorder(Look.line, lineWidth: 0.75)
         }
       } else {
         ScrollView {
@@ -1914,7 +2221,6 @@ struct Panel: View {
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .environment(\.colorScheme, .dark)
   }
   func reviewContextForAI() {
     if voiceToken != nil { cancelVoice() }
@@ -2023,7 +2329,7 @@ struct Panel: View {
   }
   private func sendToPlanner() {
     guard !busy, let reviewedContext = context else { return }
-    guard let requestSelection = activeProviders.selectionSnapshot() else {
+    guard let requestSelection = activeProviders.selectionSnapshot(for: .reasoning) else {
       showSettings = true
       status = activeProviders.startBlockerMessage() ?? "Choose a provider and model first."
       return
@@ -2052,6 +2358,10 @@ struct Panel: View {
           sessionID: requestSession)
         guard !Task.isCancelled, cloudRequestID == requestID else { return }
         tokens += result.1 ?? 0
+        if let used = result.1, used > 0 {
+          activeProviders.recordUsage(
+            ProviderTokenUsage(totalTokens: used), model: requestSelection.model)
+        }
         applySuggestion(result.0, selection: requestSelection)
       } catch {
         guard !Task.isCancelled, cloudRequestID == requestID else { return }
@@ -2059,6 +2369,13 @@ struct Panel: View {
       }
     }
   }
+
+  private func cancelCloudRequestIfOpenCodeAccountActive() {
+    guard cloudTask != nil, let account = activeCloudAccount else { return }
+    guard account.provider.isOpenCode else { return }
+    cancelCloudRequest()
+  }
+
   @discardableResult
   private func cancelCloudRequest() -> Bool {
     guard let task = cloudTask else { return false }
@@ -2190,6 +2507,10 @@ struct Panel: View {
     guard !busy, let plan = sequence, let step = plan.current else { return }
     run {
       let isSearch = isSearchStep(step)
+      if let refusal = privacyRefusal(for: step, target: isSearch ? "Safari" : target) {
+        status = "Refused: " + refusal
+        return
+      }
       status = isSearch ? "Sending search to Google in Safari…" : "Running " + step.description + "…"
       try await Desktop.perform(
         step, target: isSearch ? "Safari" : target, pid: pid, expected: nil)
@@ -2243,6 +2564,11 @@ struct Panel: View {
         let previousPid = pid
         let previousButtons = buttons
         let previousHistory = history
+        if let refusal = privacyRefusal(for: step, target: previousTarget) {
+          status = "Refused: " + refusal
+          sequence = plan
+          return
+        }
         do {
           try await Desktop.perform(step, target: previousTarget, pid: previousPid, expected: nil)
           var next = plan
@@ -2295,11 +2621,11 @@ struct Panel: View {
   @ViewBuilder func searchReview(_ query: String) -> some View {
     ScrollView([.horizontal, .vertical]) {
       VStack(alignment: .leading, spacing: 6) {
-        Text("Query").font(.caption.bold()).foregroundStyle(.secondary)
+        Text("Query").font(.caption.bold()).foregroundStyle(Look.quiet)
         Text(query)
           .textSelection(.enabled)
           .fixedSize(horizontal: true, vertical: false)
-        Text("Google search URL").font(.caption.bold()).foregroundStyle(.secondary)
+        Text("Google search URL").font(.caption.bold()).foregroundStyle(Look.quiet)
         if let url = try? WebSearch.url(for: query) {
           Text(url.absoluteString)
             .font(.system(.caption, design: .monospaced))
@@ -2307,14 +2633,14 @@ struct Panel: View {
             .fixedSize(horizontal: true, vertical: false)
         } else {
           Text("No valid Google search URL for this query.")
-            .font(.caption).foregroundStyle(.red)
+            .font(.caption).foregroundStyle(Look.danger)
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
     }.frame(height: 96).padding(8)
-      .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+      .background(Look.fill, in: RoundedRectangle(cornerRadius: 8))
     Text(
       "Warning: Approve and run once sends this query to Google in Safari. No search is sent before approval."
-    ).font(.callout).fontWeight(.semibold).foregroundStyle(.orange).textSelection(.enabled)
+    ).font(.callout).fontWeight(.semibold).foregroundStyle(Look.amber).textSelection(.enabled)
   }
   func checklistSummary(_ action: Action) -> String {
     guard case .search(let query) = action else { return action.description }
@@ -2352,11 +2678,11 @@ struct Panel: View {
     HStack(alignment: .top, spacing: 6) {
       Image(systemName: "hand.raised")
         .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Color.white.opacity(0.45))
+        .foregroundStyle(Look.quiet)
         .padding(.top, 1)
       Text(message)
         .font(.system(size: 11))
-        .foregroundStyle(Color.white.opacity(0.56))
+        .foregroundStyle(Look.quiet)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
     }

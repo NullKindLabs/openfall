@@ -111,9 +111,31 @@ enum ScreenReader {
       ?? element(attribute(app, kAXMainWindowAttribute))
   }
 
+  /// Reads only the page address from a window's AXWebArea, for site-permission checks.
+  static func webAreaAddress(of window: AXUIElement) -> URL? {
+    var visited = 0
+    func find(_ node: AXUIElement, _ depth: Int) -> URL? {
+      guard visited < 400, depth < 24 else { return nil }
+      visited += 1
+      if string(attribute(node, kAXRoleAttribute)) == "AXWebArea" {
+        return attribute(node, kAXURLAttribute) as? URL
+      }
+      guard let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] else {
+        return nil
+      }
+      for child in children {
+        if let url = find(child, depth + 1) { return url }
+      }
+      return nil
+    }
+    return find(window, 0)
+  }
+
   /// Walks the front window depth first, which is reading order, keeping what is in view.
   /// The titles of other tabs and the bookmarks bar are left out unless the task is about them.
-  static func read(pid: pid_t, app: String, browser: Bool, tabs: Bool = true) -> ScreenRead {
+  static func read(
+    pid: pid_t, app: String, bundleID: String? = nil, browser: Bool, tabs: Bool = true
+  ) -> ScreenRead {
     var lines: [ScreenLine] = []
     var elements: [Int: AXRef] = [:]
     var hasPage = false
@@ -281,14 +303,33 @@ enum ScreenReader {
     return ScreenRead(
       state: ScreenState(
         app: app, window: title, isBrowser: browser, lines: lines,
-        inView: inView.map { $0.first..<min($0.last + 1, lines.count) }),
+        inView: inView.map { $0.first..<min($0.last + 1, lines.count) },
+        bundleID: bundleID, url: browser ? address : nil),
       elements: elements, pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded,
       address: address, isBusy: isBusy, pageText: pageText)
   }
 }
 
+/// A read-only survey of the app a person is controlling: its controls, exact elements and
+/// front-window frame, for numbered elements, the pointer grid and explanations.
+struct ControlSurvey: Sendable {
+  let app: String
+  let window: String
+  let windowFrame: ControlRect
+  let targets: [ControlTarget]
+  let screen: ScreenState
+  let elements: [Int: AXRef]
+  let pid: pid_t
+}
+
+enum ControlSurveyResult {
+  case ready(ControlSurvey)
+  case refused(String)
+  case unavailable(String)
+}
+
 /// The real Mac behind the agent loop.
-@MainActor final class DesktopWorld: AgentWorld {
+@MainActor final class DesktopWorld: AgentWorld, AgentWindowUndoWorld {
   /// Marks the agent's own events, so that its Escape is not taken for the user's.
   nonisolated static let eventTag: Int64 = 0x4F50_454E
   /// The app the task works in: the last one opened, or the one in front when it started.
@@ -320,6 +361,20 @@ enum ScreenReader {
   /// Nothing has been done yet, so what is on screen has been there all along.
   private var isUntouched = false
   private var tabs = true
+  /// How deliberately the agent types, clicks and scrolls. Never changes policy or approvals.
+  var pace: ControlPace = .balanced
+  /// Prefer Accessibility actions while another app is in front; raise the app when needed.
+  var backgroundPreferred = false
+  /// Target highlight and the agent's own cursor, for the control overlay.
+  var onHighlight: ((ControlHighlight?) -> Void)?
+  var onCursor: ((ControlPoint?) -> Void)?
+  /// True while the user holds the pointer; agent actions are refused until handed back.
+  private(set) var pointerTakenOver = false
+  private var highlightToken = 0
+  /// Cancels an in-flight file drop confirmation/validation on stop, takeover, end or new task.
+  private var fileDropGate = ControlFileDropGate()
+  /// Undo entry from the most recent window command, consumed by the controller.
+  private var lastWindowUndo: ControlWindowUndo?
 
   /// Optional truthful observation status for UI surfaces (for example, "Reading Finder controls").
   var onStatus: ((String) -> Void)?
@@ -336,12 +391,20 @@ enum ScreenReader {
     newPage = nil
     oldPage = nil
     isUntouched = true
+    pointerTakenOver = false
+    fileDropGate.cancel()
+    highlightToken += 1
+    onHighlight?(nil)
+    onCursor?(nil)
     listen(to: current)
   }
 
   func end() {
     last = nil
+    fileDropGate.cancel()
     listen(to: nil)
+    onHighlight?(nil)
+    onCursor?(nil)
     onStatus?("")
   }
 
@@ -361,6 +424,11 @@ enum ScreenReader {
     }
     woken = [:]
     last = nil
+    pointerTakenOver = false
+    fileDropGate.cancel()
+    highlightToken += 1
+    onHighlight?(nil)
+    onCursor?(nil)
   }
 
   func resolveApp(_ name: String) -> String? {
@@ -397,7 +465,9 @@ enum ScreenReader {
     }
     // A window that is covered or on another Space often has no readable page.
     let wasInFront = app.isActive
-    try await bringToFront(app, within: .milliseconds(1500))
+    if !backgroundPreferred || wasInFront {
+      try await bringToFront(app, within: .milliseconds(1500))
+    }
     listen(to: app)
     let isFirst = wake(app)
     let browser = ScreenReader.isBrowser(app.bundleIdentifier)
@@ -406,7 +476,8 @@ enum ScreenReader {
     let tabs = tabs
     func read() async -> ScreenRead {
       await Task.detached(priority: .userInitiated) {
-        ScreenReader.read(pid: pid, app: label, browser: browser, tabs: tabs)
+        ScreenReader.read(
+          pid: pid, app: label, bundleID: app.bundleIdentifier, browser: browser, tabs: tabs)
       }.value
     }
 
@@ -538,6 +609,9 @@ enum ScreenReader {
   }
 
   func perform(_ step: AgentStep, on screen: ScreenState) async throws {
+    guard !pointerTakenOver else {
+      throw Problem("You have the mouse. Hand control back to Windwake first.")
+    }
     switch step {
     case .click, .search, .url, .press, .type(_, _, true): before = last?.state
     default: before = nil
@@ -545,14 +619,20 @@ enum ScreenReader {
     isUntouched = false
     switch step {
     case .open(let name):
-      try await Desktop.perform(.open(name), target: "", pid: nil, expected: nil)
+      // In the background an app opens without taking the front; it is raised only if needed.
+      try await Desktop.perform(
+        .open(name), target: "", pid: nil, expected: nil, activates: !backgroundPreferred)
       let end = ContinuousClock.now + .seconds(5)
       while ContinuousClock.now < end {
         if let app = Desktop.running(name), app.isFinishedLaunching {
           current = app
           listen(to: app)
           if ScreenReader.isBrowser(app.bundleIdentifier) { browser = nil }
-          if try await bringToFront(app, within: .milliseconds(500)) { return }
+          if backgroundPreferred {
+            if Desktop.hasWindow(app.processIdentifier) { return }
+          } else if try await bringToFront(app, within: .milliseconds(500)) {
+            return
+          }
         }
         try await Task.sleep(for: .milliseconds(25))
       }
@@ -561,13 +641,31 @@ enum ScreenReader {
       }
     case .search(let query): try await browse(to: try WebSearch.url(for: query))
     case .url(let url): try await browse(to: url)
-    case .wait: try await Task.sleep(for: .seconds(1))
+    case .wait:
+      try await Task.sleep(for: .seconds(1))
     case .click(let id):
+      guard let control = screen.control(id) else { throw Problem("That control is gone.") }
+      // Where the app supports it, press the control through Accessibility without raising it.
+      if backgroundPreferred, let app = current, !app.isTerminated,
+        last?.state == screen, last?.pid == app.processIdentifier
+      {
+        let element = try verifiedTarget(id, on: screen, app: app).element
+        focus(on: element, label: control.label)
+        if AXUIElementPerformAction(element, kAXPressAction as CFString) == .success {
+          try await settleAfterAction()
+          return
+        }
+      }
       let (app, element) = try await target(id, on: screen)
+      focus(on: element, label: control.label)
       try click(element, in: app)
+      try await settleAfterAction()
     case .type(let id, let text, let submit):
       let (app, element) = try await target(id, on: screen)
-      try await type(text, submit: submit, into: element, of: app, screen.control(id)!)
+      guard let control = screen.control(id) else { throw Problem("That control is gone.") }
+      focus(on: element, label: control.label)
+      try await type(text, submit: submit, into: element, of: app, control)
+      clearFocusSoon(after: .milliseconds(400))
     case .press(let key):
       let app = try await front(screen)
       guard let (code, flags) = Self.codes[key] else { throw Problem("That key is not available.") }
@@ -575,6 +673,7 @@ enum ScreenReader {
     case .scroll(let direction):
       let app = try await front(screen)
       try scroll(direction, in: app)
+      try await settleAfterAction()
     case .answer, .ask: break
     }
   }
@@ -582,7 +681,7 @@ enum ScreenReader {
   /// A web address opens in the browser of the task, else in the default one.
   private func browse(to url: URL) async throws {
     let config = NSWorkspace.OpenConfiguration()
-    config.activates = true
+    config.activates = !backgroundPreferred
     let inUse = current.flatMap { ScreenReader.isBrowser($0.bundleIdentifier) ? $0.bundleURL : nil }
     guard let browser = browser ?? inUse ?? NSWorkspace.shared.urlForApplication(toOpen: url) else {
       throw Problem("No browser is available.")
@@ -605,11 +704,17 @@ enum ScreenReader {
     throw Problem("\(screen.app) could not be brought to the front.")
   }
 
-  /// Finds the control again and refuses it when it is no longer what the model saw.
   private func target(_ id: Int, on screen: ScreenState) async throws
     -> (NSRunningApplication, AXUIElement)
   {
     let app = try await front(screen)
+    return (app, try verifiedTarget(id, on: screen, app: app).element)
+  }
+
+  /// Finds the control again and refuses it when it is no longer what the model saw.
+  private func verifiedTarget(_ id: Int, on screen: ScreenState, app: NSRunningApplication) throws
+    -> (element: AXUIElement, control: ScreenControl)
+  {
     guard let element = last?.elements[id]?.element, let shown = screen.control(id) else {
       throw Problem("That control is gone.")
     }
@@ -638,7 +743,7 @@ enum ScreenReader {
     guard now.isEmpty || now == shown.label else {
       throw Problem("That control changed since the screen was read.")
     }
-    return (app, element)
+    return (element, shown)
   }
 
   private func click(_ element: AXUIElement, in app: NSRunningApplication) throws {
@@ -649,12 +754,17 @@ enum ScreenReader {
       throw Problem("That control cannot be clicked.")
     }
     let point = CGPoint(x: rect.midX, y: rect.midY)
+    guard !pointerTakenOver else {
+      throw Problem("You have the mouse. Hand control back to Windwake first.")
+    }
+    guard !IsSecureEventInputEnabled() else { throw Problem("A password prompt is open.") }
     try requireOwner(of: point, app)
     for type in [CGEventType.leftMouseDown, .leftMouseUp] {
       guard
         let event = CGEvent(
           mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
       else { throw Problem("That control cannot be clicked.") }
+      event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
       event.post(tap: .cghidEventTap)
     }
   }
@@ -718,7 +828,7 @@ enum ScreenReader {
           event.postToPid(app.processIdentifier)
         }
       }
-      try await Task.sleep(for: .milliseconds(12))
+      try await Task.sleep(for: pace.keyDelay)
     }
     // The keys are on their way; the field shows when they have arrived.
     _ = try await Self.wait(.milliseconds(150)) { value().hasSuffix(text) && value() != old + text }
@@ -795,7 +905,8 @@ enum ScreenReader {
       let rect = Self.frame(of: window), rect.width > 0, rect.height > 0,
       let event = CGEvent(
         scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-        wheel1: Int32(rect.height * 0.7) * (direction == "up" ? 1 : -1), wheel2: 0, wheel3: 0)
+        wheel1: Int32(rect.height * pace.scrollFraction) * (direction == "up" ? 1 : -1),
+        wheel2: 0, wheel3: 0)
     else { throw Problem("Nothing to scroll.") }
     // Windwake itself floats over a corner, so try more than the middle.
     let points = [(0.5, 0.5), (0.35, 0.6), (0.65, 0.75), (0.25, 0.8)].map {
@@ -826,4 +937,1011 @@ enum ScreenReader {
     .find: (3, .maskCommand), .reload: (15, .maskCommand), .back: (33, .maskCommand),
     .address: (37, .maskCommand), .new: (45, .maskCommand),
   ]
+
+  // MARK: - Control overlay focus and pacing
+
+  var taskAppName: String? { current.flatMap { $0.isTerminated ? nil : name(of: $0) } }
+  var isSecureInputActive: Bool { IsSecureEventInputEnabled() }
+
+  /// Shows the agent's own cursor on an element and highlights it briefly. Never runs when the
+  /// user holds the pointer.
+  private func focus(on element: AXUIElement, label: String) {
+    guard !pointerTakenOver, let rect = Self.frame(of: element),
+      let frame = Self.controlRect(rect)
+    else { return }
+    focus(at: ControlPoint(x: frame.midX, y: frame.midY), frame: frame, label: label)
+  }
+
+  private func focus(at point: ControlPoint, frame: ControlRect?, label: String) {
+    guard !pointerTakenOver else { return }
+    highlightToken += 1
+    let token = highlightToken
+    let rect: ControlRect
+    if let frame, frame.isUsable {
+      rect = frame
+    } else {
+      rect = ControlRect(x: point.x - 10, y: point.y - 10, width: 20, height: 20)
+    }
+    onHighlight?(
+      ControlHighlight(frame: rect, label: ScreenState.clean(label, 48), style: .target))
+    onCursor?(point)
+    Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(2500))
+      guard let self, self.highlightToken == token else { return }
+      self.onHighlight?(nil)
+      self.onCursor?(nil)
+    }
+  }
+
+  private func clearFocusSoon(after delay: Duration = .milliseconds(700)) {
+    let token = highlightToken
+    Task { [weak self] in
+      try? await Task.sleep(for: delay)
+      guard let self, self.highlightToken == token else { return }
+      self.onHighlight?(nil)
+      self.onCursor?(nil)
+    }
+  }
+
+  private func settleAfterAction() async throws {
+    if pace.postClickMilliseconds > 0 {
+      try await Task.sleep(for: pace.postClickDelay)
+    }
+    clearFocusSoon()
+  }
+
+  private static func controlRect(_ rect: CGRect) -> ControlRect? {
+    guard rect.width > 1, rect.height > 1, rect.minX.isFinite, rect.minY.isFinite,
+      rect.width.isFinite, rect.height.isFinite
+    else { return nil }
+    return ControlRect(
+      x: Double(rect.minX), y: Double(rect.minY), width: Double(rect.width),
+      height: Double(rect.height))
+  }
+
+  private static func primaryDisplayRect() -> ControlRect {
+    let bounds = CGDisplayBounds(CGMainDisplayID())
+    return ControlRect(
+      x: Double(bounds.minX), y: Double(bounds.minY), width: max(Double(bounds.width), 1),
+      height: max(Double(bounds.height), 1))
+  }
+
+  private static func activeDisplayBounds() -> [ControlRect] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
+    return ids.prefix(Int(count)).map { id in
+      let bounds = CGDisplayBounds(id)
+      return ControlRect(
+        x: Double(bounds.minX), y: Double(bounds.minY), width: Double(bounds.width),
+        height: Double(bounds.height))
+    }.filter(\.isUsable)
+  }
+
+  private static func pointIsOnDisplay(_ point: ControlPoint) -> Bool {
+    guard point.isFinite else { return false }
+    return activeDisplayBounds().contains { $0.contains(point) }
+  }
+
+  // MARK: - Pointer takeover, surveys and guarded pointer actions
+
+  func takeOverPointer() {
+    pointerTakenOver = true
+    fileDropGate.cancel()
+    highlightToken += 1
+    onHighlight?(nil)
+    onCursor?(nil)
+  }
+
+  func returnPointer() {
+    pointerTakenOver = false
+  }
+
+  // MARK: - Verified file drops
+
+  /// Starts a file drop ticket. Any earlier ticket, stop, takeover, task change or `end()` cancels it.
+  func beginFileDrop() -> Int { fileDropGate.begin() }
+  func cancelPendingFileDrop() { fileDropGate.cancel() }
+  func fileDropIsCurrent(_ ticket: Int) -> Bool {
+    fileDropGate.isCurrent(ticket) && !pointerTakenOver
+  }
+
+  private struct ResolvedFileDropTarget {
+    let target: ControlFileDropTarget
+    let element: AXUIElement
+  }
+
+  private static func framesMatch(_ a: ControlRect, _ b: ControlRect, tolerance: Double = 2)
+    -> Bool
+  {
+    a.isApproximatelyEqual(to: b, tolerance: tolerance)
+  }
+
+  private static func elementLabel(_ element: AXUIElement) -> String {
+    ScreenReader.label(
+      title: ScreenReader.string(ScreenReader.attribute(element, kAXTitleAttribute)),
+      detail: ScreenReader.string(ScreenReader.attribute(element, kAXDescriptionAttribute)),
+      placeholder: ScreenReader.string(ScreenReader.attribute(element, kAXPlaceholderValueAttribute)))
+  }
+
+  private static func windowBounds(from entry: [String: Any]) -> ControlRect? {
+    guard let dict = entry[kCGWindowBounds as String] as? [String: Any] else { return nil }
+    func number(_ key: String) -> Double? {
+      if let value = dict[key] as? NSNumber { return value.doubleValue }
+      if let value = dict[key] as? Double { return value }
+      if let value = dict[key] as? Int { return Double(value) }
+      return nil
+    }
+    guard let x = number("X"), let y = number("Y"), let width = number("Width"),
+      let height = number("Height")
+    else { return nil }
+    let rect = ControlRect(x: x, y: y, width: width, height: height)
+    return rect.isUsable ? rect : nil
+  }
+
+  /// Finds the single allowed, non-blocked window and accessible control under `point`, across all
+  /// on-screen eligible windows rather than only the frontmost one. Overlapping allowed windows,
+  /// covering apps, non-unique controls and off-display points are refused.
+  private func resolveFileDropTarget(at point: ControlPoint, allowedApps: Set<String>?)
+    throws -> ResolvedFileDropTarget
+  {
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access to control files. Turn it on in Settings.")
+    }
+    guard point.isFinite, Self.pointIsOnDisplay(point) else {
+      throw Problem("That point is not on an active display.")
+    }
+    guard
+      let info = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    else { throw Problem("No app window is available for that drop target.") }
+
+    var covering: [(pid: pid_t, app: NSRunningApplication, name: String, bounds: ControlRect)] = []
+    for entry in info {
+      guard entry[kCGWindowLayer as String] as? Int == 0,
+        let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
+        let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+        let bounds = Self.windowBounds(from: entry), bounds.contains(point)
+      else { continue }
+      let name = name(of: app)
+      guard !AgentPolicy.isBlocked(app: name),
+        !ControlFilePolicy.excludedAppNames.contains(name.lowercased())
+      else { continue }
+      if let allowedApps, !allowedApps.contains(name) { continue }
+      covering.append((pid, app, name, bounds))
+    }
+    guard !covering.isEmpty else {
+      throw Problem("No allowed window is under that drop target.")
+    }
+    guard covering.count == 1, let candidate = covering.first else {
+      throw Problem("More than one allowed window covers that drop target. Use non-overlapping windows.")
+    }
+    guard let hit = pointerTarget(at: point), hit.pid == candidate.pid else {
+      throw Problem("Another window covers that drop target.")
+    }
+    guard !hit.isBlockedApp, !AgentPolicy.isBlocked(app: hit.app) else {
+      throw Problem("\(hit.app) is off limits to the agent.")
+    }
+    guard !hit.isSecure else { throw Problem("Password fields are off limits.") }
+    guard let hitFrame = hit.frame, hitFrame.isUsable, hitFrame.contains(point) else {
+      throw Problem("That drop target has no usable accessible frame.")
+    }
+
+    let pid = candidate.pid
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, axTimeout)
+    let axWindows = (ScreenReader.attribute(root, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    var matched: [(element: AXUIElement, title: String, frame: ControlRect)] = []
+    for window in axWindows {
+      guard let frame = Self.frame(of: window).flatMap(Self.controlRect), frame.isUsable,
+        Self.framesMatch(frame, candidate.bounds, tolerance: 8),
+        (ScreenReader.attribute(window, kAXMinimizedAttribute) as? Bool) != true
+      else { continue }
+      let title = ScreenReader.string(ScreenReader.attribute(window, kAXTitleAttribute))
+      matched.append((element: window, title: title, frame: frame))
+    }
+    guard matched.count == 1, let window = matched.first else {
+      throw Problem(
+        matched.isEmpty
+          ? "The app window for that drop target could not be read."
+          : "More than one window matches that drop target.")
+    }
+    guard window.frame.contains(point) else {
+      throw Problem("That point is outside the app window.")
+    }
+    guard hitFrame.intersects(window.frame) else {
+      throw Problem("That control is outside the app window.")
+    }
+
+    // Count exact accessible matches in this window; anything other than one is ambiguous.
+    var queue: [AXUIElement] = [window.element]
+    var index = 0
+    var matches: [AXUIElement] = []
+    let limit = 3000
+    while index < queue.count, queue.count <= limit, matches.count <= 1 {
+      let element = queue[index]
+      index += 1
+      let role = ScreenReader.string(ScreenReader.attribute(element, kAXRoleAttribute))
+      if role == hit.role, let frame = Self.frame(of: element).flatMap(Self.controlRect),
+        Self.framesMatch(frame, hitFrame), Self.elementLabel(element) == hit.label
+      {
+        matches.append(element)
+      }
+      if queue.count < limit,
+        let children = ScreenReader.attribute(element, kAXChildrenAttribute) as? [AXUIElement]
+      {
+        queue.append(contentsOf: children.prefix(max(0, limit - queue.count)))
+      }
+    }
+    guard matches.count == 1, let element = matches.first else {
+      throw Problem(
+        matches.isEmpty
+          ? "That drop target is not a readable control."
+          : "That drop target is ambiguous: more than one control matches.")
+    }
+    let identity = ControlWindowIdentity(
+      app: hit.app, bundleID: candidate.app.bundleIdentifier, pid: pid, title: window.title,
+      frame: window.frame, isBlockedApp: false)
+    return ResolvedFileDropTarget(
+      target: ControlFileDropTarget(
+        point: point, target: hit, window: identity, matchCount: matches.count),
+      element: element)
+  }
+
+  /// Resolves one explicit accessible drop target across allowed on-screen windows.
+  func fileDropTarget(at point: ControlPoint, allowedApps: Set<String>? = nil) throws
+    -> ControlFileDropTarget
+  {
+    try resolveFileDropTarget(at: point, allowedApps: allowedApps).target
+  }
+
+  private static func elementFileURL(_ value: CFTypeRef?) -> URL? {
+    guard let value else { return nil }
+    if let url = value as? URL { return url.isFileURL ? url : nil }
+    if let url = value as? NSURL { return url.isFileURL ? url as URL : nil }
+    if let text = value as? String, let url = URL(string: text), url.isFileURL { return url }
+    return nil
+  }
+
+  /// Re-checks a stored target immediately before mutating files. Verifies the window, frame,
+  /// role, label, uniqueness and, when Finder exposes it, the exact file/folder URL.
+  private func verifyFileDropTarget(
+    _ stored: ControlFileDropTarget, file: ControlFileReference, isDestination: Bool,
+    allowedApps: Set<String>?
+  ) throws {
+    let resolved = try resolveFileDropTarget(at: stored.point, allowedApps: allowedApps)
+    let live = resolved.target
+    guard live.window.app == stored.window.app, live.window.pid == stored.window.pid,
+      live.window.title == stored.window.title,
+      Self.framesMatch(live.window.frame, stored.window.frame),
+      live.target.pid == stored.target.pid, live.target.app == stored.target.app,
+      live.target.role == stored.target.role, live.target.label == stored.target.label,
+      live.target.isSecure == stored.target.isSecure, live.target.isText == stored.target.isText,
+      let liveFrame = live.target.frame, let storedFrame = stored.target.frame,
+      Self.framesMatch(liveFrame, storedFrame), live.matchCount == 1
+    else {
+      throw Problem("The file drop target changed. Check the windows and try again.")
+    }
+    if let issue = ControlFilePolicy.targetIssue(live, file: file, isDestination: isDestination) {
+      throw Problem(issue)
+    }
+    if let url = Self.elementFileURL(
+      ScreenReader.attribute(resolved.element, kAXURLAttribute as String))
+    {
+      let expected = file.url.standardizedFileURL.path
+      guard url.standardizedFileURL.path == expected else {
+        throw Problem(
+          "The control at that point is for a different \(isDestination ? "folder" : "file").")
+      }
+    }
+  }
+
+  /// Filesystem checks that complement the pure path policy: no symlink in the path, one regular
+  /// file only, an existing plain destination folder, no collision and readable/writable access.
+  private func validatedFileDropPaths(_ drop: ControlFileDrop) throws
+    -> (source: URL, folder: URL, destination: URL)
+  {
+    if let issue = ControlFilePolicy.pathIssue(
+      source: drop.sourceFile, destinationFolder: drop.destinationFolder)
+    {
+      throw Problem(issue)
+    }
+    let fm = FileManager.default
+    let source = drop.sourceFile.url.standardizedFileURL
+    let folder = drop.destinationFolder.url.standardizedFileURL
+    guard source.resolvingSymlinksInPath().standardizedFileURL.path == source.path,
+      folder.resolvingSymlinksInPath().standardizedFileURL.path == folder.path
+    else { throw Problem("File drop paths cannot go through links or shortcuts.") }
+    func values(_ url: URL) throws -> URLResourceValues {
+      do {
+        return try url.resourceValues(
+          forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey, .isPackageKey])
+      } catch {
+        throw Problem("That file or folder is no longer there.")
+      }
+    }
+    let sourceValues = try values(source)
+    let folderValues = try values(folder)
+    guard sourceValues.isSymbolicLink != true, folderValues.isSymbolicLink != true else {
+      throw Problem("File drop paths cannot be links.")
+    }
+    guard sourceValues.isRegularFile == true, sourceValues.isDirectory != true,
+      sourceValues.isPackage != true
+    else {
+      throw Problem(
+        "Only one regular file can be dropped; folders, apps and bundles are off limits.")
+    }
+    guard folderValues.isDirectory == true, folderValues.isPackage != true else {
+      throw Problem("The destination must be a plain folder.")
+    }
+    guard fm.isReadableFile(atPath: source.path) else {
+      throw Problem("That source file cannot be read.")
+    }
+    guard fm.isWritableFile(atPath: folder.path) else {
+      throw Problem("That destination folder is not writable.")
+    }
+    let destination = folder.appendingPathComponent(source.lastPathComponent, isDirectory: false)
+    guard !fm.fileExists(atPath: destination.path) else {
+      throw Problem(
+        "A file named “\(ScreenState.clean(source.lastPathComponent, 60))” is already in that folder.")
+    }
+    return (source, folder, destination)
+  }
+
+  /// Performs one explicit, already-confirmed copy or move without using a pasteboard or synthetic
+  /// drag. Stop, takeover or a newer drop invalidates the ticket before any filesystem mutation.
+  func performFileDrop(_ drop: ControlFileDrop, ticket: Int) async throws -> String {
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access to control files. Turn it on in Settings.")
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("Secure keyboard entry is on. File drops are unavailable.")
+    }
+    guard !pointerTakenOver else {
+      throw Problem("You have the mouse. Hand control back to Windwake first.")
+    }
+    guard fileDropIsCurrent(ticket) else {
+      throw Problem("The file drop was cancelled because the task stopped or you took over.")
+    }
+    let apps = Set([drop.source.window.app, drop.destination.window.app])
+    if let issue = ControlFilePolicy.issue(
+      for: drop, granted: apps, pointerArmed: true)
+    {
+      throw Problem(issue)
+    }
+    try Task.checkCancellation()
+    let paths = try validatedFileDropPaths(drop)
+    try verifyFileDropTarget(
+      drop.source, file: drop.sourceFile, isDestination: false, allowedApps: apps)
+    try verifyFileDropTarget(
+      drop.destination, file: drop.destinationFolder, isDestination: true, allowedApps: apps)
+    guard fileDropIsCurrent(ticket) else {
+      throw Problem("The file drop was cancelled because the task stopped or you took over.")
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("Secure keyboard entry is on. File drops are unavailable.")
+    }
+    try Task.checkCancellation()
+    let checked = try validatedFileDropPaths(drop)
+    guard checked.source.path == paths.source.path,
+      checked.folder.path == paths.folder.path,
+      checked.destination.path == paths.destination.path
+    else { throw Problem("The file drop paths changed before the drop could run.") }
+    let fm = FileManager.default
+    do {
+      switch drop.operation {
+      case .move:
+        try fm.moveItem(at: checked.source, to: checked.destination)
+      case .copy:
+        try fm.copyItem(at: checked.source, to: checked.destination)
+      }
+    } catch {
+      throw Problem(
+        "The file could not be \(drop.operation == .move ? "moved" : "copied"): \(error.localizedDescription)")
+    }
+    let verb = drop.operation == .move ? "Moved" : "Copied"
+    return
+      "\(verb) “\(ScreenState.clean(checked.source.lastPathComponent, 60))” to “\(ScreenState.clean(checked.folder.lastPathComponent, 60))”."
+  }
+
+  /// The frontmost app other than Windwake, using window-owner metadata only (no titles, no pixels).
+  private func frontmostExternalApp() -> NSRunningApplication? {
+    let ours = Bundle.main.bundleIdentifier ?? "app.openfall.desktop"
+    guard
+      let windows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    else { return nil }
+    for window in windows {
+      guard window[kCGWindowLayer as String] as? Int == 0,
+        let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+        let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+        app.bundleIdentifier != ours
+      else { continue }
+      return app
+    }
+    return nil
+  }
+
+  private func controlApp(preferTaskApp: Bool) -> NSRunningApplication? {
+    let preferred = preferTaskApp ? current.flatMap { $0.isTerminated ? nil : $0 } : nil
+    return preferred ?? frontmostExternalApp() ?? current
+  }
+
+  /// App, bundle ID, front-window title and browser page address for live policy gates.
+  func currentActionContext(preferTaskApp: Bool = true) -> PrivacyActionContext? {
+    guard let app = controlApp(preferTaskApp: preferTaskApp), !app.isTerminated else {
+      return nil
+    }
+    let appName = name(of: app)
+    let browser = ScreenReader.isBrowser(app.bundleIdentifier)
+    guard let window = ScreenReader.window(of: app.processIdentifier) else {
+      return PrivacyActionContext(
+        app: appName, bundleID: app.bundleIdentifier, isBrowser: browser)
+    }
+    let title = ScreenReader.string(ScreenReader.attribute(window, kAXTitleAttribute))
+    let url = browser ? ScreenReader.webAreaAddress(of: window) : nil
+    return PrivacyActionContext(
+      app: appName, bundleID: app.bundleIdentifier, windowTitle: title, url: url,
+      isBrowser: browser)
+  }
+
+  /// Read-only survey of the task app (when preferred) or the frontmost other app.
+  func controlSurvey(preferTaskApp: Bool = true) async -> ControlSurveyResult {
+    guard AXIsProcessTrusted() else {
+      return .unavailable(
+        "Enable Windwake in System Settings → Privacy & Security → Accessibility first.")
+    }
+    guard let app = controlApp(preferTaskApp: preferTaskApp), !app.isTerminated else {
+      return .unavailable("No app window is available for control.")
+    }
+    let appName = name(of: app)
+    guard !AgentPolicy.isBlocked(app: appName) else {
+      return .refused("\(appName) is off limits to the agent.")
+    }
+    let pid = app.processIdentifier
+    let browser = ScreenReader.isBrowser(app.bundleIdentifier)
+    let read = await Task.detached(priority: .userInitiated) {
+      ScreenReader.read(
+        pid: pid, app: appName, bundleID: app.bundleIdentifier, browser: browser, tabs: true)
+    }.value
+    let windowFrame =
+      ScreenReader.window(of: pid).flatMap { Self.frame(of: $0) }.flatMap { Self.controlRect($0) }
+      ?? Self.primaryDisplayRect().insetBy(24)
+    var targets: [ControlTarget] = []
+    for line in read.state.lines {
+      guard case .control(let control) = line, let ref = read.elements[control.id] else { continue }
+      let rect = Self.frame(of: ref.element).flatMap(Self.controlRect)
+      let enabled = (ScreenReader.attribute(ref.element, kAXEnabledAttribute) as? Bool) ?? true
+      targets.append(
+        ControlTarget(
+          id: control.id, kind: control.kind, label: control.label, isSecure: control.isSecure,
+          isEnabled: enabled, frame: rect))
+    }
+    let screen = ScreenState(
+      app: appName, window: read.state.window, isBrowser: browser, lines: read.state.lines,
+      inView: read.state.inView, bundleID: app.bundleIdentifier, url: read.state.url)
+    return .ready(
+      ControlSurvey(
+        app: appName, window: read.state.window, windowFrame: windowFrame, targets: targets,
+        screen: screen, elements: read.elements, pid: pid))
+  }
+
+  /// AX hit test under a point, without reading any field value. Nil outside displays or AX.
+  func pointerTarget(at point: ControlPoint) -> PointerTarget? {
+    guard point.isFinite, AXIsProcessTrusted(), Self.pointIsOnDisplay(point) else { return nil }
+    var hit: AXUIElement?
+    var pid: pid_t = 0
+    let cgPoint = CGPoint(x: point.x, y: point.y)
+    guard
+      AXUIElementCopyElementAtPosition(
+        AXUIElementCreateSystemWide(), Float(cgPoint.x), Float(cgPoint.y), &hit) == .success,
+      let hit, AXUIElementGetPid(hit, &pid) == .success,
+      let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated
+    else { return nil }
+    let appName = name(of: app)
+    let role = ScreenReader.string(ScreenReader.attribute(hit, kAXRoleAttribute))
+    let subrole = ScreenReader.string(ScreenReader.attribute(hit, kAXSubroleAttribute))
+    let label = ScreenReader.label(
+      title: ScreenReader.string(ScreenReader.attribute(hit, kAXTitleAttribute)),
+      detail: ScreenReader.string(ScreenReader.attribute(hit, kAXDescriptionAttribute)),
+      placeholder: ScreenReader.string(ScreenReader.attribute(hit, kAXPlaceholderValueAttribute)))
+    let frame = Self.frame(of: hit).flatMap(Self.controlRect)
+    let isText = ScreenReader.kind(role).map { $0 == .field || $0 == .area } ?? false
+    return PointerTarget(
+      app: appName, bundleID: app.bundleIdentifier, pid: pid, role: role, label: label,
+      isSecure: ScreenReader.isSecure(role: role, subrole: subrole), isText: isText, frame: frame,
+      isBlockedApp: AgentPolicy.isBlocked(app: appName))
+  }
+
+  /// Performs a numbered element click through Accessibility, re-verifying the exact element.
+  func performSurveyClick(_ survey: ControlSurvey, target: ControlTarget) async throws -> String {
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access. Turn it on in Settings.")
+    }
+    guard !IsSecureEventInputEnabled() else { throw Problem("A password prompt is open.") }
+    guard !AgentPolicy.isBlocked(app: survey.app) else {
+      throw Problem("\(survey.app) is off limits to the agent.")
+    }
+    guard let app = NSRunningApplication(processIdentifier: survey.pid), !app.isTerminated else {
+      throw Problem("The app is no longer open.")
+    }
+    guard let ref = survey.elements[target.id], let shown = survey.screen.control(target.id) else {
+      throw Problem("That control is gone.")
+    }
+    let element = ref.element
+    AXUIElementSetMessagingTimeout(element, axTimeout)
+    var elementPid: pid_t = 0
+    guard AXUIElementGetPid(element, &elementPid) == .success, elementPid == survey.pid else {
+      throw Problem("That control changed since the screen was read.")
+    }
+    let role = ScreenReader.string(ScreenReader.attribute(element, kAXRoleAttribute))
+    let subrole = ScreenReader.string(ScreenReader.attribute(element, kAXSubroleAttribute))
+    guard !ScreenReader.isSecure(role: role, subrole: subrole), !target.isSecure, !shown.isSecure
+    else { throw Problem("Password fields are off limits.") }
+    guard ScreenReader.kind(role) == target.kind else {
+      throw Problem("That control changed since the screen was read.")
+    }
+    guard (ScreenReader.attribute(element, kAXEnabledAttribute) as? Bool) ?? true else {
+      throw Problem("That control is no longer available.")
+    }
+    let now = ScreenReader.label(
+      title: ScreenReader.string(ScreenReader.attribute(element, kAXTitleAttribute)),
+      detail: ScreenReader.string(ScreenReader.attribute(element, kAXDescriptionAttribute)),
+      placeholder: ScreenReader.string(ScreenReader.attribute(element, kAXPlaceholderValueAttribute)))
+    guard now.isEmpty || now == target.label else {
+      throw Problem("That control changed since the screen was read.")
+    }
+    focus(on: element, label: target.label)
+    if AXUIElementPerformAction(element, kAXPressAction as CFString) == .success {
+      try await settleAfterAction()
+      return "Clicked \(target.spokenName) in \(survey.app)."
+    }
+    guard !pointerTakenOver else {
+      clearFocusSoon(after: .milliseconds(100))
+      throw Problem("You have the mouse. Hand control back to Windwake first.")
+    }
+    if try await bringToFront(app, within: .seconds(2)) {
+      try click(element, in: app)
+      try await settleAfterAction()
+      return "Clicked \(target.spokenName) in \(survey.app)."
+    }
+    clearFocusSoon(after: .milliseconds(100))
+    throw Problem("\(survey.app) could not be brought to the front to click that control.")
+  }
+
+  private func runningApp(for target: PointerTarget) throws -> NSRunningApplication {
+    guard !target.isBlockedApp, !AgentPolicy.isBlocked(app: target.app) else {
+      throw Problem("\(target.app) is off limits to the agent.")
+    }
+    guard target.pid > 0, let app = NSRunningApplication(processIdentifier: target.pid),
+      !app.isTerminated
+    else { throw Problem("The app is no longer open.") }
+    guard name(of: app) == target.app else {
+      throw Problem("The app changed since that target was read.")
+    }
+    return app
+  }
+
+  /// Re-verifies the exact pointer target, display, front window and security right before acting.
+  private func verifyPointerTarget(
+    _ target: PointerTarget, at point: ControlPoint, in app: NSRunningApplication
+  ) throws -> PointerTarget {
+    guard point.isFinite, Self.pointIsOnDisplay(point) else {
+      throw Problem("That point is not on a display.")
+    }
+    guard let window = ScreenReader.window(of: app.processIdentifier).flatMap({ Self.frame(of: $0) }),
+      let windowRect = Self.controlRect(window)
+    else { throw Problem("The app has no readable front window.") }
+    guard windowRect.contains(point) else {
+      throw Problem("That point is outside the app window.")
+    }
+    guard let live = pointerTarget(at: point), live.pid == app.processIdentifier else {
+      throw Problem("Another window covers that point.")
+    }
+    guard live.pid == target.pid, live.role == target.role, live.label == target.label else {
+      throw Problem("The control under that point changed. Check the screen and try again.")
+    }
+    guard !live.isBlockedApp, !AgentPolicy.isBlocked(app: live.app) else {
+      throw Problem("\(live.app) is off limits to the agent.")
+    }
+    guard !live.isSecure else { throw Problem("Password fields are off limits.") }
+    return live
+  }
+
+  /// Performs an explicitly user-started guarded pointer click, dwell click or in-app drag.
+  /// Refuses blocked apps, password fields, points outside the app's front window and cross-app
+  /// drags. Never puts files or text on a pasteboard.
+  func performGuardedGesture(_ gesture: ControlGesture) async throws -> String {
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access. Turn it on in Settings.")
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("Secure keyboard entry is on. Pointer control is unavailable.")
+    }
+    guard !pointerTakenOver else {
+      throw Problem("You have the mouse. Hand control back to Windwake first.")
+    }
+    switch gesture {
+    case .click(let point, let target):
+      guard let target else { throw Problem("Nothing readable is under that point.") }
+      return try await performGuardedClick(at: point, target: target)
+    case .dwell(let point, let target):
+      return try await performGuardedClick(at: point, target: target)
+    case .drag(let from, let to, let source, let destination):
+      guard source.pid == destination.pid, source.app == destination.app else {
+        throw Problem("Dragging between apps is off limits.")
+      }
+      let app = try runningApp(for: source)
+      let start = try verifyPointerTarget(source, at: from, in: app)
+      let end = try verifyPointerTarget(destination, at: to, in: app)
+      guard !start.isSecure, !end.isSecure else { throw Problem("Password fields are off limits.") }
+      focus(at: from, frame: start.frame, label: "Drag \(start.spokenName)")
+      try await postDrag(from: from, to: to)
+      try await settleAfterAction()
+      return "Dragged \(start.spokenName) to \(end.spokenName) in \(start.app)."
+    }
+  }
+
+  private func performGuardedClick(
+    at point: ControlPoint, target: PointerTarget
+  ) async throws -> String {
+    let app = try runningApp(for: target)
+    let live = try verifyPointerTarget(target, at: point, in: app)
+    guard !live.isSecure else { throw Problem("Password fields are off limits.") }
+    focus(at: point, frame: live.frame, label: live.label)
+    try postClick(at: point)
+    try await settleAfterAction()
+    return "Clicked \(live.spokenName) in \(live.app)."
+  }
+
+  private func postClick(at point: ControlPoint) throws {
+    guard !pointerTakenOver, !IsSecureEventInputEnabled() else {
+      throw Problem("Pointer control is unavailable right now.")
+    }
+    let cgPoint = CGPoint(x: point.x, y: point.y)
+    guard CGWarpMouseCursorPosition(cgPoint) == .success else {
+      throw Problem("That point cannot be clicked.")
+    }
+    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+      guard
+        let event = CGEvent(
+          mouseEventSource: nil, mouseType: type, mouseCursorPosition: cgPoint, mouseButton: .left)
+      else { throw Problem("That point cannot be clicked.") }
+      event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+      event.post(tap: .cghidEventTap)
+    }
+  }
+
+  private func postDrag(from: ControlPoint, to: ControlPoint) async throws {
+    guard !pointerTakenOver, !IsSecureEventInputEnabled() else {
+      throw Problem("Pointer control is unavailable right now.")
+    }
+    let start = CGPoint(x: from.x, y: from.y)
+    guard CGWarpMouseCursorPosition(start) == .success,
+      let down = CGEvent(
+        mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start,
+        mouseButton: .left)
+    else { throw Problem("That drag cannot start.") }
+    down.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+    down.post(tap: .cghidEventTap)
+    var lastPoint = start
+    // Even if the task is cancelled or Secure Input turns on mid-drag, release the mouse button.
+    defer {
+      _ = CGWarpMouseCursorPosition(lastPoint)
+      if let up = CGEvent(
+        mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: lastPoint,
+        mouseButton: .left)
+      {
+        up.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+        up.post(tap: .cghidEventTap)
+      }
+    }
+    let steps = 12
+    for step in 1..<steps {
+      try Task.checkCancellation()
+      let t = Double(step) / Double(steps)
+      let point = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+      guard
+        let drag = CGEvent(
+          mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: point,
+          mouseButton: .left)
+      else { continue }
+      drag.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+      drag.post(tap: .cghidEventTap)
+      lastPoint = point
+      let pause = pace == .careful ? 28 : pace == .balanced ? 16 : 8
+      try await Task.sleep(for: .milliseconds(pause))
+    }
+  }
+
+  // MARK: - Window management and scroll commands
+
+  private static func windowSnapshot(
+    of window: AXUIElement, app: String, bundleID: String?, pid: pid_t
+  ) -> ControlWindowSnapshot? {
+    guard let frame = Self.frame(of: window).flatMap(Self.controlRect), frame.isUsable else {
+      return nil
+    }
+    let title = ScreenReader.string(ScreenReader.attribute(window, kAXTitleAttribute))
+    let minimized = (ScreenReader.attribute(window, kAXMinimizedAttribute) as? Bool) ?? false
+    return ControlWindowSnapshot(
+      app: app, bundleID: bundleID, pid: pid, title: title, frame: frame,
+      isMinimized: minimized)
+  }
+
+  private static func matchingWindows(
+    _ windows: [AXUIElement], snapshot: ControlWindowSnapshot, tolerance: Double = 2
+  ) -> [AXUIElement] {
+    windows.filter { window in
+      guard let live = Self.windowSnapshot(
+        of: window, app: snapshot.app, bundleID: snapshot.bundleID, pid: snapshot.pid)
+      else { return false }
+      return live.matches(snapshot, tolerance: tolerance)
+    }
+  }
+
+  /// Next/previous, minimize and zoom commands for the task app (or the frontmost other app).
+  func performWindowCommand(_ command: ControlWindowCommand, preferTaskApp: Bool = true) async throws
+    -> String
+  {
+    lastWindowUndo = nil
+    let result = try await performWindowCommandResult(command, preferTaskApp: preferTaskApp)
+    lastWindowUndo = result.undo
+    return result.message
+  }
+
+  /// Returns and clears the undo entry recorded by the most recent `performWindowCommand` call.
+  func consumeLastWindowUndo() -> ControlWindowUndo? {
+    defer { lastWindowUndo = nil }
+    return lastWindowUndo
+  }
+
+  /// Same window commands, also returning undo information only when Windwake can identify and
+  /// later verify the exact window state. Native zoom-button actions are intentionally not undoable.
+  func performWindowCommandResult(
+    _ command: ControlWindowCommand, preferTaskApp: Bool = true
+  ) async throws -> ControlWindowCommandResult {
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access. Turn it on in Settings.")
+    }
+    guard let app = controlApp(preferTaskApp: preferTaskApp), !app.isTerminated else {
+      throw Problem("No app window is available for control.")
+    }
+    let appName = name(of: app)
+    guard !AgentPolicy.isBlocked(app: appName) else {
+      throw Problem("\(appName) is off limits to the agent.")
+    }
+    let pid = app.processIdentifier
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, axTimeout)
+    let windows = (ScreenReader.attribute(root, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    guard let focused = ScreenReader.window(of: pid) ?? windows.first else {
+      throw Problem("\(appName) has no readable window.")
+    }
+    switch command {
+    case .nextWindow, .previousWindow:
+      guard windows.count > 1 else {
+        return ControlWindowCommandResult(message: "\(appName) has only one window.")
+      }
+      let index = windows.firstIndex { CFEqual($0, focused) } ?? 0
+      let offset = command == .nextWindow ? 1 : -1
+      let next = windows[(index + offset + windows.count) % windows.count]
+      let from = Self.windowSnapshot(
+        of: focused, app: appName, bundleID: app.bundleIdentifier, pid: pid)
+      let to = Self.windowSnapshot(
+        of: next, app: appName, bundleID: app.bundleIdentifier, pid: pid)
+      focus(on: next, label: command.label)
+      AXUIElementSetAttributeValue(next, kAXMainAttribute as CFString, kCFBooleanTrue)
+      AXUIElementSetAttributeValue(next, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+      _ = AXUIElementPerformAction(next, kAXRaiseAction as CFString)
+      _ = try? await bringToFront(app, within: .milliseconds(600))
+      clearFocusSoon()
+      var undo: ControlWindowUndo?
+      if let from, let to, Self.matchingWindows(windows, snapshot: from).count == 1,
+        Self.matchingWindows(windows, snapshot: to).count == 1,
+        let nowWindow = ScreenReader.window(of: pid),
+        let now = Self.windowSnapshot(
+          of: nowWindow, app: appName, bundleID: app.bundleIdentifier, pid: pid),
+        now.matches(to)
+      {
+        undo = .switchBack(from: now, to: from)
+      }
+      let message =
+        command == .nextWindow
+        ? "Switched to the next window of \(appName)." : "Switched to the previous window of \(appName)."
+      return ControlWindowCommandResult(message: message, undo: undo)
+    case .minimize:
+      let before = Self.windowSnapshot(
+        of: focused, app: appName, bundleID: app.bundleIdentifier, pid: pid)
+      guard AXUIElementSetAttributeValue(focused, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+        == .success
+      else { throw Problem("\(appName) did not minimize its window.") }
+      var undo: ControlWindowUndo?
+      if let before, before.isUsable, Self.matchingWindows(windows, snapshot: before).count == 1 {
+        let minimized = ControlWindowSnapshot(
+          app: before.app, bundleID: before.bundleID, pid: before.pid, title: before.title,
+          frame: before.frame, isMinimized: true)
+        undo = .restoreMinimized(minimized)
+      }
+      return ControlWindowCommandResult(
+        message: "Minimized the front window of \(appName).", undo: undo)
+    case .zoom:
+      if let button = ScreenReader.element(ScreenReader.attribute(focused, kAXZoomButtonAttribute)),
+        AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+      {
+        // The app's own zoom button is app-specific and may toggle full screen or a saved frame;
+        // never claim an undo we cannot verify.
+        return ControlWindowCommandResult(message: "Zoomed the front window of \(appName).")
+      }
+      let before = Self.windowSnapshot(
+        of: focused, app: appName, bundleID: app.bundleIdentifier, pid: pid)
+      guard let current = Self.frame(of: focused).flatMap({ Self.controlRect($0) }),
+        let display = Self.activeDisplayBounds().first(where: { $0.contains(current.center) })
+      else { throw Problem("\(appName) did not allow its window to be resized.") }
+      focus(on: focused, label: command.label)
+      let target = display.insetBy(24)
+      guard setAXFrame(target, of: focused) else {
+        clearFocusSoon(after: .milliseconds(100))
+        throw Problem("\(appName) did not allow its window to be resized.")
+      }
+      clearFocusSoon()
+      var undo: ControlWindowUndo?
+      if let before, before.isUsable,
+        Self.matchingWindows(windows, snapshot: before).count == 1,
+        let after = Self.windowSnapshot(
+          of: focused, app: appName, bundleID: app.bundleIdentifier, pid: pid),
+        Self.framesMatch(after.frame, target, tolerance: 3),
+        Self.matchingWindows(windows, snapshot: after).count == 1
+      {
+        undo = .restoreFrame(after, previous: current)
+      }
+      return ControlWindowCommandResult(
+        message: "Resized the front window of \(appName).", undo: undo)
+    }
+  }
+
+  /// Re-verifies the exact window and restores a supported, previously recorded state change.
+  func restoreWindowChange(_ change: ControlWindowUndo) async throws -> String {
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access to undo window changes. Turn it on in Settings.")
+    }
+    guard !IsSecureEventInputEnabled() else { throw Problem("A password prompt is open.") }
+    guard !pointerTakenOver else {
+      throw Problem("You have the mouse. Hand control back to Windwake first.")
+    }
+    guard change.isUsable else { throw Problem("That window change is not usable for undo.") }
+    let snapshot: ControlWindowSnapshot
+    switch change {
+    case .restoreMinimized(let window): snapshot = window
+    case .switchBack(let from, _): snapshot = from
+    case .restoreFrame(let window, _): snapshot = window
+    }
+    guard !AgentPolicy.isBlocked(app: snapshot.app) else {
+      throw Problem("\(snapshot.app) is off limits to the agent.")
+    }
+    guard let app = NSRunningApplication(processIdentifier: snapshot.pid), !app.isTerminated,
+      name(of: app) == snapshot.app
+    else { throw Problem("The app changed since that window step.") }
+    let pid = app.processIdentifier
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, axTimeout)
+    let windows = (ScreenReader.attribute(root, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    switch change {
+    case .restoreMinimized(let target):
+      let matches = Self.matchingWindows(windows, snapshot: target)
+      guard matches.count == 1, let window = matches.first else {
+        throw Problem(
+          matches.isEmpty ? "That window is no longer open." : "That window is ambiguous now.")
+      }
+      guard ((ScreenReader.attribute(window, kAXMinimizedAttribute) as? Bool) ?? false) else {
+        throw Problem("That window is not minimized now.")
+      }
+      guard
+        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+          == .success
+      else { throw Problem("The app did not restore its window.") }
+      _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+      _ = try? await bringToFront(app, within: .milliseconds(600))
+      guard
+        ((ScreenReader.attribute(window, kAXMinimizedAttribute) as? Bool) ?? false) == false
+      else { throw Problem("Windwake could not verify the window was restored.") }
+      return "Restored \(target.displayName)."
+    case .switchBack(let from, let to):
+      guard let current = ScreenReader.window(of: pid),
+        let currentSnapshot = Self.windowSnapshot(
+          of: current, app: snapshot.app, bundleID: snapshot.bundleID, pid: pid),
+        currentSnapshot.matches(from)
+      else { throw Problem("The front window changed since Windwake switched it.") }
+      let matches = Self.matchingWindows(windows, snapshot: to)
+      guard matches.count == 1, let target = matches.first else {
+        throw Problem(
+          matches.isEmpty ? "The previous window is no longer open." : "The previous window is ambiguous now.")
+      }
+      guard
+        ((ScreenReader.attribute(target, kAXMinimizedAttribute) as? Bool) ?? false) == false
+      else { throw Problem("The previous window is minimized now.") }
+      focus(on: target, label: "Switch back")
+      AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
+      AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+      _ = AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+      _ = try? await bringToFront(app, within: .milliseconds(600))
+      guard let now = ScreenReader.window(of: pid),
+        let nowSnapshot = Self.windowSnapshot(
+          of: now, app: snapshot.app, bundleID: snapshot.bundleID, pid: pid),
+        nowSnapshot.matches(to)
+      else { throw Problem("Windwake could not verify the window switch back.") }
+      clearFocusSoon()
+      return "Switched back to \(to.displayName)."
+    case .restoreFrame(let target, let previous):
+      let matches = Self.matchingWindows(windows, snapshot: target)
+      guard matches.count == 1, let window = matches.first else {
+        throw Problem(
+          matches.isEmpty ? "That window is no longer open." : "That window is ambiguous now.")
+      }
+      guard let current = Self.frame(of: window).flatMap(Self.controlRect),
+        Self.framesMatch(current, target.frame)
+      else { throw Problem("That window moved or changed since Windwake resized it.") }
+      guard setAXFrame(previous, of: window) else {
+        throw Problem("The app did not restore its window size.")
+      }
+      guard let restored = Self.frame(of: window).flatMap(Self.controlRect),
+        Self.framesMatch(restored, previous, tolerance: 3)
+      else { throw Problem("Windwake could not verify the window size was restored.") }
+      return "Restored \(target.displayName) to its previous size."
+    }
+  }
+
+  private func setAXFrame(_ rect: ControlRect, of window: AXUIElement) -> Bool {
+    var origin = CGPoint(x: rect.x, y: rect.y)
+    var size = CGSize(width: rect.width, height: rect.height)
+    guard let position = AXValueCreate(.cgPoint, &origin),
+      let extent = AXValueCreate(.cgSize, &size)
+    else { return false }
+    let moved = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
+    let resized = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, extent)
+    return moved == .success && resized == .success
+  }
+
+  /// Scrolls the task app (or frontmost other app) in response to a control command.
+  func performScrollCommand(_ direction: String, preferTaskApp: Bool = true) async throws -> String {
+    guard ["up", "down", "left", "right"].contains(direction) else {
+      throw Problem("Scroll up, down, left or right.")
+    }
+    guard AXIsProcessTrusted() else {
+      throw Problem("Windwake needs Accessibility access. Turn it on in Settings.")
+    }
+    guard !IsSecureEventInputEnabled() else { throw Problem("A password prompt is open.") }
+    guard let app = controlApp(preferTaskApp: preferTaskApp), !app.isTerminated else {
+      throw Problem("No app window is available for control.")
+    }
+    let appName = name(of: app)
+    guard !AgentPolicy.isBlocked(app: appName) else {
+      throw Problem("\(appName) is off limits to the agent.")
+    }
+    guard try await bringToFront(app, within: .seconds(2)) else {
+      throw Problem("\(appName) could not be brought to the front.")
+    }
+    if direction == "up" || direction == "down" {
+      try scroll(direction, in: app)
+      try await settleAfterAction()
+      return "Scrolled \(direction)."
+    }
+    guard let window = ScreenReader.window(of: app.processIdentifier),
+      let rect = Self.frame(of: window), rect.width > 0, rect.height > 0,
+      let event = CGEvent(
+        scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0,
+        wheel2: Int32(Double(rect.width) * pace.scrollFraction) * (direction == "left" ? 1 : -1),
+        wheel3: 0)
+    else { throw Problem("Nothing to scroll.") }
+    let points = [(0.5, 0.5), (0.35, 0.6), (0.65, 0.75), (0.25, 0.8)].map {
+      CGPoint(x: rect.minX + rect.width * $0.0, y: rect.minY + rect.height * $0.1)
+    }
+    guard let point = points.first(where: { (try? requireOwner(of: $0, app)) != nil }) else {
+      throw Problem("Another window covers \(appName).")
+    }
+    event.location = point
+    event.post(tap: .cghidEventTap)
+    try await settleAfterAction()
+    return "Scrolled \(direction)."
+  }
 }

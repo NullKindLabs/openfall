@@ -340,10 +340,24 @@ def make_mock_bundle(dest: Path, manifest_patch: dict | None = None) -> None:
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    for name in ("hewn", "whisper-cli", "hewn-whisper-helper"):
+    binaries = ("hewn", "whisper-cli", "hewn-whisper-helper")
+    for name in binaries:
         p = dest / name
         p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(p, 0o755)
+    if sys.platform == "darwin":
+        # verify-speech-bundle.sh enforces the production codesign check on
+        # macOS; sign every fixture binary ad hoc after writing it (and before
+        # hashing it into manifest.json) so the valid fixture exercises the
+        # real signature verification and negative cases remain unsigned or
+        # invalid as intended.
+        for name in binaries:
+            subprocess.run(
+                ["codesign", "--force", "--sign", "-", str(dest / name)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
     (dest / "LICENSES.txt").write_text("MIT license notices\n", encoding="utf-8")
     os.chmod(dest / "LICENSES.txt", 0o644)
     manifest = {
@@ -444,6 +458,18 @@ def test_verify_bundle_matrix(tmp: Path) -> None:
     b = tmp / "bundle-weights-true"
     make_mock_bundle(b, {"weightsBundled": True})
     cases.append(("weightsBundled true rejected", b))
+
+    if sys.platform == "darwin":
+        b = tmp / "bundle-tampered-signature"
+        make_mock_bundle(b)
+        tampered_bin = b / "whisper-cli"
+        tampered_bin.write_text(tampered_bin.read_text(encoding="utf-8") + "# changed after signing\n", encoding="utf-8")
+        os.chmod(tampered_bin, 0o755)
+        manifest = json.loads((b / "manifest.json").read_text(encoding="utf-8"))
+        manifest["binaries"]["whisper-cli"]["sha256"] = sha256_file(tampered_bin)
+        (b / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.chmod(b / "manifest.json", 0o644)
+        cases.append(("tampered code signature", b))
 
     for label, bundle in cases:
         r = run_verify(bundle)

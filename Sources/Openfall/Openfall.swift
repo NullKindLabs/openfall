@@ -90,6 +90,22 @@ private struct MenuBarContents: View {
     Divider()
     Button("Request bar  ⌥Space") { AppDelegate.toggleBar?() }
     Button("Show Windwake") { AppDelegate.show() }
+    if model.agent.loop.isPaused {
+      Button("Resume Windwake") { _ = model.agent.resume() }
+    } else if model.agent.loop.canPause {
+      Button("Pause Windwake") { _ = model.agent.pause() }
+    }
+    if model.agent.loop.canUndo {
+      Button("Undo last step") {
+        Task { _ = await model.agent.undoLast() }
+      }
+    }
+    if model.agent.pointerTakenOver {
+      Button("Hand back mouse") { _ = model.agent.returnControl() }
+    }
+    if model.agent.loop.state.isActive {
+      Button("Stop task") { model.agent.loop.stop("Stopped from menu bar.") }
+    }
     Menu("Appearance") {
       ForEach(AppearancePreference.allCases) { option in
         Button {

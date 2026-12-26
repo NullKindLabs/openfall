@@ -6,9 +6,12 @@ import Foundation
 public struct ResponsesCompletion: Equatable, Sendable {
   public let text: String
   public let tokens: Int?
-  public init(text: String, tokens: Int?) {
+  public let usage: ProviderTokenUsage?
+
+  public init(text: String, tokens: Int?, usage: ProviderTokenUsage? = nil) {
     self.text = text
     self.tokens = tokens
+    self.usage = usage
   }
 }
 
@@ -21,10 +24,14 @@ public enum ResponsesRequestBuilder {
     instructions: String,
     user: String,
     credential: ProviderCredential,
-    selection: ModelSelection
+    selection: ModelSelection,
+    preferredReasoning: String? = nil,
+    maxTokens: Int? = nil
   ) throws -> URLRequest {
-    guard selection.provider == .chatGPT, selection.model.transport == .responses else {
-      throw Problem("Responses API requires a ChatGPT model selection.")
+    guard (selection.provider == .chatGPT || selection.provider == .openAI),
+      selection.model.transport == .responses
+    else {
+      throw Problem("Responses API requires a ChatGPT or OpenAI API model selection.")
     }
     guard TrustedEndpointPolicy.isTrustedOpenAIAPIURL(endpoint) else {
       throw CatalogError.untrustedEndpoint("Responses endpoint is untrusted.")
@@ -36,7 +43,7 @@ public enum ResponsesRequestBuilder {
     req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-    let body: [String: Any] = [
+    var body: [String: Any] = [
       "model": selection.modelID,
       "instructions": instructions,
       "input": [
@@ -48,6 +55,17 @@ public enum ResponsesRequestBuilder {
       "store": false,
       "stream": true,
     ]
+    // Keep the SIWC ChatGPT request body unchanged; OpenAI API keys may opt into API reasoning/output params.
+    if selection.provider == .openAI {
+      if let effort = selection.model.capabilities.supportedReasoningEffort(
+        preferred: preferredReasoning ?? "low")
+      {
+        body["reasoning"] = ["effort": effort]
+      }
+      if let maxTokens {
+        body["max_output_tokens"] = selection.model.capabilities.clampedTokenLimit(maxTokens)
+      }
+    }
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     return req
   }
@@ -63,9 +81,11 @@ public struct ResponsesSSEParser: Sendable {
   private var sawRefusal = false
   private var completed: ResponsesCompletion?
   private let secrets: [String]
+  private let provider: Provider
 
-  public init(secrets: [String] = []) {
+  public init(secrets: [String] = [], provider: Provider = .chatGPT) {
     self.secrets = secrets
+    self.provider = provider
   }
 
   public mutating func feed(line rawLine: String) throws -> ResponsesCompletion? {
@@ -161,9 +181,21 @@ public struct ResponsesSSEParser: Sendable {
       guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         throw Problem("Empty response.")
       }
-      let usage = responseObj["usage"] as? [String: Any]
-      let tokens = usage?["total_tokens"] as? Int
-      let result = ResponsesCompletion(text: text, tokens: tokens)
+      let usageObj = responseObj["usage"] as? [String: Any]
+      let inputTokens = OpenAICompatibleRequestBuilder.intValue(
+        usageObj?["input_tokens"] ?? usageObj?["prompt_tokens"])
+      let outputTokens = OpenAICompatibleRequestBuilder.intValue(
+        usageObj?["output_tokens"] ?? usageObj?["completion_tokens"])
+      let reportedTotal = OpenAICompatibleRequestBuilder.intValue(usageObj?["total_tokens"])
+      let usage: ProviderTokenUsage? = usageObj == nil
+        ? nil
+        : ProviderTokenUsage(
+          promptTokens: inputTokens,
+          completionTokens: outputTokens,
+          totalTokens: reportedTotal ?? ((inputTokens ?? 0) + (outputTokens ?? 0))
+        )
+      let tokens = reportedTotal ?? usage?.totalTokens
+      let result = ResponsesCompletion(text: text, tokens: tokens, usage: usage)
       completed = result
       return result
 
@@ -211,10 +243,10 @@ public struct ResponsesSSEParser: Sendable {
       || code == "quota_exceeded"
       || code == "rate_limit_exceeded"
     {
-      return CatalogError.quotaExhausted(.chatGPT, message)
+      return CatalogError.quotaExhausted(provider, message)
     }
     if code == "model_not_found" {
-      return CatalogError.unavailableModel("selected model", .chatGPT)
+      return CatalogError.unavailableModel("selected model", provider)
     }
     if let message, !message.isEmpty {
       return Problem(message)
@@ -230,6 +262,8 @@ public enum ResponsesClient {
     user: String,
     credential: ProviderCredential,
     selection: ModelSelection,
+    preferredReasoning: String? = nil,
+    maxTokens: Int? = nil,
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> ResponsesCompletion {
     let token = try credential.bearerToken()
@@ -237,7 +271,9 @@ public enum ResponsesClient {
       instructions: instructions,
       user: user,
       credential: credential,
-      selection: selection
+      selection: selection,
+      preferredReasoning: preferredReasoning,
+      maxTokens: maxTokens
     )
     let (http, lines) = try await transport.streamLines(for: request)
     guard http.statusCode == 200 else {
@@ -250,13 +286,13 @@ public enum ResponsesClient {
       throw ProviderHTTPErrorClassifier.error(
         statusCode: http.statusCode,
         data: errorBody,
-        provider: .chatGPT,
+        provider: selection.provider,
         modelID: selection.modelID,
         secrets: [token]
       )
     }
 
-    var parser = ResponsesSSEParser(secrets: [token])
+    var parser = ResponsesSSEParser(secrets: [token], provider: selection.provider)
     for try await line in lines {
       try Task.checkCancellation()
       if let completed = try parser.feed(line: line) {

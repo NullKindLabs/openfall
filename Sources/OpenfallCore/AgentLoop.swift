@@ -8,6 +8,7 @@ public struct ProviderBrain: VisualAgentBrain {
   public let sessionID: UUID
   private let credentialProvider: @Sendable () async throws -> ProviderCredential
   private let transport: any HTTPTransport
+  private let onUsage: (@Sendable (ProviderTokenUsage) -> Void)?
 
   public init(
     selection: ModelSelection,
@@ -18,12 +19,29 @@ public struct ProviderBrain: VisualAgentBrain {
     self.selection = selection
     self.sessionID = sessionID
     self.transport = transport
+    self.onUsage = nil
     self.credentialProvider = credentialProvider
   }
 
-  public func reply(system: String, user: String) async throws -> (String, tokens: Int) {
+  public init(
+    selection: ModelSelection,
+    sessionID: UUID = UUID(),
+    transport: any HTTPTransport = Planner.defaultTransport,
+    onUsage: (@Sendable (ProviderTokenUsage) -> Void)?,
+    credentialProvider: @escaping @Sendable () async throws -> ProviderCredential
+  ) {
+    self.selection = selection
+    self.sessionID = sessionID
+    self.transport = transport
+    self.onUsage = onUsage
+    self.credentialProvider = credentialProvider
+  }
+
+  var reportsOwnUsage: Bool { onUsage != nil }
+
+  public func replyWithUsage(system: String, user: String) async throws -> ProviderInferenceResult {
     let credential = try await credentialProvider()
-    return try await ProviderInference.complete(
+    let result = try await ProviderInference.completeWithUsage(
       system: system,
       user: user,
       credential: credential,
@@ -31,13 +49,20 @@ public struct ProviderBrain: VisualAgentBrain {
       sessionID: sessionID,
       transport: transport
     )
+    onUsage?(result.usage)
+    return result
   }
 
-  public func reply(
+  public func reply(system: String, user: String) async throws -> (String, tokens: Int) {
+    let result = try await replyWithUsage(system: system, user: user)
+    return (result.text, result.tokens)
+  }
+
+  public func replyWithUsage(
     system: String,
     user: String,
     visualFrame: AuthorizedVisualFrame
-  ) async throws -> (String, tokens: Int) {
+  ) async throws -> ProviderInferenceResult {
     try Task.checkCancellation()
     guard visualFrame.account == selection.account,
       visualFrame.provider == selection.provider,
@@ -49,7 +74,7 @@ public struct ProviderBrain: VisualAgentBrain {
     }
     let credential = try await credentialProvider()
     try Task.checkCancellation()
-    return try await ProviderInference.complete(
+    let (text, tokens) = try await ProviderInference.complete(
       system: system,
       user: user,
       visualFrame: visualFrame,
@@ -58,6 +83,20 @@ public struct ProviderBrain: VisualAgentBrain {
       sessionID: sessionID,
       transport: transport
     )
+    let result = ProviderInferenceResult(
+      text: text, usage: ProviderTokenUsage(totalTokens: tokens), provider: selection.provider)
+    onUsage?(result.usage)
+    return result
+  }
+
+  public func reply(
+    system: String,
+    user: String,
+    visualFrame: AuthorizedVisualFrame
+  ) async throws -> (String, tokens: Int) {
+    let result = try await replyWithUsage(
+      system: system, user: user, visualFrame: visualFrame)
+    return (result.text, result.tokens)
   }
 
   public func prepare() async {
@@ -297,6 +336,36 @@ public enum AgentPrompt {
     public let text: String
     public var outcome: Outcome
   }
+  /// A reversible step Windwake can verify before reverting: non-submit typed text, a scroll, a
+  /// checkbox toggle, or a supported window state change. Values stay on this Mac in memory.
+  public enum UndoEntry: Equatable, Sendable {
+    case text(kind: ScreenControl.Kind, label: String, previous: String, typed: String)
+    case scroll(direction: String)
+    case checkbox(
+      kind: ScreenControl.Kind, label: String, previous: ControlCheckboxState,
+      current: ControlCheckboxState)
+    case window(ControlWindowUndo)
+    public var summary: String {
+      switch self {
+      case .text(_, let label, _, _):
+        let name = label.isEmpty ? "the field" : "“\(ScreenState.clean(label, 60))”"
+        return "Undo typing in \(name)"
+      case .scroll(let direction):
+        return "Undo scrolling \(direction)"
+      case .checkbox(_, let label, _, _):
+        let name = label.isEmpty ? "the checkbox" : "“\(ScreenState.clean(label, 60))”"
+        return "Undo checkbox \(name)"
+      case .window(let change):
+        return change.summary
+      }
+    }
+  }
+  public enum UndoResult: Equatable, Sendable {
+    case undone(String)
+    case nothingToUndo
+    case busy(String)
+    case refused(String)
+  }
 
   public private(set) var state = State.idle {
     didSet { if state != oldValue { onChange?(state) } }
@@ -304,6 +373,8 @@ public enum AgentPrompt {
   public private(set) var log: [Entry] = []
   public private(set) var tokens = 0
   public private(set) var goal = ""
+  /// Apps allowed for this task, including ones approved while it runs. Used by file drops.
+  public private(set) var grantedApps: Set<String> = []
   public private(set) var activeTaskID = UUID()
   /// Non-nil while waiting strictly for explicit UI/sheet visual consent resolution (never plain typed text).
   public private(set) var pendingVisualConsentID: UUID?
@@ -312,14 +383,48 @@ public enum AgentPrompt {
   @ObservationIgnored public private(set) var actTime = 0.0
   /// One line for every wait, for the checks.
   @ObservationIgnored public private(set) var timings: [String] = []
+  /// True while the running task is paused. Pause is kept apart from `state` so existing UI
+  /// switches stay exhaustive; `state.isActive` remains true and Stop/Esc still end the task.
+  public private(set) var isPaused = false
+  public private(set) var pauseReason = ""
+  /// Live user instructions waiting for the next safe decision point.
+  public private(set) var pendingSteering: [String] = []
+  /// Recent reversible steps, newest last. Kept in memory only and never sent to the model.
+  public private(set) var undoStack: [UndoEntry] = []
 
   /// Which steps wait for the user. May change while a task runs.
   @ObservationIgnored public var approvals: () -> Approvals = { .all }
   /// Optional screen capture hook. When nil or in Accessibility mode, zero pixel capture runs.
   @ObservationIgnored public var captureHook: (any VisualCaptureHook)?
+  /// Optional privacy/profile/read-only gate evaluated before `AgentPolicy.decide` and before
+  /// reading a screen into a provider prompt.
+  @ObservationIgnored public var privacyEvaluator:
+    ((AgentStep, ScreenState, Set<String>) -> PrivacyStepVerdict)?
+  /// Gate for reversible undo mutations, evaluated live at the execution boundary.
+  @ObservationIgnored public var mutationEvaluator:
+    ((PrivacyActionContext, String) -> PrivacyStepVerdict)?
+  /// Optional opted-in local memory context. Bounded/redacted by the memory provider.
+  @ObservationIgnored public var memoryContext: ((_ goal: String, _ taskID: UUID) -> String?)?
+  /// Called just before a remote model request with the exact prompt text and visual flag.
+  @ObservationIgnored public var onOutgoingRequest:
+    ((_ system: String, _ user: String, _ hasVisualFrame: Bool) -> Void)?
+  /// Optional preflight gate evaluated before every provider request with estimated tokens.
+  /// Return a reason to refuse sending (egress, permission, or budget policy).
+  @ObservationIgnored public var requestEvaluator: ((_ estimatedTokens: Int) -> String?)?
+  /// Reports exact normalized usage once for each completed provider reply.
+  @ObservationIgnored public var onProviderUsage: ((_ usage: ProviderTokenUsage) -> Void)?
+  /// Called when pause, steering, undo or control state changes.
+  @ObservationIgnored public var onControlChange: (() -> Void)?
+  @ObservationIgnored private var gateWaiters: [CheckedContinuation<Void, Never>] = []
+  @ObservationIgnored private var undoNotes: [String] = []
 
   static let maxSteps = 30
   static let maxFailures = 4
+
+  private struct ProviderRequestRefused: LocalizedError, Sendable {
+    let reason: String
+    var errorDescription: String? { reason }
+  }
 
   /// Called on every change, also when no window is there to notice.
   @ObservationIgnored public var onChange: ((State) -> Void)?
@@ -331,6 +436,9 @@ public enum AgentPrompt {
   @ObservationIgnored private var visualConsent: (id: UUID, continuation: CheckedContinuation<Bool, Never>)?
 
   public init(world: any AgentWorld) { self.world = world }
+
+  public var canUndo: Bool { !undoStack.isEmpty }
+  public var nextUndoSummary: String? { undoStack.last?.summary }
 
   /// Starts a task. Apps in `granted` were named by the user, so acting there needs no first-use question.
   /// `sites` are the user's own pages that fit the goal; `opening` is where it clearly begins, so
@@ -345,10 +453,16 @@ public enum AgentPrompt {
     let taskID = UUID()
     activeTaskID = taskID
     self.goal = goal
+    grantedApps = Set(granted)
     log = []
     thinkTime = 0
     actTime = 0
     timings = []
+    isPaused = false
+    pauseReason = ""
+    pendingSteering = []
+    undoStack = []
+    undoNotes = []
     state = .thinking
     task = Task { [weak self] in
       await self?.run(goal: goal, granted: Set(granted), brain: brain, run: run, taskID: taskID, sites: sites, opening: opening)
@@ -364,8 +478,12 @@ public enum AgentPrompt {
     if let last = log.indices.last, log[last].outcome == .running {
       log[last].outcome = .failed("Stopped")
     }
+    isPaused = false
+    pauseReason = ""
+    pendingSteering = []
     state = .stopped(reason)
     release()
+    onControlChange?()
     if let hook = captureHook {
       Task { await hook.endTask(taskID: endingTaskID, reason: reason) }
     }
@@ -375,7 +493,14 @@ public enum AgentPrompt {
     stop()
     log = []
     goal = ""
+    grantedApps = []
+    isPaused = false
+    pauseReason = ""
+    pendingSteering = []
+    undoStack = []
+    undoNotes = []
     state = .idle
+    onControlChange?()
   }
 
   public func respond(_ approved: Bool) {
@@ -402,6 +527,255 @@ public enum AgentPrompt {
     return true
   }
 
+  /// Pauses before the next decision, observation or action. A request already in flight from
+  /// the provider is allowed to return, then held until `resume()` or `stop()`.
+  public var canPause: Bool {
+    guard !isPaused else { return false }
+    switch state {
+    case .thinking, .acting: return true
+    default: return false
+    }
+  }
+  public var canResume: Bool { isPaused && state.isActive }
+
+  @discardableResult
+  public func pause(_ reason: String = "Paused by the user.") -> Bool {
+    guard canPause else { return false }
+    isPaused = true
+    pauseReason = reason
+    onControlChange?()
+    onChange?(state)
+    return true
+  }
+
+  /// Continues a paused task from the same point. Stop/Esc keeps working while paused.
+  @discardableResult
+  public func resume() -> Bool {
+    guard canResume else { return false }
+    isPaused = false
+    pauseReason = ""
+    let waiting = gateWaiters
+    gateWaiters = []
+    for waiter in waiting { waiter.resume() }
+    onControlChange?()
+    onChange?(state)
+    return true
+  }
+
+  /// Adds a live instruction from the user. It is applied at the next safe decision point,
+  /// before the model or any planned step runs. It never approves a pending question.
+  @discardableResult
+  public func steer(_ instruction: String) -> Bool {
+    guard state.isActive else { return false }
+    let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    pendingSteering.append(String(trimmed.prefix(600)))
+    onControlChange?()
+    return true
+  }
+
+  /// Records a supported, verified window state change for user-initiated undo. Unsupported or
+  /// ambiguous changes are refused instead of claiming they can be undone.
+  @discardableResult
+  public func recordWindowUndo(_ change: ControlWindowUndo) -> Bool {
+    guard change.isUsable else { return false }
+    recordUndo(.window(change))
+    return true
+  }
+
+  /// Reverts the newest verified reversible step (typed text, scrolling, a checkbox toggle or a
+  /// supported window state change) after checking it is still the one Windwake acted on.
+  /// User-initiated only; arbitrary actions are never reported as undoable.
+  public func undoLast() async -> UndoResult {
+    guard let entry = undoStack.last else { return .nothingToUndo }
+    if state.isActive, !isPaused { return .busy("Pause the task first, then undo.") }
+    if case .window(let change) = entry {
+      guard change.isUsable else {
+        return .refused("That window change cannot be verified for undo.")
+      }
+      guard let windowWorld = world as? any AgentWindowUndoWorld else {
+        return .refused("Window changes cannot be undone here.")
+      }
+      if let mutationEvaluator {
+        let snapshot: ControlWindowSnapshot
+        switch change {
+        case .restoreMinimized(let window):
+          snapshot = window
+        case .restoreFrame(let window, _):
+          snapshot = window
+        case .switchBack(let from, _):
+          snapshot = from
+        }
+        let context = PrivacyActionContext(
+          app: snapshot.app, bundleID: snapshot.bundleID, windowTitle: snapshot.title,
+          isBrowser: PrivateBrowsingDetector.isBrowser(
+            appName: snapshot.app, bundleID: snapshot.bundleID))
+        if case .refuse(let reason) = mutationEvaluator(context, "undo") {
+          return .refused(reason)
+        }
+      }
+      do {
+        let message = try await windowWorld.restoreWindowChange(change)
+        undoStack.removeLast()
+        finishUndo(message)
+        return .undone(message)
+      } catch {
+        return .refused(error.localizedDescription)
+      }
+    }
+    do {
+      let screen = try await world.observe()
+      guard !AgentPolicy.isBlocked(app: screen.app) else {
+        return .refused("\(screen.app) is off limits to the agent.")
+      }
+      if let mutationEvaluator,
+        case .refuse(let reason) = mutationEvaluator(PrivacyActionContext(screen: screen), "undo")
+      {
+        return .refused(reason)
+      }
+      switch entry {
+      case .text(let kind, let label, let previous, let typed):
+        let matches = screen.controls.filter {
+          $0.acceptsText && !$0.isSecure && $0.kind == kind && $0.label == label
+        }
+        guard matches.count == 1, let control = matches.first else {
+          return .refused("The field for that undo is no longer on screen.")
+        }
+        guard control.value == typed else {
+          return .refused("The text in that field changed since Windwake typed it.")
+        }
+        do {
+          try await world.perform(
+            .type(id: control.id, text: previous, submit: false), on: screen)
+        } catch {
+          return .refused(error.localizedDescription)
+        }
+        undoStack.removeLast()
+        let message =
+          "Restored \(label.isEmpty ? "the field" : "“\(ScreenState.clean(label, 60))”") to its previous text."
+        finishUndo(message)
+        return .undone(message)
+      case .scroll(let direction):
+        let opposite = direction == "up" ? "down" : "up"
+        do {
+          try await world.perform(.scroll(opposite), on: screen)
+        } catch {
+          return .refused(error.localizedDescription)
+        }
+        undoStack.removeLast()
+        let message = "Scrolled \(opposite) to undo."
+        finishUndo(message)
+        return .undone(message)
+      case .checkbox(let kind, let label, let previous, let current):
+        let matches = screen.controls.filter {
+          $0.kind == .checkbox && !$0.isSecure && $0.kind == kind && $0.label == label
+        }
+        guard matches.count == 1, let control = matches.first,
+          let value = ControlCheckboxState.parse(control.value), value == current
+        else {
+          return .refused("The checkbox changed since Windwake toggled it.")
+        }
+        do {
+          try await world.perform(.click(control.id), on: screen)
+        } catch {
+          return .refused(error.localizedDescription)
+        }
+        do {
+          let verified = try await world.observe()
+          guard !AgentPolicy.isBlocked(app: verified.app) else {
+            return .refused("\(verified.app) is off limits to the agent.")
+          }
+          let after = verified.controls.filter {
+            $0.kind == .checkbox && !$0.isSecure && $0.label == label
+          }
+          guard after.count == 1, let restored = after.first,
+            let restoredValue = ControlCheckboxState.parse(restored.value),
+            restoredValue == previous
+          else {
+            return .refused("Windwake could not verify the checkbox changed back.")
+          }
+        } catch {
+          return .refused(error.localizedDescription)
+        }
+        undoStack.removeLast()
+        let name = label.isEmpty ? "the checkbox" : "“\(ScreenState.clean(label, 60))”"
+        let message = "Restored \(name) to \(previous.label)."
+        finishUndo(message)
+        return .undone(message)
+      case .window:
+        return .refused("That window change cannot be undone here.")
+      }
+    } catch {
+      return .refused(error.localizedDescription)
+    }
+  }
+
+  private func finishUndo(_ message: String) {
+    undoNotes.append("USER UNDO: " + message)
+    log.append(Entry(id: log.count, text: "Undo: " + message, outcome: .done))
+    onControlChange?()
+  }
+
+  /// Applies queued steering and undo notes at a safe boundary. Returns true when new steering
+  /// was applied, so any planned batch step is dropped and the model decides again.
+  private func applyControlNotes(
+    goal: inout String, userWords: inout String, history: inout [String]
+  ) -> Bool {
+    var steered = false
+    if !pendingSteering.isEmpty {
+      let instructions = pendingSteering
+      pendingSteering = []
+      for instruction in instructions {
+        let clean = ScreenState.clean(instruction, 600)
+        guard !clean.isEmpty else { continue }
+        goal += "\nLive user instruction: " + clean
+        userWords += "\n" + clean
+        history.append("USER STEERED: " + clean)
+      }
+      steered = true
+    }
+    if !undoNotes.isEmpty {
+      history.append(contentsOf: undoNotes)
+      undoNotes = []
+    }
+    if steered { onControlChange?() }
+    return steered
+  }
+
+  private func recordUndo(_ entry: UndoEntry) {
+    undoStack.append(entry)
+    if undoStack.count > 16 { undoStack.removeFirst(undoStack.count - 16) }
+    onControlChange?()
+  }
+
+  /// Waits while the user holds the task paused. `resume()`, `stop()` and cancellation release it.
+  private func waitIfPaused(_ run: Int) async {
+    while isPaused, isCurrent(run) {
+      await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        gateWaiters.append(continuation)
+      }
+    }
+  }
+
+  /// Reads the screen, retrying a transient Accessibility read failure a couple of times.
+  private func observeScreen(run: Int) async throws -> ScreenState {
+    var remaining = 2
+    while true {
+      do {
+        let screen = try await world.observe()
+        try Task.checkCancellation()
+        return screen
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        guard remaining > 0, isCurrent(run) else { throw error }
+        remaining -= 1
+        try? await Task.sleep(for: .milliseconds(300))
+        guard isCurrent(run) else { throw CancellationError() }
+      }
+    }
+  }
+
   private func release() {
     confirmation?.resume(returning: false)
     confirmation = nil
@@ -412,6 +786,9 @@ public enum AgentPrompt {
       pendingVisualConsentID = nil
       waiting.continuation.resume(returning: false)
     }
+    let gates = gateWaiters
+    gateWaiters = []
+    for waiter in gates { waiter.resume() }
   }
 
   private func isCurrent(_ run: Int) -> Bool { run == runID && !Task.isCancelled }
@@ -479,37 +856,74 @@ public enum AgentPrompt {
       var began = clock.now
       if let opening {
         state = .acting
-        log.append(Entry(id: 0, text: "Open \(ScreenState.clean(opening.title, 60))", outcome: .running))
         let nowhere = ScreenState(app: "Desktop", window: "", lines: [])
-        do {
-          try await world.perform(.url(opening.url), on: nowhere)
-          guard isCurrent(run) else { return }
-          log[0].outcome = .done
-          let called = SiteBook.subject(of: goal)?.text ?? opening.title
-          history.append(
-            "Opened \"\(ScreenState.clean(called, 80))\". It is the page in SCREEN now, whatever name it shows there (speech may be misheard). This part is done: go on with the rest of GOAL on this page.")
-        } catch is CancellationError { return } catch {
-          guard isCurrent(run) else { return }
-          log[0].outcome = .failed(error.localizedDescription)
-          history.append("FAILED: opening \(opening.address)")
+        let openingTitle = ScreenState.clean(opening.title, 60)
+        var openingAllowed = true
+        if let privacyEvaluator,
+          case .refuse(let reason) = privacyEvaluator(.url(opening.url), nowhere, granted)
+        {
+          openingAllowed = false
+          log.append(Entry(id: 0, text: "Open \(openingTitle)", outcome: .declined))
+          history.append("Refused by privacy policy: opening \(openingTitle). \(reason)")
+        } else {
+          log.append(Entry(id: 0, text: "Open \(openingTitle)", outcome: .running))
+        }
+        if openingAllowed {
+          do {
+            try await world.perform(.url(opening.url), on: nowhere)
+            guard isCurrent(run) else { return }
+            log[0].outcome = .done
+            let called = SiteBook.subject(of: goal)?.text ?? opening.title
+            history.append(
+              "Opened \"\(ScreenState.clean(called, 80))\". It is the page in SCREEN now, whatever name it shows there (speech may be misheard). This part is done: go on with the rest of GOAL on this page.")
+          } catch is CancellationError { return } catch {
+            guard isCurrent(run) else { return }
+            log[0].outcome = .failed(error.localizedDescription)
+            history.append("FAILED: opening \(opening.address)")
+          }
         }
       }
-      var screen = try await world.observe()
+      await waitIfPaused(run)
+      guard isCurrent(run) else { return }
+      var screen = try await observeScreen(run: run)
       var screenText = screen.rendered
       guard isCurrent(run) else { return }
-      if opening != nil, log[0].outcome == .done, screen.isBrowser { granted.insert(screen.app) }
+      if opening != nil, log[0].outcome == .done, screen.isBrowser {
+        granted.insert(screen.app)
+        grantedApps = granted
+      }
       actTime += seconds(since: began)
       for _ in 0..<Self.maxSteps {
         guard isCurrent(run) else { return }
+        await waitIfPaused(run)
+        guard isCurrent(run) else { return }
+        // Live instructions apply before any decision, and drop a stale planned batch.
+        if applyControlNotes(goal: &goal, userWords: &userWords, history: &history) {
+          planned = []
+        }
 
-        // Nothing from an app the user has not allowed reaches the model, only its name.
-        let isShown = granted.contains(screen.app) && !AgentPolicy.isBlocked(app: screen.app)
+        // Nothing from an app the user has not allowed, or that privacy policy excludes from
+        // reading, reaches the model; only its name.
+        var privacyBlocksReading = false
+        if granted.contains(screen.app), !AgentPolicy.isBlocked(app: screen.app),
+          let privacyEvaluator,
+          case .refuse = privacyEvaluator(.wait, screen, granted)
+        {
+          privacyBlocksReading = true
+        }
+        let isShown =
+          granted.contains(screen.app) && !AgentPolicy.isBlocked(app: screen.app)
+          && !privacyBlocksReading
+        let hiddenText =
+          privacyBlocksReading
+          ? "(hidden: privacy policy excludes this app or window from reading)"
+          : "(hidden: this app is not part of the task; open the app you need)"
         let visible =
           isShown
           ? screen
           : ScreenState(
             app: screen.app, window: "", isBrowser: screen.isBrowser,
-            lines: [.text("(hidden: this app is not part of the task; open the app you need)")])
+            lines: [.text(hiddenText)], bundleID: screen.bundleID, url: screen.url)
         let text = isShown ? screenText : visible.rendered
 
         let step: AgentStep
@@ -597,9 +1011,23 @@ public enum AgentPrompt {
             if let visualNote, !visualNote.isEmpty {
               turnHistory.append("Observation note: \(visualNote)")
             }
+            var promptNotes = notes
+            if let memory = memoryContext?(goal, taskID) {
+              promptNotes.insert(memory, at: 0)
+            }
             let promptUser = AgentPrompt.user(
-              goal: goal, history: turnHistory, notes: notes, screen: visible, text: text, sites: sites)
-            let (raw, used): (String, Int)
+              goal: goal, history: turnHistory, notes: promptNotes, screen: visible, text: text,
+              sites: sites)
+            if let requestEvaluator {
+              let estimate = max(1, (AgentPrompt.system.count + promptUser.count) / 4)
+              if let refusal = requestEvaluator(estimate) {
+                throw ProviderRequestRefused(reason: refusal)
+              }
+            }
+            let raw: String
+            let used: Int
+            var reportedUsage: ProviderTokenUsage?
+            let providerBrain = brain as? ProviderBrain
             if let candidateFrame = authorizedFrame,
               let visualBrain = brain as? any VisualAgentBrain
             {
@@ -613,29 +1041,73 @@ public enum AgentPrompt {
                 ) ?? true)
               guard isCurrent(run) else { return }
               if stillAllowed {
-                (raw, used) = try await visualBrain.reply(
-                  system: AgentPrompt.system,
-                  user: promptUser,
-                  visualFrame: candidateFrame
-                )
+                onOutgoingRequest?(AgentPrompt.system, promptUser, true)
+                if let providerBrain {
+                  let result = try await providerBrain.replyWithUsage(
+                    system: AgentPrompt.system,
+                    user: promptUser,
+                    visualFrame: candidateFrame
+                  )
+                  raw = result.text
+                  used = result.tokens
+                  reportedUsage = result.usage
+                } else {
+                  let result = try await visualBrain.reply(
+                    system: AgentPrompt.system,
+                    user: promptUser,
+                    visualFrame: candidateFrame
+                  )
+                  raw = result.0
+                  used = result.1
+                }
               } else {
                 var fallbackHistory = history
                 fallbackHistory.append("Observation note: Visual upload cancelled or revoked before sending; continuing with Accessibility only.")
                 let fallbackUser = AgentPrompt.user(
-                  goal: goal, history: fallbackHistory, notes: notes, screen: visible, text: text, sites: sites)
-                (raw, used) = try await brain.reply(
-                  system: AgentPrompt.system,
-                  user: fallbackUser
-                )
+                  goal: goal, history: fallbackHistory, notes: promptNotes, screen: visible,
+                  text: text, sites: sites)
+                onOutgoingRequest?(AgentPrompt.system, fallbackUser, false)
+                if let providerBrain {
+                  let result = try await providerBrain.replyWithUsage(
+                    system: AgentPrompt.system,
+                    user: fallbackUser
+                  )
+                  raw = result.text
+                  used = result.tokens
+                  reportedUsage = result.usage
+                } else {
+                  let result = try await brain.reply(
+                    system: AgentPrompt.system,
+                    user: fallbackUser
+                  )
+                  raw = result.0
+                  used = result.1
+                }
               }
             } else {
-              (raw, used) = try await brain.reply(
-                system: AgentPrompt.system,
-                user: promptUser
-              )
+              onOutgoingRequest?(AgentPrompt.system, promptUser, false)
+              if let providerBrain {
+                let result = try await providerBrain.replyWithUsage(
+                  system: AgentPrompt.system,
+                  user: promptUser
+                )
+                raw = result.text
+                used = result.tokens
+                reportedUsage = result.usage
+              } else {
+                let result = try await brain.reply(
+                  system: AgentPrompt.system,
+                  user: promptUser
+                )
+                raw = result.0
+                used = result.1
+              }
             }
             guard isCurrent(run) else { return }
             tokens += used
+            if providerBrain?.reportsOwnUsage != true {
+              onProviderUsage?(reportedUsage ?? ProviderTokenUsage(totalTokens: used))
+            }
             let parsed = try AgentPrompt.parseAll(raw)
             if let note = parsed.note { notes.append("NOTE: " + note) }
             var candidate = parsed.steps[0]
@@ -656,8 +1128,20 @@ public enum AgentPrompt {
           }
         }
 
+        await waitIfPaused(run)
+        guard isCurrent(run) else { return }
+        if applyControlNotes(goal: &goal, userWords: &userWords, history: &history) {
+          planned = []
+          state = .thinking
+          continue
+        }
+
         if case .answer(let text) = step {
+          isPaused = false
+          pauseReason = ""
+          pendingSteering = []
           state = .finished(text)
+          onControlChange?()
           return
         }
         if case .ask(let text) = step {
@@ -689,6 +1173,18 @@ public enum AgentPrompt {
         let lastTyped = typed
         if step != .wait { typed = nil }
         let approvals = approvals()
+        if let privacyEvaluator {
+          switch privacyEvaluator(judged.0, screen, granted) {
+          case .allow:
+            break
+          case .refuse(let reason):
+            failures += 1
+            guard failures < Self.maxFailures else { throw Problem(reason) }
+            history.append("Refused by privacy policy: \(summary). \(reason)")
+            planned = []
+            continue
+          }
+        }
         switch AgentPolicy.decide(
           judged.0, on: judged.1, goal: userWords, granted: granted, known: sites,
           approvals: approvals)
@@ -730,6 +1226,31 @@ public enum AgentPrompt {
             continue
           }
           granted.insert(app)
+          grantedApps = granted
+        }
+
+        if isPaused { state = .thinking }
+        await waitIfPaused(run)
+        guard isCurrent(run) else { return }
+        if applyControlNotes(goal: &goal, userWords: &userWords, history: &history) {
+          history.append("Held back, because you steered: \(summary)")
+          planned = []
+          state = .thinking
+          continue
+        }
+        // The user may have enabled read-only mode, blocked the app/site, or changed profile
+        // while an approval or pause was open. Re-check live before the mutation boundary.
+        if let privacyEvaluator {
+          switch privacyEvaluator(judged.0, screen, granted) {
+          case .allow:
+            break
+          case .refuse(let reason):
+            failures += 1
+            guard failures < Self.maxFailures else { throw Problem(reason) }
+            history.append("Refused by privacy policy after approval: \(summary). \(reason)")
+            planned = []
+            continue
+          }
         }
 
         state = .acting
@@ -743,13 +1264,19 @@ public enum AgentPrompt {
         guard isCurrent(run) else { return }
 
         let acted = seconds(since: began)
-        let next = try await world.observe()
+        await waitIfPaused(run)
+        guard isCurrent(run) else { return }
+        let next = try await observeScreen(run: run)
         timings.append(String(format: "act %.1f look %.1f", acted, seconds(since: began) - acted))
         actTime += seconds(since: began)
         guard isCurrent(run) else { return }
         // Searching and browsing were approved as steps, so the browser they land in may be read.
         switch step {
-        case .search, .url: if problem == nil, next.isBrowser { granted.insert(next.app) }
+        case .search, .url:
+          if problem == nil, next.isBrowser {
+            granted.insert(next.app)
+            grantedApps = granted
+          }
         default: break
         }
         let nextText = next.rendered
@@ -761,6 +1288,28 @@ public enum AgentPrompt {
           guard failures < Self.maxFailures else { throw Problem(problem) }
         } else {
           if changed { failures = 0 }
+          switch step {
+          case .type(let id, let text, false):
+            if let control = screen.control(id), control.acceptsText, !control.isSecure,
+              !text.isEmpty, control.value.count <= 500
+            {
+              recordUndo(
+                .text(kind: control.kind, label: control.label, previous: control.value, typed: text))
+            }
+          case .scroll(let direction):
+            recordUndo(.scroll(direction: direction))
+          case .click(let id):
+            if let control = screen.control(id),
+              let change = ControlUndoRules.checkboxChange(before: control, after: next)
+            {
+              recordUndo(
+                .checkbox(
+                  kind: control.kind, label: control.label, previous: change.previous,
+                  current: change.current))
+            }
+          default:
+            break
+          }
           if case .type(let id, let text, false) = step {
             typed = (.type(id: id, text: text, submit: true), visible)
           }
@@ -782,7 +1331,11 @@ public enum AgentPrompt {
       throw Problem("Stopped after \(Self.maxSteps) steps without finishing.")
     } catch {
       guard isCurrent(run) else { return }
+      isPaused = false
+      pauseReason = ""
+      pendingSteering = []
       state = .stopped(error.localizedDescription)
+      onControlChange?()
     }
   }
 }

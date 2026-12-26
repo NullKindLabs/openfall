@@ -306,6 +306,10 @@ public enum VisualUploadDenial: LocalizedError, Equatable, Sendable {
   case unsupportedMIMEType(String)
   case invalidDimensions(width: Int, height: Int, maxDimension: Int)
   case staleOrExpiredFrame
+  case privateBrowsingExcluded(String)
+  case sensitiveContentDetected(String)
+  case redactionRequired(String)
+  case egressBlocked(String)
 
   public var errorDescription: String? {
     switch self {
@@ -333,6 +337,14 @@ public enum VisualUploadDenial: LocalizedError, Equatable, Sendable {
       "Captured image dimensions (\(width)×\(height)) are invalid or exceed \(maxDimension)px."
     case .staleOrExpiredFrame:
       "Captured frame is too old and was discarded instead of uploaded."
+    case .privateBrowsingExcluded(let target):
+      "\(target) appears to be a private browsing window, which is excluded from capture and upload."
+    case .sensitiveContentDetected(let reason):
+      reason
+    case .redactionRequired(let reason):
+      reason
+    case .egressBlocked(let reason):
+      reason
     }
   }
 }
@@ -355,12 +367,14 @@ public struct AuthorizedVisualFrame: Sendable, CustomStringConvertible, CustomDe
   public let modelID: String
   public let taskID: UUID?
   public let authorizedAt: Date
+  public let redaction: ScreenshotRedactionAttestation?
   let imageData: Data
 
   init(
     frame: CapturedFrame,
     selection: ModelSelection,
-    authorizedAt: Date
+    authorizedAt: Date,
+    redaction: ScreenshotRedactionAttestation? = nil
   ) {
     self.frameID = frame.id
     self.source = frame.source
@@ -377,7 +391,12 @@ public struct AuthorizedVisualFrame: Sendable, CustomStringConvertible, CustomDe
     self.modelID = selection.modelID
     self.taskID = frame.taskID
     self.authorizedAt = authorizedAt
+    self.redaction = redaction
     self.imageData = frame.imageData
+  }
+
+  public var redactionApplied: Bool {
+    redaction?.applied == true
   }
 
   public var dataURL: String {
@@ -385,7 +404,10 @@ public struct AuthorizedVisualFrame: Sendable, CustomStringConvertible, CustomDe
   }
 
   public var description: String {
-    "AuthorizedVisualFrame(id: \(frameID.uuidString), target: \(targetAppName), \(width)x\(height), \(mimeType), \(byteCount)B, sha256: \(sha256Hex.prefix(12)), <image-redacted>)"
+    let redactionText = redaction?.applied == true
+      ? (redaction?.wholeFrameRedacted == true ? ", redacted: whole-frame" : ", redacted: \(redaction?.regionCount ?? 0) region(s)")
+      : ""
+    return "AuthorizedVisualFrame(id: \(frameID.uuidString), target: \(targetAppName), \(width)x\(height), \(mimeType), \(byteCount)B, sha256: \(sha256Hex.prefix(12))\(redactionText), <image-redacted>)"
   }
 
   public var debugDescription: String { description }
@@ -406,10 +428,23 @@ public enum VisualUploadGate {
     consentStore: VisualConsentStore,
     activeTaskID: UUID?,
     allowedTargetApps: Set<String>,
-    now: Date = Date()
+    now: Date = Date(),
+    privacyPolicy: PrivacyPolicy? = nil,
+    targetWindowTitle: String? = nil,
+    observedText: String? = nil,
+    redaction: ScreenshotRedactionAttestation? = nil,
+    egressMode: ProviderEgressMode? = nil
   ) -> Result<AuthorizedVisualFrame, VisualUploadDenial> {
     guard policy.mode.usesScreenCapture else {
       return .failure(.accessibilityMode)
+    }
+    if let egressMode, egressMode == .localOnly,
+      !ProviderEndpointResolver.isLocalSelection(selection)
+    {
+      return .failure(
+        .egressBlocked(
+          "Local-only mode blocks visual upload to \(selection.provider.shortName). Use a loopback local vision model."
+        ))
     }
 
     let normalizedMIME = frame.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -469,6 +504,35 @@ public enum VisualUploadGate {
 
     guard !frame.imageData.isEmpty, frame.imageData.count <= policy.maxImageBytes else {
       return .failure(.payloadTooLarge(bytes: frame.imageData.count, limit: policy.maxImageBytes))
+    }
+
+    // Privacy-center gate: private browsing exclusions, sensitive content pause, and mandatory
+    // screenshot-redaction attestation all fail closed before any provider upload. Existing
+    // callers/tests that omit `privacyPolicy` keep the original consent-only contract.
+    if let privacyPolicy {
+      if privacyPolicy.excludePrivateBrowsing,
+        PrivateBrowsingDetector.isPrivateBrowsingWindow(
+          appName: frame.targetAppName,
+          bundleID: frame.targetBundleID,
+          windowTitle: targetWindowTitle)
+      {
+        return .failure(.privateBrowsingExcluded(frame.targetAppName))
+      }
+      if privacyPolicy.capture.pauseOnSensitiveContent,
+        let observedText,
+        SensitiveContentDetector.containsSensitiveContent(observedText)
+      {
+        return .failure(
+          .sensitiveContentDetected(
+            "Sensitive content was detected in the observed screen; image upload refused."))
+      }
+      if privacyPolicy.capture.requireRedactionAttestation {
+        guard let redaction, redaction.applied else {
+          return .failure(
+            .redactionRequired(
+              "Captured frame has no redaction attestation. Review privacy settings and capture again."))
+        }
+      }
     }
 
     // Compatible vision model gate: fail closed for text-only or unverified custom models.
@@ -547,7 +611,9 @@ public enum VisualUploadGate {
       }
     }
 
-    return .success(AuthorizedVisualFrame(frame: frame, selection: selection, authorizedAt: now))
+    return .success(
+      AuthorizedVisualFrame(
+        frame: frame, selection: selection, authorizedAt: now, redaction: redaction))
   }
 }
 

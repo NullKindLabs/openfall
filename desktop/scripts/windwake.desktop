@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Windwake
+Comment=Say it, and your computer does it
+Exec=windwake
+Icon=windwake
+Terminal=false
+Categories=Utility;Accessibility;
+StartupWMClass=Windwake
+X-GNOME-UsesNotifications=true
