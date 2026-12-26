@@ -1855,7 +1855,7 @@ struct VisualConsentSessionTests {
 
     for token in [
       "var activeSessionID: UUID? { loop.activeSessionID }",
-      "let sessionID = loop.beginSession()",
+      "let sessionID = (fromBar ? loop.activeSessionID : nil) ?? loop.beginSession()",
       "capture.beginVisualSession(id: sessionID)",
       "capture.endVisualSession(id: sessionID)",
       "loop.endSession(id: sessionID, reason: reason)",
@@ -1921,7 +1921,7 @@ struct VisualConsentSessionTests {
       "endVisualSession?(\"Session closed.\")",
       "task?.clear()",
       "endVisualSession?(\"Overlay dismissed.\")",
-      "endVisualSession?(\"Task finished.\")",
+      "if !isOpen { endVisualSession?(\"Task finished.\")",
       "endVisualSession?(safe)",
       "pendingConsentSummary",
       "hand.raised",
