@@ -20,6 +20,7 @@ enum KeyStore {
     let date = Date()
     var outcome: Outcome
     var result: String
+    var origin: TaskOrigin = .unknown
   }
 
   let agent = AgentController()
@@ -29,9 +30,21 @@ enum KeyStore {
   let visited = BrowserHistory()
   let providers = ProviderController()
   private(set) var activity: [Activity] = []
+  /// Origin of the active or most recently started agent task, preserved after `AgentController` clears selection.
+  private(set) var lastRunOrigin: TaskOrigin = .unknown
   var settingsPage = SettingsPage.general
   @ObservationIgnored private var hasStarted = false
   @ObservationIgnored private var openSettingsHandler: (id: UUID, action: @MainActor () -> Void)?
+
+  var microphoneStatus: MicrophonePermissionState { .from(microphone) }
+
+  var speechStatusSummary: SpeechStatusSummary {
+    SpeechStatusSummary.from(
+      readiness: .from(speech.readiness, selectedModelName: speech.selectedModel?.displayName),
+      isRefreshing: speech.isRefreshing,
+      micStatus: microphoneStatus
+    )
+  }
 
   /// What still keeps Windwake from working, the most important first.
   enum Missing: Identifiable {
@@ -140,7 +153,10 @@ enum KeyStore {
     providers.start()
     capture.currentSelection = { [weak self] in self?.providers.activeSelection }
     capture.onConsentSheetRequested = { AppDelegate.show() }
-    Task { await speech.refresh() }
+    Task {
+      await speech.refresh()
+      bar.syncVoiceReadiness()
+    }
 
     AppDelegate.toggleBar = { [bar] in bar.toggle() }
     AppDelegate.keepWindow()
@@ -160,7 +176,9 @@ enum KeyStore {
     bar.isAgentActive = { [agent] in agent.loop.state.isActive }
     bar.answerAgent = { [agent] in agent.loop.answer($0) }
     bar.stopAgent = { [agent] in agent.loop.stop("Stopped by voice.") }
-    bar.onInstant = { [weak self] in self?.record($0, .done, $1) }
+    bar.onInstant = { [weak self] in self?.record($0, .done, $1, origin: .localCommand) }
+    bar.agentOrigin = { [weak self] in self?.lastRunOrigin ?? .unknown }
+    bar.microphonePermissionOverride = { [weak self] in self?.microphoneStatus ?? .notDetermined }
     bar.aiSummary = { [weak self] in
       guard let self else { return "AI · Remote text" }
       return self.providers.hasActiveCredential
@@ -168,17 +186,19 @@ enum KeyStore {
         : "Local only · No AI provider"
     }
     bar.speechSummary = { [weak self] in
-      guard let speech = self?.speech else { return "Speech · Not set up" }
-      if let selected = speech.selectedModel {
-        return "Speech · \(selected.displayName)"
-      }
-      return speech.isReady ? "Speech · On-device" : "Speech · Not set up"
+      self?.speechStatusSummary.footerLabel ?? "Speech · Checking…"
     }
     bar.openAISettings = { [weak self] in
       self?.openSettings(page: .ai)
     }
     bar.openSpeechSettings = { [weak self] in
       self?.openSettings(page: .voice)
+    }
+    bar.openAccessibilitySettings = { [weak self] in
+      self?.allowControl()
+    }
+    bar.openMicrophoneSettings = { [weak self] in
+      self?.allowMicrophone()
     }
     bar.openVisualConsent = { [weak self] in
       guard let self, self.capture.pendingPreviewFrame != nil else { return }
@@ -200,18 +220,22 @@ enum KeyStore {
       guard let selection = providers.selectionSnapshot() else {
         return providers.startBlockerMessage() ?? "Configure an AI provider and model in Settings → AI."
       }
+      let origin = TaskOrigin.remoteProvider(selection.provider.shortName)
       let problem = agent.start(
         goal: request, target: front ?? "Finder", selection: selection,
         credentialProvider: providers.credentialProvider(for: selection), fromBar: true,
         usesTarget: front != nil && BarRoute.meansFrontApp(request), sites: visited.book)
-      if problem == nil { record(request, .running, "") }
+      if problem == nil {
+        lastRunOrigin = origin
+        record(request, .running, "", origin: origin)
+      }
       return problem
     }
     bar.activate()
   }
 
-  func record(_ request: String, _ outcome: Activity.Outcome, _ result: String) {
-    activity.insert(Activity(request: request, outcome: outcome, result: result), at: 0)
+  func record(_ request: String, _ outcome: Activity.Outcome, _ result: String, origin: TaskOrigin = .unknown) {
+    activity.insert(Activity(request: request, outcome: outcome, result: result, origin: origin), at: 0)
     if activity.count > 50 { activity.removeLast() }
   }
   func runAgain(_ request: String) {
@@ -232,9 +256,12 @@ enum KeyStore {
     case .finished(let text):
       activity[index].outcome = .done
       activity[index].result = text
+      if activity[index].origin == .unknown { activity[index].origin = lastRunOrigin }
     case .stopped(let reason):
+      let safe = FailureDiagnostics.sanitize(reason, maxLength: 260)
       activity[index].outcome = .stopped
-      activity[index].result = reason
+      activity[index].result = safe
+      if activity[index].origin == .unknown { activity[index].origin = lastRunOrigin }
     default: break
     }
   }
@@ -269,7 +296,10 @@ enum KeyStore {
     let control = AXIsProcessTrusted()
     if control != canControl { canControl = control }
     let status = AVCaptureDevice.authorizationStatus(for: .audio)
-    if status != microphone { microphone = status }
+    if status != microphone {
+      microphone = status
+      bar.syncVoiceReadiness()
+    }
     capture.checkPermission()
   }
   func allowControl() {

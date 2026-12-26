@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Carbon.HIToolbox
 import OpenfallCore
 import SwiftUI
@@ -42,11 +43,32 @@ import SwiftUI
   @ObservationIgnored var onOpen: (() -> Void)?
   /// Optional integration hooks for Workstreams 3 & 5 (wired by `AppModel`).
   @ObservationIgnored var aiSummary: () -> String = { "AI · Remote text" }
-  @ObservationIgnored var speechSummary: () -> String = { "Speech · On-device" }
+  /// Optional override for the footer speech label; defaults to `speechStatusSummary.footerLabel`.
+  @ObservationIgnored var speechSummary: (() -> String)?
+  /// Supplies app-level microphone permission state (kept in sync with `AppModel.checkPermissions()`).
+  @ObservationIgnored var microphonePermissionOverride: (() -> MicrophonePermissionState)?
+  #if DEBUG
+    /// Test-only readiness/capture hooks used by `BarSmoke` and `HomeSmoke`.
+    @ObservationIgnored var speechReadinessOverride: (() -> SpeechReadinessSnapshot)?
+    @ObservationIgnored var isSpeechRefreshingOverride: (() -> Bool)?
+    @ObservationIgnored var micIsCapturingOverride: (() -> Bool)?
+    @ObservationIgnored var micIsStartingOverride: (() -> Bool)?
+  #endif
+  /// Origin of the current or most recent agent run (captured before `AgentController` clears selection).
+  @ObservationIgnored var agentOrigin: () -> TaskOrigin = { .unknown }
   @ObservationIgnored var openAISettings: (() -> Void)?
   @ObservationIgnored var openSpeechSettings: (() -> Void)?
+  @ObservationIgnored var openAccessibilitySettings: (() -> Void)?
+  @ObservationIgnored var openMicrophoneSettings: (() -> Void)?
   @ObservationIgnored var openVisualConsent: (() -> Void)?
   @ObservationIgnored var onRetry: ((String) -> Void)?
+  /// Origin of the most recent local instant command completed directly in the bar.
+  private(set) var lastLocalOutcomeOrigin: TaskOrigin = .localCommand
+  /// True after the user explicitly tried voice while local speech or microphone access was unavailable.
+  private(set) var voiceUnavailableNotice = false
+  @ObservationIgnored private var lastUnavailableMessage = ""
+  /// True when `message` is a provider start blocker that should offer Settings → AI.
+  private(set) var messageNeedsAISettings = false
   /// Opens an app or address at once. Replaced in checks.
   @ObservationIgnored var perform: (BarRoute, NSRunningApplication?) async throws -> Void = QuickBar.run
 
@@ -59,12 +81,99 @@ import SwiftUI
   /// The last request that opened something by voice. "And …" right after it belongs to it.
   @ObservationIgnored private var opened: (request: String, at: ContinuousClock.Instant)?
   /// Waiting for a spoken answer to the agent's question.
-  var isAnswering: Bool { hasQuestion && (isOpen ? isListening : wasSpoken && listensForName) }
+  var isAnswering: Bool {
+    hasQuestion && isVoiceReady
+      && (isOpen ? isActivelyListening : wasSpoken && listensForName && isEffectivelyCapturing)
+  }
   private var hasQuestion = false
   @ObservationIgnored var answerAgent: ((String) -> Void)?
   @ObservationIgnored private var wasSpoken = false
   /// Opened by the wake phrase: that phrase is the start of the request and must be kept.
   @ObservationIgnored private var wasSummoned = false
+
+  var currentSpeechReadiness: SpeechReadinessSnapshot {
+    #if DEBUG
+      if let speechReadinessOverride { return speechReadinessOverride() }
+    #endif
+    return mic.speechReadinessSnapshot
+  }
+
+  var currentMicPermission: MicrophonePermissionState {
+    if let microphonePermissionOverride { return microphonePermissionOverride() }
+    if isCheck { return .authorized }
+    return .from(AVCaptureDevice.authorizationStatus(for: .audio))
+  }
+
+  var speechStatusSummary: SpeechStatusSummary {
+    #if DEBUG
+      let refreshing = isSpeechRefreshingOverride?() ?? mic.isSpeechRefreshing
+    #else
+      let refreshing = mic.isSpeechRefreshing
+    #endif
+    return SpeechStatusSummary.from(
+      readiness: currentSpeechReadiness,
+      isRefreshing: refreshing,
+      micStatus: currentMicPermission
+    )
+  }
+
+  var isVoiceReady: Bool { speechStatusSummary.isReady }
+
+  private var isEffectivelyCapturing: Bool {
+    #if DEBUG
+      if let micIsCapturingOverride { return micIsCapturingOverride() }
+    #endif
+    return isCheck || mic.isCapturing
+  }
+
+  /// True only while permission request or `AVAudioEngine` startup is in progress (never live yet).
+  var isStartingMicrophone: Bool {
+    guard isOpen, isListening, isVoiceReady else { return false }
+    #if DEBUG
+      if let micIsStartingOverride { return micIsStartingOverride() && !isEffectivelyCapturing }
+    #endif
+    guard !isCheck else { return false }
+    return mic.isStartingAudio && !mic.isCapturing
+  }
+
+  /// True only when speech is ready, microphone access isn't blocked, and audio is genuinely capturing
+  /// (or in synthetic `--check-bar` mode with ready speech).
+  var isActivelyListening: Bool {
+    guard isOpen, isListening, isVoiceReady else { return false }
+    return isEffectivelyCapturing
+  }
+
+  #if DEBUG
+    /// Injects deterministic speech readiness and simulated microphone capture state in smoke tests.
+    func setVoiceTestState(
+      readiness: SpeechReadinessSnapshot? = nil,
+      isRefreshing: Bool = false,
+      micPermission: MicrophonePermissionState = .authorized,
+      isCapturing: Bool = true,
+      isStarting: Bool = false
+    ) {
+      speechReadinessOverride = readiness.map { snapshot in { snapshot } }
+      isSpeechRefreshingOverride = { isRefreshing }
+      microphonePermissionOverride = { micPermission }
+      micIsCapturingOverride = { isCapturing }
+      micIsStartingOverride = { isStarting }
+      syncVoiceReadiness()
+    }
+  #endif
+
+  var voiceAvailability: VoiceAvailability {
+    let summary = speechStatusSummary
+    if summary.effectiveReadiness == .checking { return .checking }
+    if currentMicPermission.isBlocked { return .microphoneBlocked(currentMicPermission) }
+    if !summary.isReady { return .speechUnavailable(summary.effectiveReadiness) }
+    if isStartingMicrophone { return .startingMicrophone }
+    return .ready
+  }
+
+  var currentAgentOrigin: TaskOrigin {
+    guard let task, task.state != .idle else { return .unknown }
+    return agentOrigin()
+  }
 
   /// Unified UI phase mapped from this bar and its attached `AgentLoop`.
   var phase: TaskPhase { TaskPhase.from(bar: self, loop: task) }
@@ -80,9 +189,15 @@ import SwiftUI
     mic.onNothing = { [weak self] in self?.heardNothing() }
     mic.onProblem = { [weak self] in
       guard let self else { return }
-      self.message = $0
-      // One failed phrase is no reason to stop; a missing microphone is.
-      if !self.mic.isOn, !self.isCheck {
+      self.message = FailureDiagnostics.sanitize($0)
+      // One failed phrase is no reason to stop; a missing microphone or speech runtime is.
+      if (!self.mic.isOn || !self.isVoiceReady), !self.isCheck {
+        self.isListening = false
+        self.wantsVoice = false
+      }
+      if !self.isVoiceReady {
+        self.voiceUnavailableNotice = true
+        self.lastUnavailableMessage = self.message
         self.isListening = false
         self.wantsVoice = false
       }
@@ -144,8 +259,11 @@ import SwiftUI
     isDocked = docked
     text = ""
     message = ""
+    voiceUnavailableNotice = false
+    lastUnavailableMessage = ""
+    messageNeedsAISettings = false
     wasSpoken = false
-    wantsVoice = listens
+    wantsVoice = listens && isVoiceReady
     onOpen?()
     if docked {
       // Never allow a stale floating bar while docked in the main window.
@@ -154,7 +272,7 @@ import SwiftUI
       show()
     }
     if isAgentActive?() == true { message = Self.working }
-    if listens { listen() }
+    if listens, isVoiceReady { listen() }
   }
 
   /// Ends listening too. A running task goes on, and stays in sight with its Stop and its questions.
@@ -166,6 +284,9 @@ import SwiftUI
     message = ""
     text = ""
     lastRequest = ""
+    voiceUnavailableNotice = false
+    lastUnavailableMessage = ""
+    messageNeedsAISettings = false
     opened = nil
     mic.forget()
     updateMic()
@@ -213,7 +334,8 @@ import SwiftUI
   /// never out of sight. With nothing begun, the request just ends.
   func leaveWindow() {
     guard isDocked else { return }
-    isListening || !text.isEmpty || isAgentActive?() == true ? undock() : close()
+    isActivelyListening || isStartingMicrophone || !text.isEmpty || isAgentActive?() == true
+      ? undock() : close()
   }
 
   func undock() {
@@ -339,8 +461,35 @@ import SwiftUI
 
   // MARK: Voice
 
+  /// Reconciles live listening state immediately after speech refresh or permission changes.
+  func syncVoiceReadiness() {
+    let summary = speechStatusSummary
+    if !summary.isReady {
+      if isListening {
+        isListening = false
+        wantsVoice = false
+        mic.forget()
+      }
+      if voiceUnavailableNotice, !lastUnavailableMessage.isEmpty, message == lastUnavailableMessage {
+        message = summary.unavailableMessage
+        lastUnavailableMessage = summary.unavailableMessage
+      }
+    } else if voiceUnavailableNotice {
+      voiceUnavailableNotice = false
+      if !lastUnavailableMessage.isEmpty, message == lastUnavailableMessage {
+        message = ""
+      }
+      lastUnavailableMessage = ""
+    }
+    updateMic()
+  }
+
   private func updateMic() {
-    let needed = listensForName || isListening
+    let voiceReady = isVoiceReady
+    if !voiceReady, isListening {
+      isListening = false
+    }
+    let needed = voiceReady && (listensForName || isListening)
     // During a task every phrase stands alone, so that "stop" is heard after other talk.
     let isBusy = isAgentActive?() == true
     mic.joinsPhrases = isAnswering || (isListening && !isBusy)
@@ -350,7 +499,22 @@ import SwiftUI
   }
 
   /// Listens until the bar closes, the microphone is switched off, or the user types.
+  /// Refuses to claim listening or open the microphone when local speech or mic access isn't ready.
   func listen() {
+    let summary = speechStatusSummary
+    guard summary.isReady else {
+      isListening = false
+      wantsVoice = false
+      voiceUnavailableNotice = true
+      lastUnavailableMessage = summary.unavailableMessage
+      messageNeedsAISettings = false
+      message = summary.unavailableMessage
+      updateMic()
+      return
+    }
+    voiceUnavailableNotice = false
+    lastUnavailableMessage = ""
+    messageNeedsAISettings = false
     isListening = true
     wantsVoice = true
     if !wasSummoned { mic.forget() }
@@ -360,6 +524,7 @@ import SwiftUI
   /// The microphone button.
   func silence() {
     wantsVoice = false
+    voiceUnavailableNotice = false
     pauseStart()
     endListening()
   }
@@ -373,7 +538,7 @@ import SwiftUI
   /// Ready for the next request.
   private func listenAgain() {
     mic.forget()
-    if isOpen, wantsVoice { isListening = true }
+    if isOpen, wantsVoice, isVoiceReady { isListening = true } else if !isVoiceReady { isListening = false }
     updateMic()
   }
 
@@ -389,7 +554,13 @@ import SwiftUI
       hasQuestion = (task?.pendingVisualConsentID == nil)
       message = question
     case .finished: message = "Done. What next?"
-    case .stopped(let reason): message = reason
+    case .stopped(let reason):
+      let safe = FailureDiagnostics.sanitize(reason, maxLength: 260)
+      message = safe
+      if case .failed = TaskPhase.classifyStopped(safe, origin: currentAgentOrigin) {
+        // Never keep claiming "Listening on this Mac" immediately under a failed task.
+        endListening()
+      }
     }
     // Words said for one thing never count for the next.
     if !state.isActive { observationStatus = "" }
@@ -399,7 +570,7 @@ import SwiftUI
   }
 
   private func heardNothing() {
-    if isListening, !isStarting { message = "Didn’t catch that. Still listening, say it again" }
+    if isActivelyListening, !isStarting { message = "Didn’t catch that. Still listening, say it again" }
   }
 
   /// Everything said since the request began, as text.
@@ -483,16 +654,42 @@ import SwiftUI
     }
   }
 
-  /// Honest status line under the request input.
-  var hint: String {
-    if !message.isEmpty, !mic.isSpeaking { return message }
-    if isStarting, !mic.isSpeaking { return "Starting shortly. Keep speaking to add more, or press Esc." }
-    if mic.isTranscribing, !mic.isSpeaking { return "Transcribing locally on this Mac…" }
-    if isListening { return "Listening on this Mac. Speak or type, and say “close” when done." }
-    return text.isEmpty
-      ? "Local commands work anytime. Type a request or click the microphone."
-      : "Press Return to run it."
+  private var taskBannerKind: TaskBannerKind {
+    guard showsTask, let task else { return .none }
+    switch TaskPhase.from(loop: task, origin: currentAgentOrigin) {
+    case .idle, .startingMic, .listening, .typing, .transcribing: return .none
+    case .preparing, .acting: return .working
+    case .needsApproval: return .confirming
+    case .needsInput: return .asking
+    case .completed: return .completed
+    case .cancelled: return .cancelled
+    case .failed(let reason, let origin):
+      let category = FailureDiagnostics.classify(reason: reason, origin: origin).category
+      return .failed(category)
+    }
   }
+
+  var hintResolution: QuickBarHintResolution {
+    QuickBarHintResolver.resolve(
+      QuickBarHintInput(
+        message: message,
+        isStarting: isStarting,
+        isTranscribing: mic.isTranscribing,
+        isSpeaking: mic.isSpeaking,
+        isActivelyListening: isActivelyListening,
+        isStartingAudio: isStartingMicrophone,
+        hasText: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        taskKind: taskBannerKind,
+        speechSummary: speechStatusSummary,
+        micStatus: currentMicPermission,
+        voiceUnavailableNotice: voiceUnavailableNotice,
+        messageNeedsAISettings: messageNeedsAISettings
+      )
+    )
+  }
+
+  /// Honest status line under the request input.
+  var hint: String { hintResolution.text }
 
   // MARK: Typing and starting
 
@@ -501,6 +698,9 @@ import SwiftUI
     guard value != text else { return }
     text = value
     message = ""
+    voiceUnavailableNotice = false
+    lastUnavailableMessage = ""
+    messageNeedsAISettings = false
     wasSpoken = false
     opened = nil
     pauseStart()
@@ -519,6 +719,9 @@ import SwiftUI
       message = "A task is running. Stop it first."
       return
     }
+    voiceUnavailableNotice = false
+    lastUnavailableMessage = ""
+    messageNeedsAISettings = false
     lastRequest = request
     let app = NSWorkspace.shared.frontmostApplication
     let front = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
@@ -526,11 +729,13 @@ import SwiftUI
     opened = nil
     switch route {
     case .result(let answer):
+      lastLocalOutcomeOrigin = .localCommand
       onInstant?(request, answer)
       message = answer
       text = ""
       listenAgain()
     case .open, .search, .site:
+      lastLocalOutcomeOrigin = .localCommand
       if wasSpoken { opened = (request, .now) }
       text = ""
       message = "Opening…"
@@ -542,8 +747,9 @@ import SwiftUI
           if message == "Opening…" { message = "Done. What next?" }
           onInstant?(request, "Opened")
         } catch {
-          onInstant?(request, error.localizedDescription)
-          message = error.localizedDescription
+          let safe = FailureDiagnostics.sanitize(error.localizedDescription)
+          onInstant?(request, safe)
+          message = safe
         }
       }
     case .agent:
@@ -552,7 +758,9 @@ import SwiftUI
           .key
       }
       if let problem = startAgent?(request, name) {
-        message = problem
+        let diag = FailureDiagnostics.classify(reason: problem, origin: .unknown)
+        message = diag.safeSummary
+        messageNeedsAISettings = diag.primaryActions.contains(.openAISettings)
         mic.forget()
       } else {
         text = ""
@@ -636,7 +844,7 @@ private struct QuickBarView: View {
           .padding(.horizontal, 2)
       } else if phase.showsProgressLine && !bar.showsTask {
         let grace: Duration? = {
-          if case .preparing(let g) = phase { return g }
+          if case .preparing(let g, _) = phase { return g }
           return nil
         }()
         AirflowProgressLine(grace: grace, height: 2.5)
@@ -652,7 +860,11 @@ private struct QuickBarView: View {
             isListening: { bar.isAnswering },
             observationStatus: { bar.observationStatus },
             onRetry: { bar.retryLast() },
-            onReviewVisualConsent: { bar.openVisualConsent?() })
+            onReviewVisualConsent: { bar.openVisualConsent?() },
+            origin: { bar.currentAgentOrigin },
+            speechStatusLabel: { bar.speechSummary?() ?? bar.speechStatusSummary.footerLabel },
+            onOpenAISettings: bar.openAISettings,
+            onOpenAccessibilitySettings: bar.openAccessibilitySettings)
           if bar.takesRequest { Rectangle().fill(Look.line).frame(height: 1) }
         }
         if bar.takesRequest || !bar.showsTask { RequestLine(bar: bar) }
@@ -722,20 +934,24 @@ private struct QuickBarView: View {
           .lineLimit(1)
       }
       Text("·").foregroundStyle(Look.quiet.opacity(0.45))
+      let speechState = bar.speechStatusSummary
+      let speechText = bar.speechSummary?() ?? speechState.footerLabel
+      let speechSymbol = speechState.isReady ? "waveform" : "waveform.slash"
       if let openSpeech = bar.openSpeechSettings {
         Button(action: openSpeech) {
-          Label(bar.speechSummary(), systemImage: "waveform")
+          Label(speechText, systemImage: speechSymbol)
             .font(Look.ours(11, .medium))
-            .foregroundStyle(Look.quiet)
+            .foregroundStyle(speechState.isReady ? Look.ink : Look.quiet)
             .lineLimit(1)
         }
         .buttonStyle(.plain)
-        .help("Open local speech settings")
+        .help(speechState.setupDetail)
       } else {
-        Text(bar.speechSummary())
+        Label(speechText, systemImage: speechSymbol)
           .font(Look.ours(11, .medium))
-          .foregroundStyle(Look.quiet)
+          .foregroundStyle(speechState.isReady ? Look.ink : Look.quiet)
           .lineLimit(1)
+          .help(speechState.setupDetail)
       }
       Spacer(minLength: 6)
       if bar.usesHotKey {
@@ -778,13 +994,26 @@ private struct RequestLine: View {
             .accessibilityLabel("Run request")
             .help("Run request (Return)")
         }
-        MicButton(bar: bar, size: 34) { bar.isListening ? bar.silence() : bar.listen() }
+        MicButton(bar: bar, size: 34) { bar.isActivelyListening || bar.isStartingMicrophone ? bar.silence() : bar.listen() }
       }
-      Text(bar.hint)
-        .font(Look.ours(11.5))
-        .foregroundStyle(Look.quiet)
-        .lineLimit(2)
-        .help(bar.hint)
+      let resolution = bar.hintResolution
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text(resolution.text)
+          .font(Look.ours(11.5))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(2)
+          .help(resolution.text)
+        Spacer(minLength: 4)
+        if !bar.showsTask, let action = resolution.suggestedAction,
+          let handler = recoveryHandler(for: action)
+        {
+          Button(action.title, action: handler)
+            .buttonStyle(.plain)
+            .font(Look.ours(11, .semibold))
+            .foregroundStyle(Look.falls)
+            .fixedSize()
+        }
+      }
     }
     .task {
       // Request focus only while the overlay actively owns the keyboard.
@@ -796,6 +1025,16 @@ private struct RequestLine: View {
         isFocused = true
         try? await Task.sleep(for: .milliseconds(25))
       }
+    }
+  }
+
+  private func recoveryHandler(for action: RecoveryAction) -> (() -> Void)? {
+    switch action {
+    case .retry: { bar.retryLast() }
+    case .openAISettings: bar.openAISettings
+    case .openAccessibilitySettings: bar.openAccessibilitySettings
+    case .openVoiceSettings: bar.openSpeechSettings
+    case .openMicrophoneSettings: bar.openMicrophoneSettings
     }
   }
 }

@@ -13,6 +13,14 @@ struct VoiceBar: View {
 
   private var isRecording: Bool { voice.isActive && voice.isRecording }
   private var isWorking: Bool { voice.isActive && !voice.isRecording }
+  private var workingHelp: String {
+    voice.phase == .checkingPermission ? "Cancel microphone permission check" : "Cancel local transcription"
+  }
+  private var workingLabel: String {
+    voice.phase == .checkingPermission
+      ? "Cancel microphone permission check"
+      : "Cancel local transcription"
+  }
 
   var body: some View {
     HStack(spacing: 6) {
@@ -45,21 +53,27 @@ struct VoiceBar: View {
           role: .cancelActive,
           reduceMotion: reduceMotion,
           enabled: true,
-          help: "Cancel voice command",
-          accessibilityLabel: "Cancel voice command",
+          help: workingHelp,
+          accessibilityLabel: workingLabel,
           accessibilityHint: "Stops preparing or transcribing and discards the recording.",
           action: onCancel
         )
         .transition(controlTransition)
         .testButton("Cancel voice")
       } else {
+        let ready = voice.canRecord
+        let summary = voice.speechStatusSummary
         VoiceCircleButton(
-          role: .record,
+          role: ready ? .record : .unavailable,
           reduceMotion: reduceMotion,
           enabled: !busy,
-          help: busy ? "Finish the current action first" : "Record voice command",
-          accessibilityLabel: "Record voice command",
-          accessibilityHint: "Records up to 30 seconds for local transcription.",
+          help: busy
+            ? "Finish the current action first"
+            : (ready ? "Record voice command" : summary.micTooltip),
+          accessibilityLabel: ready ? "Record voice command" : summary.micAccessibilityLabel,
+          accessibilityHint: ready
+            ? "Records up to 30 seconds for local transcription."
+            : summary.micAccessibilityHint,
           action: onRecord
         )
         .transition(controlTransition)
@@ -85,6 +99,7 @@ struct VoiceBar: View {
 private struct VoiceCircleButton: View {
   enum Role: Equatable {
     case record
+    case unavailable
     case finish
     case cancelCompact
     case cancelActive
@@ -110,6 +125,7 @@ private struct VoiceCircleButton: View {
   private var iconName: String {
     switch role {
     case .record: "mic.fill"
+    case .unavailable: "mic.slash"
     case .finish: "checkmark"
     case .cancelCompact, .cancelActive: "xmark"
     }
@@ -117,7 +133,7 @@ private struct VoiceCircleButton: View {
 
   private var iconSize: CGFloat {
     switch role {
-    case .record: 13.5
+    case .record, .unavailable: 13.5
     case .finish: 13
     case .cancelCompact: 9.5
     case .cancelActive: 12.5
@@ -126,7 +142,7 @@ private struct VoiceCircleButton: View {
 
   private var iconWeight: Font.Weight {
     switch role {
-    case .record: .semibold
+    case .record, .unavailable: .semibold
     case .finish, .cancelCompact: .bold
     case .cancelActive: .semibold
     }
@@ -135,6 +151,7 @@ private struct VoiceCircleButton: View {
   private var iconColor: Color {
     switch role {
     case .record: hovered ? Look.ink : Look.falls
+    case .unavailable: hovered ? Look.ink : Look.quiet
     case .finish: Look.onFalls
     case .cancelCompact: hovered ? Look.ink : Look.quiet
     case .cancelActive: hovered ? Look.ink : Look.falls
@@ -187,6 +204,12 @@ private struct VoiceCircleButton: View {
         .fill(Look.falls.opacity(hovered ? 0.22 : 0.12))
         .overlay {
           Circle().strokeBorder(Look.falls.opacity(hovered ? 0.72 : 0.36), lineWidth: 1)
+        }
+    case .unavailable:
+      Circle()
+        .fill(Look.fill.opacity(hovered ? 1.6 : 1.0))
+        .overlay {
+          Circle().strokeBorder(Look.line, lineWidth: 1)
         }
     case .finish:
       Circle()

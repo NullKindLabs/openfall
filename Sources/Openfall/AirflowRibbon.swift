@@ -201,7 +201,7 @@ struct StateBadge: View {
       Text(phase.badgeText)
         .font(Look.ours(11.5, .semibold))
         .lineLimit(1)
-      if showsSource, phase != .idle {
+      if showsSource, phase != .idle, phase.source.displaysInBadge {
         Text("·")
           .opacity(0.45)
         Text(phase.source.shortLabel)
@@ -217,7 +217,7 @@ struct StateBadge: View {
     .overlay { Capsule().strokeBorder(phase.tintColor().opacity(0.24), lineWidth: 0.75) }
     .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: phase.badgeText)
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel("\(phase.badgeText). \(phase.source.label)")
+    .accessibilityLabel(phase.badgeAccessibilityLabel)
   }
 
   @ViewBuilder private var indicator: some View {
@@ -228,7 +228,7 @@ struct StateBadge: View {
       Circle()
         .fill(Look.quiet.opacity(0.65))
         .frame(width: 6, height: 6)
-    case .typing:
+    case .startingMic, .typing:
       Image(systemName: phase.symbol)
         .font(Look.ours(10.5, .semibold))
     case .transcribing, .preparing, .acting:

@@ -2,12 +2,60 @@ import AVFoundation
 import Foundation
 import Observation
 
+extension MicrophonePermissionState {
+  static func from(_ status: AVAuthorizationStatus) -> MicrophonePermissionState {
+    switch status {
+    case .authorized: .authorized
+    case .notDetermined: .notDetermined
+    case .denied: .denied
+    case .restricted: .restricted
+    @unknown default: .denied
+    }
+  }
+}
+
+extension SpeechReadinessSnapshot {
+  static func from(_ readiness: SpeechReadiness, selectedModelName: String?) -> SpeechReadinessSnapshot {
+    switch readiness {
+    case .ready(let count, let modelID):
+      .ready(installedCount: count, activeModelID: modelID, modelDisplayName: selectedModelName)
+    case .missingHelper(let reason):
+      .missingHelper(reason)
+    case .missingWorker(let reason):
+      .missingWorker(reason)
+    case .sandboxUnavailable(let reason):
+      .sandboxUnavailable(reason)
+    case .noModelInstalled:
+      .noModelInstalled
+    case .selectedModelMissing(let id):
+      .selectedModelMissing(id)
+    }
+  }
+}
+
 @MainActor
 @Observable
 final class VoiceSession {
+  enum Phase: Equatable, Sendable {
+    case idle
+    case checkingPermission
+    case recording
+    case transcribing
+  }
+
   var isActive = false
   var isRecording = false
+  private(set) var phase: Phase = .idle
   var message = ""
+
+  var canRecord: Bool { injectedTranscriber != nil || speechStatusSummary.isReady }
+  var speechStatusSummary: SpeechStatusSummary {
+    SpeechStatusSummary.from(
+      readiness: .from(speech.readiness, selectedModelName: speech.selectedModel?.displayName),
+      isRefreshing: speech.isRefreshing,
+      micStatus: MicrophonePermissionState.from(AVCaptureDevice.authorizationStatus(for: .audio))
+    )
+  }
 
   @ObservationIgnored var selectedModelID: String?
   @ObservationIgnored var language = "auto"
@@ -47,6 +95,12 @@ final class VoiceSession {
 
   func start(onFinal: @escaping @MainActor (String, UUID) -> Void) {
     guard !isActive else { return }
+    if injectedTranscriber == nil, !speechStatusSummary.isReady {
+      let summary = speechStatusSummary
+      message = summary.unavailableMessage
+      phase = .idle
+      return
+    }
     let id = UUID()
     operationID = id
     utteranceID = UUID()
@@ -54,6 +108,7 @@ final class VoiceSession {
     lastTranscript = nil
     isActive = true
     isRecording = false
+    phase = .checkingPermission
     message = "Requesting microphone access…"
 
     Task { @MainActor [weak self] in
@@ -104,6 +159,7 @@ final class VoiceSession {
     lastTranscript = nil
     isRecording = false
     isActive = false
+    phase = .idle
     discardTemporaryRecording()
     message = ""
   }
@@ -154,6 +210,7 @@ final class VoiceSession {
       return
     }
     isRecording = true
+    phase = .recording
     message = "Listening… Up to 30 seconds."
     autoFinishTask?.cancel()
     autoFinishTask = Task { @MainActor [weak self] in
@@ -188,6 +245,7 @@ final class VoiceSession {
     let chosenLanguage = language
     let localSpeech = speech
     let overrideTranscriber = injectedTranscriber
+    phase = .transcribing
     message = "Transcribing locally…"
     transcriptionTask?.cancel()
     transcriptionTask = Task { @MainActor [weak self] in
@@ -230,6 +288,7 @@ final class VoiceSession {
     operationID = nil
     isRecording = false
     isActive = false
+    phase = .idle
     switch outcome {
     case .success(let transcript):
       let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -270,6 +329,7 @@ final class VoiceSession {
     lastTranscript = nil
     isRecording = false
     isActive = false
+    phase = .idle
     discardTemporaryRecording()
     message = text
   }
@@ -313,6 +373,6 @@ final class VoiceSession {
     {
       return "Could not transcribe the recording. Try again."
     }
-    return description
+    return FailureDiagnostics.sanitize(description)
   }
 }

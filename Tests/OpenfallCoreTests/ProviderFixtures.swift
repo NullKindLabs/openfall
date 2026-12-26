@@ -187,29 +187,48 @@ actor FakeHTTPTransport: HTTPTransport {
     let statusCode: Int
     let data: Data
     let lines: [String]?
+    let headerFields: [String: String]?
     let delay: Duration?
     let error: (any Error)?
 
     static func json(
       _ body: String,
       statusCode: Int = 200,
+      headerFields: [String: String]? = nil,
       delay: Duration? = nil
     ) -> Response {
       Response(
-        statusCode: statusCode, data: Data(body.utf8), lines: nil, delay: delay, error: nil)
+        statusCode: statusCode,
+        data: Data(body.utf8),
+        lines: nil,
+        headerFields: headerFields,
+        delay: delay,
+        error: nil)
     }
 
     static func sse(
       _ lines: [String],
       statusCode: Int = 200,
+      headerFields: [String: String]? = ["Content-Type": "text/event-stream"],
       delay: Duration? = nil
     ) -> Response {
       Response(
-        statusCode: statusCode, data: Data(), lines: lines, delay: delay, error: nil)
+        statusCode: statusCode,
+        data: Data(),
+        lines: lines,
+        headerFields: headerFields,
+        delay: delay,
+        error: nil)
     }
 
     static func failure(_ error: any Error) -> Response {
-      Response(statusCode: 0, data: Data(), lines: nil, delay: nil, error: error)
+      Response(
+        statusCode: 0,
+        data: Data(),
+        lines: nil,
+        headerFields: nil,
+        delay: nil,
+        error: error)
     }
   }
 
@@ -247,7 +266,10 @@ actor FakeHTTPTransport: HTTPTransport {
     let response = try await next(for: request)
     let url = request.url ?? URL(string: "https://opencode.ai/inference/v1/models")!
     let http = HTTPURLResponse(
-      url: url, statusCode: response.statusCode, httpVersion: "HTTP/1.1", headerFields: nil)!
+      url: url,
+      statusCode: response.statusCode,
+      httpVersion: "HTTP/1.1",
+      headerFields: response.headerFields)!
     return (response.data, http)
   }
 
@@ -257,12 +279,13 @@ actor FakeHTTPTransport: HTTPTransport {
     let response = try await next(for: request)
     let url = request.url ?? URL(string: "https://api.openai.com/v1/responses")!
     let http = HTTPURLResponse(
-      url: url, statusCode: response.statusCode, httpVersion: "HTTP/1.1", headerFields: nil)!
+      url: url,
+      statusCode: response.statusCode,
+      httpVersion: "HTTP/1.1",
+      headerFields: response.headerFields)!
     let emitted =
       response.lines
-      ?? String(decoding: response.data, as: UTF8.self)
-      .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-      .map(String.init)
+      ?? ((try? SSELineDecoder.lines(from: response.data)) ?? [])
     let stream = AsyncThrowingStream<String, Error> { continuation in
       let task = Task {
         for line in emitted {
@@ -278,4 +301,100 @@ actor FakeHTTPTransport: HTTPTransport {
     }
     return (http, stream)
   }
+}
+
+/// Offline URLProtocol stub that feeds scripted raw byte chunks into a real `EphemeralHTTPTransport`.
+final class ScriptedSSEURLProtocol: URLProtocol, @unchecked Sendable {
+  struct StubResponse: Sendable {
+    let statusCode: Int
+    let headerFields: [String: String]
+    let chunks: [Data]
+  }
+
+  private final class State: @unchecked Sendable {
+    private let lock = NSLock()
+    private var queue: [StubResponse] = []
+    private var recordedRequests: [URLRequest] = []
+
+    func reset(responses: [StubResponse]) {
+      lock.lock()
+      defer { lock.unlock() }
+      queue = responses
+      recordedRequests = []
+    }
+
+    func requests() -> [URLRequest] {
+      lock.lock()
+      defer { lock.unlock() }
+      return recordedRequests
+    }
+
+    func nextResponse(for request: URLRequest) -> StubResponse {
+      if request.httpMethod?.uppercased() == "HEAD" {
+        return StubResponse(statusCode: 200, headerFields: [:], chunks: [])
+      }
+      lock.lock()
+      defer { lock.unlock() }
+      recordedRequests.append(request)
+      guard !queue.isEmpty else {
+        return StubResponse(
+          statusCode: 500,
+          headerFields: ["Content-Type": "application/json"],
+          chunks: [Data(#"{"error":{"message":"No scripted URLProtocol response"}}"#.utf8)])
+      }
+      return queue.removeFirst()
+    }
+  }
+
+  private static let state = State()
+
+  static func reset(responses: [StubResponse]) {
+    state.reset(responses: responses)
+  }
+
+  static func requests() -> [URLRequest] {
+    state.requests()
+  }
+
+  private static func nextResponse(for request: URLRequest) -> StubResponse {
+    state.nextResponse(for: request)
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool {
+    true
+  }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+    request
+  }
+
+  override func startLoading() {
+    let stub = Self.nextResponse(for: request)
+    let url = request.url ?? ResponsesRequestBuilder.endpoint
+    let http = HTTPURLResponse(
+      url: url,
+      statusCode: stub.statusCode,
+      httpVersion: "HTTP/1.1",
+      headerFields: stub.headerFields)!
+    client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+    #if canImport(Darwin)
+      for chunk in stub.chunks {
+        client?.urlProtocol(self, didLoad: chunk)
+      }
+    #else
+      // swift-corelibs-foundation's URLSession.data(for:) keeps only the final didLoad chunk
+      // from a custom URLProtocol, so coalesce on Linux; Darwin streams each raw chunk through
+      // URLSession.bytes(for:) -> SSELineDecoder.
+      var combined = Data()
+      for chunk in stub.chunks {
+        combined.append(chunk)
+      }
+      if !combined.isEmpty {
+        client?.urlProtocol(self, didLoad: combined)
+      }
+    #endif
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
 }

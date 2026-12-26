@@ -129,11 +129,11 @@ except Exception:
 PY
 }
 
-# Stage and verify the pinned, transcription-only Afterquill speech helper & worker
+# Stage and verify the pinned, transcription-only Afterquill + Parakeet speech helper & workers
 # (inside-out signing before signing $staged_app).
 # Set WINDWAKE_SPEECH_DIR to reuse a prebuilt cached bundle (for example, in CI).
 speech_dst="$staged_app/Contents/Resources/speech"
-verify_args=()
+verify_args=(--require-parakeet)
 if [[ "$(uname -s)" == "Darwin" ]]; then
 	verify_args+=(--expected-arch arm64)
 fi
@@ -152,7 +152,7 @@ if [[ -n "${WINDWAKE_SPEECH_DIR:-}" ]]; then
 	rm -rf "$speech_dst"
 	cp -R "$speech_src" "$speech_dst"
 	resigned_bins=()
-	for helper_bin in hewn whisper-cli hewn-whisper-helper; do
+	for helper_bin in hewn whisper-cli hewn-whisper-helper sherpa-onnx-offline parakeet-cli parakeet-coreml-cli; do
 		helper_path="$speech_dst/$helper_bin"
 		[[ -f "$helper_path" ]] || continue
 		if ! speech_bin_matches_identity "$helper_path" "$identity"; then

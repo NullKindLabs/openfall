@@ -104,9 +104,126 @@
       exit(isHidden ? 0 : 1)
     }
 
+    private static let readySpeechFixture = SpeechReadinessSnapshot.ready(
+      installedCount: 1,
+      activeModelID: "whisper-small-q5_1",
+      modelDisplayName: "Whisper Small"
+    )
+
+    private static func checkVoiceReadinessStates(_ fail: (String) -> Never) {
+      let probe = QuickBar(isCheck: true)
+      func expect(_ ok: Bool, _ label: String) {
+        if !ok { fail("readiness check: \(label) [msg='\(probe.message)' hint='\(probe.hint)']") }
+      }
+      func containsCI(_ haystack: String, _ needle: String) -> Bool {
+        haystack.range(of: needle, options: .caseInsensitive) != nil
+      }
+
+      // Checking transition -> final no-model state refreshes stale message honesty.
+      probe.setVoiceTestState(readiness: .noModelInstalled, isRefreshing: true, isCapturing: false)
+      probe.open()
+      expect(!probe.isListening && !probe.isActivelyListening && !probe.phase.isMicLive, "checking open must not listen")
+      expect(probe.speechStatusSummary.footerLabel == "Speech · Checking…", "checking footer label")
+      probe.listen()
+      expect(probe.voiceUnavailableNotice && !probe.isListening, "checking listen records notice without listening")
+      expect(probe.hintResolution.suggestedAction == nil, "checking has no premature voice settings action")
+      expect(!containsCI(probe.hint, "listening"), "checking hint never claims listening")
+      probe.setVoiceTestState(readiness: .noModelInstalled, isRefreshing: false, isCapturing: false)
+      expect(probe.speechStatusSummary.footerLabel == "Speech · No model", "refreshed no-model footer label")
+      expect(containsCI(probe.message, "no local speech model"), "checking->noModel refreshes bar.message")
+      expect(probe.hintResolution.suggestedAction == .openVoiceSettings, "noModel offers voice settings")
+      expect(!containsCI(probe.hint, "listening") && containsCI(probe.hint, "typing"), "noModel hint stays honest")
+      probe.close()
+
+      // Every unavailable readiness reason refuses listening honestly.
+      let unavailableCases: [(SpeechReadinessSnapshot, String)] = [
+        (.missingHelper("Helper missing."), "Speech · Helper missing"),
+        (.missingWorker("Worker missing."), "Speech · Worker missing"),
+        (.sandboxUnavailable("Isolation unavailable."), "Speech · Isolation unavailable"),
+        (.selectedModelMissing("whisper-small-q5_1"), "Speech · Model missing"),
+      ]
+      for (snapshot, expectedFooter) in unavailableCases {
+        probe.setVoiceTestState(readiness: snapshot, isRefreshing: false, isCapturing: false)
+        probe.open()
+        expect(!probe.isListening && !probe.isActivelyListening && !probe.phase.isMicLive, "\(expectedFooter) open")
+        probe.listen()
+        expect(!probe.isListening && probe.voiceUnavailableNotice, "\(expectedFooter) listen refused")
+        expect(probe.speechStatusSummary.footerLabel == expectedFooter, "\(expectedFooter) footer")
+        expect(!containsCI(probe.hint, "listening") && containsCI(probe.hint, "typing"), "\(expectedFooter) hint")
+        probe.close()
+      }
+
+      // Blocked microphone permission while speech IS ready.
+      for status in [MicrophonePermissionState.denied, .restricted] {
+        probe.setVoiceTestState(readiness: readySpeechFixture, micPermission: status, isCapturing: false)
+        probe.open()
+        expect(!probe.isListening && !probe.isActivelyListening, "mic \(status) open must not listen")
+        probe.listen()
+        expect(!probe.isListening && probe.voiceUnavailableNotice, "mic \(status) listen refused")
+        expect(probe.speechStatusSummary.footerLabel == "Speech · Mic blocked", "mic \(status) footer")
+        expect(probe.hintResolution.suggestedAction == .openMicrophoneSettings, "mic \(status) action")
+        expect(!containsCI(probe.hint, "listening"), "mic \(status) hint never claims listening")
+        probe.close()
+      }
+
+      // Starting microphone never claims live listening prematurely (even when isCheck is true).
+      probe.setVoiceTestState(
+        readiness: readySpeechFixture,
+        micPermission: .notDetermined,
+        isCapturing: false,
+        isStarting: true
+      )
+      probe.open()
+      expect(probe.isStartingMicrophone && !probe.isActivelyListening && probe.phase == .startingMic, "starting mic pending perm")
+      expect(containsCI(probe.hint, "permission") && !containsCI(probe.hint, "listening on this mac"), "starting mic perm hint")
+
+      probe.setVoiceTestState(
+        readiness: readySpeechFixture,
+        micPermission: .authorized,
+        isCapturing: false,
+        isStarting: true
+      )
+      expect(probe.isStartingMicrophone && !probe.isActivelyListening && probe.phase == .startingMic, "starting mic engine")
+      expect(containsCI(probe.hint, "starting microphone") && !containsCI(probe.hint, "listening on this mac"), "starting mic engine hint")
+
+      // Live -> unavailable stops listening immediately; unavailable -> ready clears stale notice.
+      probe.setVoiceTestState(
+        readiness: readySpeechFixture,
+        micPermission: .authorized,
+        isCapturing: true,
+        isStarting: false
+      )
+      expect(probe.isActivelyListening && probe.phase.isMicLive, "live ready fixture")
+      probe.setVoiceTestState(readiness: .noModelInstalled, micPermission: .authorized, isCapturing: false)
+      expect(!probe.isListening && !probe.isActivelyListening && !probe.phase.isMicLive, "live->unavailable stops listening")
+      probe.listen()
+      expect(probe.voiceUnavailableNotice && !probe.message.isEmpty, "unavailable notice set")
+      probe.setVoiceTestState(
+        readiness: readySpeechFixture,
+        micPermission: .authorized,
+        isCapturing: true,
+        isStarting: false
+      )
+      expect(!probe.voiceUnavailableNotice && probe.message.isEmpty, "unavailable->ready clears stale notice")
+
+      // Failed task stops listening cleanly and never leaves live listening active.
+      probe.listen()
+      probe.agentOrigin = { .remoteProvider("ChatGPT") }
+      probe.agentChanged(.stopped("ChatGPT authorization was rejected. Reconnect your account."))
+      expect(!probe.isListening && !probe.isActivelyListening, "failed task ends listening")
+      probe.close()
+    }
+
     static func run(_ folder: String) async {
       let directory = URL(fileURLWithPath: folder)
       let bar = QuickBar(isCheck: true)
+      bar.setVoiceTestState(
+        readiness: readySpeechFixture,
+        isRefreshing: false,
+        micPermission: .authorized,
+        isCapturing: true,
+        isStarting: false
+      )
       var agentRequests: [String] = []
       var routes: [BarRoute] = []
       var isActive = false
@@ -117,6 +234,7 @@
       bar.perform = { route, _ in routes.append(route) }
 
       func fail(_ text: String) -> Never { print("FAIL bar:", text, "·", bar.text, bar.message); exit(1) }
+      checkVoiceReadinessStates(fail)
       func wait(_ seconds: Double, _ condition: () -> Bool) async -> Bool {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end, !condition() { try? await Task.sleep(for: .milliseconds(20)) }

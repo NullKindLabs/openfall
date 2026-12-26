@@ -124,9 +124,23 @@
       }
     }
     private static func drawTask(_ folder: URL, _ name: String) async {
+      let readySpeech = SpeechReadinessSnapshot.ready(
+        installedCount: 1,
+        activeModelID: "whisper-small-q5_1",
+        modelDisplayName: "Whisper Small"
+      )
       let loop = AgentLoop(world: DemoWorld())
       loop.approvals = { Approvals(everyday: true, serious: true) }
       let bar = QuickBar(isCheck: true)
+      bar.setVoiceTestState(
+        readiness: readySpeech,
+        isRefreshing: false,
+        micPermission: .authorized,
+        isCapturing: true,
+        isStarting: false
+      )
+      bar.openSpeechSettings = {}
+      bar.openMicrophoneSettings = {}
       bar.task = loop
       bar.isAgentActive = { loop.state.isActive }
       loop.onChange = { bar.agentChanged($0) }
@@ -137,10 +151,87 @@
       func wait(_ isThere: (AgentLoop.State) -> Bool) async {
         for _ in 0..<200 where !isThere(loop.state) { try? await Task.sleep(for: .milliseconds(20)) }
       }
+      func require(_ ok: Bool, _ detail: String) {
+        if !ok {
+          print("FAIL home smoke (\(name)): \(detail) [msg='\(bar.message)' hint='\(bar.hint)']")
+          exit(1)
+        }
+      }
+      func containsCI(_ haystack: String, _ needle: String) -> Bool {
+        haystack.range(of: needle, options: .caseInsensitive) != nil
+      }
+
       bar.open(listens: false)
       await shot("empty")
       bar.listen()
+      require(
+        bar.isListening && bar.isActivelyListening && bar.phase.isMicLive
+          && bar.speechStatusSummary.footerLabel == "Speech · Whisper Small",
+        "ready fixture should enter live listening"
+      )
       await shot("listening")
+
+      // Deterministic unavailable state (no model installed).
+      bar.setVoiceTestState(
+        readiness: .noModelInstalled,
+        isRefreshing: false,
+        micPermission: .authorized,
+        isCapturing: false,
+        isStarting: false
+      )
+      require(!bar.isListening && !bar.isActivelyListening && !bar.phase.isMicLive, "no model must stop listening")
+      bar.listen()
+      require(
+        !bar.isListening && bar.voiceUnavailableNotice
+          && bar.speechStatusSummary.footerLabel == "Speech · No model"
+          && bar.hintResolution.suggestedAction == .openVoiceSettings
+          && !containsCI(bar.hint, "listening")
+          && containsCI(bar.hint, "typing"),
+        "no model state must stay honest"
+      )
+      await shot("unavailable")
+
+      // Deterministic mic-blocked state while speech IS ready.
+      bar.setVoiceTestState(
+        readiness: readySpeech,
+        isRefreshing: false,
+        micPermission: .denied,
+        isCapturing: false,
+        isStarting: false
+      )
+      bar.listen()
+      require(
+        !bar.isListening && bar.voiceUnavailableNotice
+          && bar.speechStatusSummary.footerLabel == "Speech · Mic blocked"
+          && bar.hintResolution.suggestedAction == .openMicrophoneSettings
+          && !containsCI(bar.hint, "listening"),
+        "blocked mic state must stay honest"
+      )
+      await shot("mic-blocked")
+
+      // Starting microphone (permission prompt) must never claim live listening prematurely.
+      bar.setVoiceTestState(
+        readiness: readySpeech,
+        isRefreshing: false,
+        micPermission: .notDetermined,
+        isCapturing: false,
+        isStarting: true
+      )
+      bar.listen()
+      require(
+        bar.isStartingMicrophone && !bar.isActivelyListening && bar.phase == .startingMic
+          && !containsCI(bar.hint, "listening on this mac"),
+        "starting mic state must not claim live listening"
+      )
+
+      // Restore ready + capturing fixture for the rest of the task screenshots.
+      bar.setVoiceTestState(
+        readiness: readySpeech,
+        isRefreshing: false,
+        micPermission: .authorized,
+        isCapturing: true,
+        isStarting: false
+      )
       bar.silence()
       bar.typed("Tell Sam I am running late")
       await shot("typed")
@@ -157,8 +248,18 @@
       await wait { !$0.isActive }
       await shot("done")
       // Capture an honest error/failed state in the bar.
+      bar.agentOrigin = { .localCommand }
       loop.start(goal: "Open Ghost", granted: ["Mail"], brain: ErrorDemoBrain())
       await wait { if case .stopped = $0 { true } else { false } }
+      if case .failed = bar.phase {
+      } else {
+        require(false, "error state should classify as failed phase")
+      }
+      require(
+        !bar.isActivelyListening && !containsCI(bar.hint, "listening")
+          && containsCI(bar.hint, "retry"),
+        "failed bar hint must offer retry and never claim listening"
+      )
       await shot("error")
       bar.close()
     }

@@ -1133,6 +1133,561 @@ struct ChatGPTTests {
     }
   }
 
+  private func splitChunks(_ data: Data, size: Int) -> [Data] {
+    guard size > 0 else { return [data] }
+    var chunks: [Data] = []
+    var offset = data.startIndex
+    while offset < data.endIndex {
+      let end = data.index(offset, offsetBy: size, limitedBy: data.endIndex) ?? data.endIndex
+      chunks.append(Data(data[offset..<end]))
+      offset = end
+    }
+    return chunks
+  }
+
+  private func makeChunkStream(_ chunks: [Data]) -> AsyncThrowingStream<Data, Error> {
+    AsyncThrowingStream<Data, Error> { continuation in
+      let task = Task {
+        for chunk in chunks {
+          if Task.isCancelled {
+            continuation.finish(throwing: CancellationError())
+            return
+          }
+          continuation.yield(chunk)
+        }
+        continuation.finish()
+      }
+      continuation.onTermination = { @Sendable _ in task.cancel() }
+    }
+  }
+
+  private func makeChatGPTSelection(modelID: String = "gpt-6.1-terra") -> ModelSelection {
+    let account = ProviderAccountRef(provider: .chatGPT, accountID: "sub1:acct1", displayLabel: "me")
+    let model = ModelDescriptor(
+      id: modelID,
+      displayName: modelID,
+      provider: .chatGPT,
+      transport: .responses,
+      capabilities: ModelCapabilities(isVerified: true)
+    )
+    return ModelSelection(account: account, model: model)
+  }
+
+  func decodesSSEBytesAcrossCRLFArbitraryChunksAndUnicode() async throws {
+    // 1. Mixed CRLF, LF, bare CR, consecutive blank delimiters, and trailing unterminated line.
+    let mixed = Data("a\r\n\r\nb\n\nc\r\rd\r\n\ne\n\rf\r\r\ng".utf8)
+    for chunkSize in [1, 2, 3, 5, 7, mixed.count] {
+      var decoder = SSELineDecoder()
+      var lines: [String] = []
+      for chunk in splitChunks(mixed, size: chunkSize) {
+        lines.append(contentsOf: try decoder.feed(chunk))
+      }
+      if let trailing = decoder.finish() {
+        lines.append(trailing)
+      }
+      expect(lines == ["a", "", "b", "", "c", "", "d", "", "e", "", "f", "", "g"])
+    }
+
+    // 2. Leading UTF-8 BOM stripped once on line 1 only; preserved on line 2.
+    let bomStream = Data([0xEF, 0xBB, 0xBF]) + Data("event: response.completed\r\n".utf8)
+      + Data([0xEF, 0xBB, 0xBF]) + Data("second\r\n".utf8)
+    var bomDecoder = SSELineDecoder()
+    var bomLines: [String] = []
+    for byte in bomStream {
+      if let line = try bomDecoder.feed(byte) {
+        bomLines.append(line)
+      }
+    }
+    expect(bomDecoder.finish() == nil)
+    expect(bomLines == ["event: response.completed", "\u{FEFF}second"])
+
+    // BOM-only stream emits no phantom line.
+    expect(try SSELineDecoder.lines(from: Data([0xEF, 0xBB, 0xBF])).isEmpty)
+
+    // 3. Literal U+2028, U+2029, U+0085, and multi-byte UTF-8 split mid-codepoint stay intact.
+    let emoji = "Saved ✓🚀"
+    let unicodeText = "Notes\u{2028}Line2\u{2029}Para\u{0085}NEL \(emoji)"
+    let eventJSONData = try JSONSerialization.data(withJSONObject: [
+      "type": "response.completed",
+      "response": [
+        "status": "completed",
+        "output_text": unicodeText,
+        "usage": ["total_tokens": 77],
+      ],
+    ])
+    let eventJSON = String(decoding: eventJSONData, as: UTF8.self)
+    let rawSSE = Data([0xEF, 0xBB, 0xBF]) + Data((
+      ": keepalive\r\n"
+      + "id: 1\r\n"
+      + "retry: 1000\r\n"
+      + "event: response.created\r\n"
+      + #"data: {"type":"response.created","response":{"id":"r1","status":"in_progress"}}"# + "\r\n\r\n"
+      + "event: response.in_progress\r"
+      + #"data: {"type":"response.in_progress","response":{"id":"r1","status":"in_progress"}}"# + "\r\r"
+      + "event: response.completed\r\n"
+      + "data: " + eventJSON + "\r\n\r\n"
+      + "data: [DONE]\n\n"
+    ).utf8)
+
+    for chunkSize in [1, 2, 3, 7, 19, rawSSE.count] {
+      let lineStream = SSELineDecoder.lineStream(from: makeChunkStream(splitChunks(rawSSE, size: chunkSize)))
+      var parser = ResponsesSSEParser(secrets: ["oat_secret"], contentType: "text/event-stream; charset=utf-8")
+      var completion: ResponsesCompletion?
+      for try await line in lineStream {
+        if let result = try parser.feed(line: line) {
+          completion = result
+          break
+        }
+      }
+      let final = try completion ?? parser.finish()
+      expect(final.text == unicodeText)
+      expect(final.tokens == 77)
+    }
+
+    // 4. Max line size cap fails closed.
+    var tinyDecoder = SSELineDecoder(maxLineBytes: 8)
+    expect(throws: Problem.self) {
+      _ = try tinyDecoder.feed(Data("123456789\n".utf8))
+    }
+
+    // 5. Pretty-printed single JSON object across multiple data: lines succeeds.
+    var prettyParser = ResponsesSSEParser(contentType: "text/event-stream")
+    for line in [
+      "event: response.completed",
+      "data: {",
+      #"data:   "type": "response.completed","#,
+      #"data:   "response": {"#,
+      #"data:     "status": "completed","#,
+      #"data:     "output_text": "{\"do\":\"answer\",\"text\":\"Done\"}""#,
+      "data:   }",
+      "data: }",
+      "",
+    ] {
+      _ = try prettyParser.feed(line: line)
+    }
+    let pretty = try prettyParser.finish()
+    expect(pretty.text == #"{"do":"answer","text":"Done"}"#)
+  }
+
+  func failsClosedWithPrivacySafeDiagnosticsForMalformedAndTerminalEvents() async throws {
+    let secret = "oat_TOPSECRET_TOKEN_987654"
+    let userText = "PRIVATE_USER_TAX_DOCUMENT_MARKER"
+    let selection = makeChatGPTSelection()
+
+    // 1. Exact reproduction of Darwin bytes.lines dropping blank SSE delimiters.
+    let noDelimiterTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.created",
+        #"data: {"type":"response.created","response":{"id":"r1","status":"in_progress"}}"#,
+        "event: response.in_progress",
+        #"data: {"type":"response.in_progress","response":{"id":"r1","status":"in_progress"}}"#,
+        "event: response.output_text.delta",
+        #"data: {"type":"response.output_text.delta","delta":"\#(userText) \#(secret)"}"#,
+        "event: response.completed",
+        #"data: {"type":"response.completed","response":{"status":"completed","output_text":"\#(userText)"}}"#,
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: userText, credential: .oauthAccessToken(secret),
+        selection: selection, transport: noDelimiterTransport)
+      fatalError("Expected malformed stream error when SSE blank delimiters are missing")
+    } catch let error as Problem {
+      let msg = error.localizedDescription
+      expect(msg.contains("Malformed response stream event"))
+      expect(msg.contains("dataLines=4"))
+      expect(msg.contains("reason=multiple-json-lines"))
+      expect(msg.contains("contentType=text/event-stream"))
+      expect(msg.contains("Nothing was executed."))
+      expect(!msg.contains(secret))
+      expect(!msg.contains(userText))
+    }
+
+    // 2. Non-SSE HTML and raw JSON returned on HTTP 200 fail closed without leaking body.
+    let htmlTransport = FakeHTTPTransport(responses: [
+      .json(
+        "<!DOCTYPE html><html><body>Proxy error for \(userText) \(secret)</body></html>",
+        statusCode: 200,
+        headerFields: ["Content-Type": "text/html; charset=utf-8; secret=\(secret)"])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: userText, credential: .oauthAccessToken(secret),
+        selection: selection, transport: htmlTransport)
+      fatalError("Expected non-SSE HTML failure")
+    } catch let error as Problem {
+      let msg = error.localizedDescription
+      expect(msg.contains("Response stream ended before completion"))
+      expect(msg.contains("nonSSE=1"))
+      expect(msg.contains("shape=html"))
+      expect(msg.contains("contentType=text/html"))
+      expect(!msg.contains(secret))
+      expect(!msg.contains(userText))
+    }
+
+    let rawJSONTransport = FakeHTTPTransport(responses: [
+      .json(
+        #"{"error":{"message":"\#(userText) \#(secret)"}}"#,
+        statusCode: 200,
+        headerFields: ["Content-Type": "application/json"])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: userText, credential: .oauthAccessToken(secret),
+        selection: selection, transport: rawJSONTransport)
+      fatalError("Expected non-SSE JSON failure")
+    } catch let error as Problem {
+      let msg = error.localizedDescription
+      expect(msg.contains("shape=json"))
+      expect(msg.contains("contentType=application/json"))
+      expect(!msg.contains(secret))
+      expect(!msg.contains(userText))
+    }
+
+    // 3. Truncated JSON at EOF, non-object JSON, oversized event, and [DONE] without completion.
+    let truncatedTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.completed",
+        #"data: {"type":"response.completed","response":{"status":"completed","output_text":"\#(userText)"#,
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: userText, credential: .oauthAccessToken(secret),
+        selection: selection, transport: truncatedTransport)
+      fatalError("Expected truncated EOF failure")
+    } catch let error as Problem {
+      let msg = error.localizedDescription
+      expect(msg.contains("reason=truncated-event-at-eof"))
+      expect(!msg.contains(userText))
+    }
+
+    let arrayEventTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.completed",
+        #"data: ["\#(userText)"]"#,
+        "",
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: userText, credential: .oauthAccessToken(secret),
+        selection: selection, transport: arrayEventTransport)
+      fatalError("Expected unexpected-json-type failure")
+    } catch let error as Problem {
+      let msg = error.localizedDescription
+      expect(msg.contains("reason=unexpected-json-type"))
+      expect(msg.contains("shape=array"))
+      expect(!msg.contains(userText))
+    }
+
+    var cappedParser = ResponsesSSEParser(secrets: [secret], contentType: "text/event-stream", maxEventBytes: 32)
+    do {
+      _ = try cappedParser.feed(line: "event: response.output_text.delta")
+      _ = try cappedParser.feed(line: "data: " + String(repeating: "x", count: 40))
+      fatalError("Expected event-too-large failure")
+    } catch let error as Problem {
+      expect(error.localizedDescription.contains("reason=event-too-large"))
+    }
+
+    let doneOnlyTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.output_text.delta",
+        #"data: {"type":"response.output_text.delta","delta":"partial"}"#,
+        "",
+        "data: [DONE]",
+        "",
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: "usr", credential: .oauthAccessToken(secret),
+        selection: selection, transport: doneOnlyTransport)
+      fatalError("Expected missing completion error on [DONE]-only stream")
+    } catch let error as Problem {
+      let msg = error.localizedDescription
+      expect(msg.contains("sawDone=yes"))
+      expect(msg.contains("hasText=yes"))
+      expect(msg.contains("events=1"))
+      expect(msg.contains("last=response.output_text.delta"))
+    }
+
+    // 4. Error subtype under `event: error`, `response.failed` code-only, `model_not_found`, and `response.incomplete`.
+    let subtypeErrorTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: error",
+        #"data: {"type":"invalid_request_error","code":"bad_param","message":"Failed with \#(secret)"}"#,
+        "",
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: "usr", credential: .oauthAccessToken(secret),
+        selection: selection, transport: subtypeErrorTransport)
+      fatalError("Expected error event failure")
+    } catch let error as Problem {
+      expect(error.localizedDescription.contains("<redacted>"))
+      expect(!error.localizedDescription.contains(secret))
+    }
+
+    let codeOnlyFailedTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.failed",
+        #"data: {"type":"response.failed","response":{"error":{"code":"server_error"}}}"#,
+        "",
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: "usr", credential: .oauthAccessToken(secret),
+        selection: selection, transport: codeOnlyFailedTransport)
+      fatalError("Expected server_error failure")
+    } catch let error as Problem {
+      expect(error.localizedDescription.contains("server_error"))
+    }
+
+    let missingModelTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.failed",
+        #"data: {"type":"response.failed","response":{"error":{"code":"model_not_found","message":"Gone"}}}"#,
+        "",
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: "usr", credential: .oauthAccessToken(secret),
+        selection: selection, transport: missingModelTransport)
+      fatalError("Expected unavailableModel")
+    } catch let error as CatalogError {
+      expect(error == .unavailableModel("selected model", .chatGPT))
+    }
+
+    let incompleteEventTransport = FakeHTTPTransport(responses: [
+      .sse([
+        "event: response.incomplete",
+        #"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens \#(secret)"}}}"#,
+        "",
+      ])
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: "usr", credential: .oauthAccessToken(secret),
+        selection: selection, transport: incompleteEventTransport)
+      fatalError("Expected response.incomplete failure")
+    } catch let error as Problem {
+      expect(error.localizedDescription.contains("max_output_tokens"))
+      expect(!error.localizedDescription.contains(secret))
+    }
+
+    // 5. Refusals and non-completed response.completed payloads fail closed.
+    let badPayloads: [[String]] = [
+      [
+        "event: response.refusal.done",
+        #"data: {"type":"response.refusal.done","refusal":"\#(userText)"}"#,
+        "",
+      ],
+      [
+        "event: response.content_part.added",
+        #"data: {"type":"response.content_part.added","part":{"type":"refusal","refusal":"\#(userText)"}}"#,
+        "",
+      ],
+      [
+        "event: response.output_item.done",
+        #"data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"refusal","refusal":"\#(userText)"}]}}"#,
+        "",
+      ],
+      [
+        "event: response.completed",
+        #"data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"\#(userText)"}]}]}}"#,
+        "",
+      ],
+      [
+        "event: response.completed",
+        #"data: {"type":"response.completed","response":{"status":"incomplete","output_text":"{\"do\":\"wait\"}"}}"#,
+        "",
+      ],
+      [
+        "event: response.completed",
+        #"data: {"type":"response.completed","response":{"status":null,"output_text":"{\"do\":\"wait\"}"}}"#,
+        "",
+      ],
+      [
+        "event: response.completed",
+        #"data: {"type":"response.completed","response":{"status":"completed","incomplete_details":{"reason":"length"},"output_text":"{\"do\":\"wait\"}"}}"#,
+        "",
+      ],
+      [
+        "event: response.completed",
+        #"data: {"type":"response.completed","response":{"status":"completed","error":{"code":"server_error","message":"failed late"},"output_text":"{\"do\":\"wait\"}"}}"#,
+        "",
+      ],
+      [
+        "event: response.completed",
+        #"data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","status":"incomplete","content":[{"type":"output_text","text":"{\"do\":\"wait\"}"}]}]}}"#,
+        "",
+      ],
+      [
+        "event: response.completed",
+        #"data: {"type":"response.completed","response":{"status":"completed","output_text":"   "}}"#,
+        "",
+      ],
+    ]
+    for lines in badPayloads {
+      let transport = FakeHTTPTransport(responses: [.sse(lines)])
+      do {
+        _ = try await ResponsesClient.complete(
+          instructions: "sys", user: "usr", credential: .oauthAccessToken(secret),
+          selection: selection, transport: transport)
+        fatalError("Expected fail-closed rejection for payload: \(lines)")
+      } catch let error as Problem {
+        expect(error.localizedDescription.contains("Nothing was executed."))
+        expect(!error.localizedDescription.contains(userText))
+        expect(!error.localizedDescription.contains(secret))
+      }
+    }
+
+    // 6. Distinct multi-part output_text.done concatenated; duplicate (output_index, content_index) deduplicated.
+    var partsParser = ResponsesSSEParser(contentType: "text/event-stream")
+    for line in [
+      "event: response.output_text.done",
+      #"data: {"type":"response.output_text.done","output_index":0,"content_index":0,"text":"{\"do\":\"answer\","}"#,
+      "",
+      "event: response.output_text.done",
+      #"data: {"type":"response.output_text.done","output_index":0,"content_index":0,"text":"DUPLICATE"}"#,
+      "",
+      "event: response.output_text.done",
+      #"data: {"type":"response.output_text.done","output_index":0,"content_index":1,"text":"\"text\":\"ok\"}"}"#,
+      "",
+      "event: response.completed",
+      #"data: {"type":"response.completed","response":{"status":"completed","usage":{"total_tokens":12}}}"#,
+      "",
+    ] {
+      _ = try partsParser.feed(line: line)
+    }
+    let partsResult = try partsParser.finish()
+    expect(partsResult.text == #"{"do":"answer","text":"ok"}"#)
+    expect(partsResult.tokens == 12)
+  }
+
+  @MainActor
+  func responsesStreamsThroughRealTransportAndAgentLoop() async throws {
+    let secret = "oat_OFFLINE_FIXTURE_TOKEN_4242"
+    let selection = makeChatGPTSelection(modelID: "gpt-6.1-terra")
+
+    let turn1SSE = Data((
+      "event: response.created\r\n"
+      + #"data: {"type":"response.created","response":{"id":"r1","status":"in_progress"}}"# + "\r\n\r\n"
+      + ": keep-alive\r\n\r\n"
+      + "event: response.output_text.delta\r\n"
+      + #"data: {"type":"response.output_text.delta","delta":"{\"do\":\"open\","}"# + "\r\n\r\n"
+      + "event: response.output_text.delta\r\n"
+      + #"data: {"type":"response.output_text.delta","delta":"\"app\":\"Notes\"}"}"# + "\r\n\r\n"
+      + "event: response.completed\r\n"
+      + #"data: {"type":"response.completed","response":{"status":"completed","usage":{"total_tokens":21}}}"# + "\r\n\r\n"
+    ).utf8)
+    let turn2SSE = Data((
+      "event: response.created\r\n"
+      + #"data: {"type":"response.created","response":{"id":"r2","status":"in_progress"}}"# + "\r\n\r\n"
+      + "event: response.output_text.delta\r\n"
+      + #"data: {"type":"response.output_text.delta","delta":"{\"do\":\"answer\",\"text\":\"Opened Notes ✓\"}"}"# + "\r\n\r\n"
+      + "event: response.completed\r\n"
+      + #"data: {"type":"response.completed","response":{"status":"completed","usage":{"total_tokens":34}}}"# + "\r\n\r\n"
+      + "data: [DONE]\r\n\r\n"
+    ).utf8)
+
+    // 1. Multi-app AgentLoop task succeeds through real EphemeralHTTPTransport with split CRLF chunks.
+    ScriptedSSEURLProtocol.reset(responses: [
+      .init(
+        statusCode: 200,
+        headerFields: ["Content-Type": "text/event-stream; charset=utf-8"],
+        chunks: splitChunks(turn1SSE, size: 3)),
+      .init(
+        statusCode: 200,
+        headerFields: ["Content-Type": "text/event-stream"],
+        chunks: splitChunks(turn2SSE, size: 2)),
+    ])
+    let transport = EphemeralHTTPTransport(protocolClasses: [ScriptedSSEURLProtocol.self])
+    let world = AgentTestWorld(app: "Brave Browser", page: "start")
+    let brain = ProviderBrain(
+      selection: selection,
+      transport: transport,
+      credentialProvider: { .oauthAccessToken(secret) }
+    )
+    let loop = AgentLoop(world: world)
+    loop.start(goal: "Open Notes and confirm", granted: ["Brave Browser", "Notes"], brain: brain)
+    for _ in 0..<400 where loop.state.isActive {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    expect(loop.state == .finished("Opened Notes ✓"))
+    expect(loop.tokens == 55)
+    expect(world.performed == [.open("Notes")])
+    let sentRequests = ScriptedSSEURLProtocol.requests()
+    expect(sentRequests.count == 2)
+    for req in sentRequests {
+      expect(req.url?.absoluteString == "https://api.openai.com/v1/responses")
+      expect(req.value(forHTTPHeaderField: "Accept") == "text/event-stream")
+    }
+
+    // 2. Non-200 multi-line JSON error body through real EphemeralHTTPTransport is classified & redacted.
+    let multilineError = Data("""
+      {
+        "error": {
+          "code": "subscription_sharing_usage_limit_exceeded",
+          "message": "Limit reached for \(secret)"
+        }
+      }
+      """.utf8)
+    ScriptedSSEURLProtocol.reset(responses: [
+      .init(
+        statusCode: 429,
+        headerFields: ["Content-Type": "application/json"],
+        chunks: splitChunks(multilineError, size: 5))
+    ])
+    do {
+      _ = try await ResponsesClient.complete(
+        instructions: "sys", user: "usr", credential: .oauthAccessToken(secret),
+        selection: selection, transport: transport)
+      fatalError("Expected quotaExhausted on HTTP 429")
+    } catch let error as CatalogError {
+      if case .quotaExhausted(.chatGPT, let detail) = error {
+        expect(detail?.contains("<redacted>") == true)
+        expect(detail?.contains(secret) != true)
+      } else {
+        fatalError("Unexpected CatalogError: \(error)")
+      }
+    }
+
+    // 3. Dropped blank SSE delimiter through real EphemeralHTTPTransport stops AgentLoop with zero actions.
+    let missingDelimiterSSE = Data((
+      "event: response.created\r\n"
+      + #"data: {"type":"response.created","response":{"id":"r1","status":"in_progress"}}"# + "\r\n"
+      + "event: response.completed\r\n"
+      + #"data: {"type":"response.completed","response":{"status":"completed","output_text":"{\"do\":\"open\",\"app\":\"Notes\"}"}}"# + "\r\n"
+    ).utf8)
+    ScriptedSSEURLProtocol.reset(responses: [
+      .init(statusCode: 200, headerFields: ["Content-Type": "text/event-stream"], chunks: [missingDelimiterSSE]),
+      .init(statusCode: 200, headerFields: ["Content-Type": "text/event-stream"], chunks: [missingDelimiterSSE]),
+      .init(statusCode: 200, headerFields: ["Content-Type": "text/event-stream"], chunks: [missingDelimiterSSE]),
+      .init(statusCode: 200, headerFields: ["Content-Type": "text/event-stream"], chunks: [missingDelimiterSSE]),
+    ])
+    let safeWorld = AgentTestWorld(app: "Brave Browser", page: "start")
+    let safeLoop = AgentLoop(world: safeWorld)
+    safeLoop.start(goal: "Open Notes", granted: ["Brave Browser", "Notes"], brain: brain)
+    for _ in 0..<400 where safeLoop.state.isActive {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    if case .stopped(let reason) = safeLoop.state {
+      expect(reason.contains("Malformed response stream event"))
+      expect(reason.contains("dataLines=2"))
+      expect(reason.contains("reason=multiple-json-lines"))
+      expect(reason.contains("contentType=text/event-stream"))
+      expect(!reason.contains(secret))
+    } else {
+      fatalError("Expected stopped state, got \(safeLoop.state)")
+    }
+    expect(safeWorld.performed.isEmpty)
+  }
+
   func all() async throws {
     verifiesPKCEAndSHA256Vectors()
     try buildsWindwakeAuthorizationURLsAndValidatesStrictCallbacks()
@@ -1142,5 +1697,8 @@ struct ChatGPTTests {
     try await handlesRefreshContentionRotationRevocationRetryAndDisconnectFence()
     try await mapsUnsupportedPlanInvalidClientDeniedScopesAndLimits()
     try await responsesRequestOmitsChatCompletionsFieldsAndHandlesSSE()
+    try await decodesSSEBytesAcrossCRLFArbitraryChunksAndUnicode()
+    try await failsClosedWithPrivacySafeDiagnosticsForMalformedAndTerminalEvents()
+    try await responsesStreamsThroughRealTransportAndAgentLoop()
   }
 }

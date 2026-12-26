@@ -28,7 +28,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n scripts/build-app.sh scripts/build-dmg.sh scripts/check-privacy.sh scripts/check-readiness.sh scripts/check-layout.sh scripts/check-packaging-offline.sh
-          for script in scripts/build-speech-helper.sh scripts/verify-speech-bundle.sh scripts/check-voice*.sh; do
+          for script in scripts/build-speech-helper.sh scripts/verify-speech-bundle.sh scripts/check-speech-bundle-smoke.sh scripts/check-voice*.sh; do
             if [ -f "$script" ]; then
               bash -n "$script"
             fi
@@ -36,6 +36,12 @@ jobs:
 
       - name: Run offline privacy audit
         run: ./scripts/check-privacy.sh
+
+      - name: Run offline speech invariants and clean-machine smoke self-test
+        run: |
+          set -euo pipefail
+          ./scripts/check-voice-offline.sh
+          ./scripts/check-speech-bundle-smoke.sh --self-test
 
       - name: Run offline packaging regression checks
         run: ./scripts/check-packaging-offline.sh
@@ -76,19 +82,19 @@ jobs:
       - name: Run offline voice session checks
         run: ./scripts/check-voice-session.sh
 
-      - name: Restore cached Afterquill speech bundle
+      - name: Restore cached Afterquill and Parakeet speech bundle
         id: speech-cache
         uses: actions/cache@v4
         with:
           path: .build/speech-bundle
           key: macos-arm64-speech-${{ hashFiles('scripts/build-speech-helper.sh', 'scripts/verify-speech-bundle.sh') }}
 
-      - name: Build and verify pinned Afterquill speech bundle (transcription-only)
+      - name: Build and verify pinned Afterquill and Parakeet speech bundle (transcription-only)
         if: steps.speech-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ./scripts/build-speech-helper.sh --out .build/speech-bundle
-          ./scripts/verify-speech-bundle.sh .build/speech-bundle --expected-arch arm64
+          ./scripts/verify-speech-bundle.sh .build/speech-bundle --expected-arch arm64 --require-parakeet
 
       - name: Build release app, DMG and SHA256SUMS.txt (build only)
         env:
@@ -98,6 +104,7 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/build-app.sh
+          ./scripts/check-speech-bundle-smoke.sh --bundle .build/Windwake.app/Contents/Resources/speech --expected-arch arm64 --require-parakeet
           ./scripts/build-dmg.sh
           (cd dist && test -f "Windwake-${VERSION}-arm64.dmg" && shasum -a 256 -c SHA256SUMS.txt)
           ls -lh dist

@@ -11,15 +11,31 @@ struct AgentCard: View {
   var observationStatus: () -> String = { "" }
   var onRetry: (() -> Void)?
   var onReviewVisualConsent: (() -> Void)?
+  var origin: () -> TaskOrigin = { .unknown }
+  var speechStatusLabel: (() -> String)?
+  var onOpenAISettings: (() -> Void)?
+  var onOpenAccessibilitySettings: (() -> Void)?
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var textHeight: CGFloat = 18
   @State private var reply = ""
   @State private var copied = false
+  @State private var copiedDiagnostics = false
   @State private var showsSteps = false
+  @State private var showsDiagnostics = false
   @FocusState private var isReplying: Bool
 
-  private var phase: TaskPhase { TaskPhase.from(loop: loop) }
+  private var runOrigin: TaskOrigin { origin() }
+  private var phase: TaskPhase { TaskPhase.from(loop: loop, origin: runOrigin) }
+  private var failureDiagnostics: FailureDiagnostics? {
+    guard case .failed(let reason, let resolvedOrigin) = phase else { return nil }
+    return FailureDiagnostics.classify(
+      reason: reason,
+      origin: resolvedOrigin,
+      stepCount: loop.log.count,
+      speechStatusLabel: speechStatusLabel?()
+    )
+  }
 
   var body: some View {
     if loop.state != .idle {
@@ -44,13 +60,17 @@ struct AgentCard: View {
       .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: loop.state)
       .onChange(of: loop.goal) {
         showsSteps = false
+        showsDiagnostics = false
         reply = ""
         copied = false
+        copiedDiagnostics = false
         textHeight = 18
       }
       .onChange(of: loop.state) { _, state in
         reply = ""
         copied = false
+        copiedDiagnostics = false
+        showsDiagnostics = false
         textHeight = 18
         if case .asking = state { isReplying = true } else { isReplying = false }
       }
@@ -69,7 +89,7 @@ struct AgentCard: View {
           .fixedSize(horizontal: false, vertical: true)
           .help(loop.goal)
         HStack(spacing: 8) {
-          StateBadge(phase: phase)
+          StateBadge(phase: phase, showsSource: phase.source.displaysInBadge && phase.origin != .unknown)
           Text(statusSubtitle)
             .font(Look.ours(12))
             .foregroundStyle(Look.quiet)
@@ -101,10 +121,25 @@ struct AgentCard: View {
           .testButton("Agent Stop")
         } else {
           if case .finished(let answer) = loop.state { copyButton(answer) }
-          if case .stopped = loop.state, let onRetry {
-            Button("Retry", action: onRetry)
-              .buttonStyle(WordButton(isMain: true))
-              .accessibilityLabel("Retry task")
+          if case .stopped = loop.state {
+            if let diagnostics = failureDiagnostics {
+              if diagnostics.primaryActions.contains(.openAISettings), let onOpenAISettings {
+                Button("AI settings", action: onOpenAISettings)
+                  .buttonStyle(WordButton())
+                  .accessibilityLabel("Open AI settings")
+              } else if diagnostics.primaryActions.contains(.openAccessibilitySettings),
+                let onOpenAccessibilitySettings
+              {
+                Button("Accessibility settings", action: onOpenAccessibilitySettings)
+                  .buttonStyle(WordButton())
+                  .accessibilityLabel("Open Accessibility settings")
+              }
+            }
+            if let onRetry {
+              Button("Retry", action: onRetry)
+                .buttonStyle(WordButton(isMain: true))
+                .accessibilityLabel("Retry task")
+            }
           }
           if isCard {
             Button { loop.clear() } label: { Image(systemName: "xmark") }
@@ -122,12 +157,19 @@ struct AgentCard: View {
     let liveStatus = observationStatus().trimmingCharacters(in: .whitespacesAndNewlines)
     return switch phase {
     case .idle: ""
+    case .startingMic: "Starting microphone on this Mac"
     case .typing: "Drafting"
     case .listening: "Microphone live"
     case .transcribing: "Local processing on this Mac"
-    case .preparing:
-      liveStatus.isEmpty ? "Remote request · waiting for next step" : liveStatus
-    case .acting(let target, let detail):
+    case .preparing(_, let prepOrigin):
+      if !liveStatus.isEmpty {
+        liveStatus
+      } else if case .remoteProvider(let name) = prepOrigin, let name, !name.isEmpty {
+        "Waiting for \(name) response"
+      } else {
+        "Remote request · waiting for next step"
+      }
+    case .acting(let target, let detail, _):
       if !liveStatus.isEmpty {
         liveStatus
       } else if let target, !detail.lowercased().contains(target.lowercased()) {
@@ -139,7 +181,7 @@ struct AgentCard: View {
     case .needsInput: "Paused until you answer"
     case .completed: "Result returned"
     case .cancelled: "No further actions"
-    case .failed: "Action stopped with an error"
+    case .failed: failureDiagnostics?.category.subtitle ?? "Task stopped with an error"
     }
   }
 
@@ -216,20 +258,59 @@ struct AgentCard: View {
     case .finished(let answer):
       long(answer, Look.ours(13.5), limit: 240)
     case .stopped(let reason):
-      let isFailure: Bool = {
-        if case .failed = phase { return true }
-        return false
-      }()
-      HStack(alignment: .top, spacing: 8) {
-        Image(systemName: isFailure ? "exclamationmark.triangle.fill" : "stop.circle")
-          .font(Look.ours(12.5, .semibold))
-          .foregroundStyle(isFailure ? Look.danger : Look.quiet)
-          .padding(.top, 1)
-        Text(reason)
-          .font(Look.ours(13))
-          .foregroundStyle(Look.ink)
-          .textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
+      let diagnostics = failureDiagnostics
+      let isFailure = diagnostics != nil
+      let displayReason = diagnostics?.safeSummary ?? FailureDiagnostics.sanitize(reason, maxLength: 260)
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
+          Image(systemName: isFailure ? "exclamationmark.triangle.fill" : "stop.circle")
+            .font(Look.ours(12.5, .semibold))
+            .foregroundStyle(isFailure ? Look.danger : Look.quiet)
+            .padding(.top, 1)
+          VStack(alignment: .leading, spacing: 4) {
+            Text(displayReason)
+              .font(Look.ours(13))
+              .foregroundStyle(Look.ink)
+              .textSelection(.enabled)
+              .fixedSize(horizontal: false, vertical: true)
+            if let diagnostics {
+              Text(diagnostics.recoveryHint)
+                .font(Look.ours(11.5))
+                .foregroundStyle(Look.quiet)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+        }
+        if let diagnostics {
+          HStack(spacing: 10) {
+            Button(showsDiagnostics ? "Hide diagnostics" : "Diagnostics") {
+              showsDiagnostics.toggle()
+            }
+            .buttonStyle(.plain)
+            .font(Look.ours(11, .medium))
+            .foregroundStyle(Look.falls)
+            .accessibilityHint("Shows or hides privacy-safe error details without prompts, keys, or screen contents.")
+            Button(copiedDiagnostics ? "Copied" : "Copy diagnostics") {
+              NSPasteboard.general.clearContents()
+              NSPasteboard.general.setString(diagnostics.diagnosticText, forType: .string)
+              copiedDiagnostics = true
+            }
+            .buttonStyle(.plain)
+            .font(Look.ours(11, .medium))
+            .foregroundStyle(Look.quiet)
+            Spacer(minLength: 0)
+          }
+          if showsDiagnostics {
+            Text(diagnostics.diagnosticText)
+              .font(Look.mono(10.5, .regular))
+              .foregroundStyle(Look.quiet)
+              .textSelection(.enabled)
+              .fixedSize(horizontal: false, vertical: true)
+              .padding(8)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .background(Look.fill.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          }
+        }
       }
       .padding(11)
       .frame(maxWidth: .infinity, alignment: .leading)

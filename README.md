@@ -129,10 +129,12 @@ shasum -a 256 -c SHA256SUMS.txt
 - Model catalogs are fetched dynamically from OpenCode (`go/v1/models`, `v1/models`) and OpenAI (`/v1/models`) with search, caching, stale indicators, typed errors, and manual exact-ID entry. Keep the AI reasoning model choice separate from local speech transcription.
 - Missing provider credentials do **not** disable typing or local commands (`open Calculator`, known sites, web searches).
 
-## Local speech (Afterquill)
+## Local speech (Afterquill + Parakeet GGUF)
 
-- Windwake replaces Hex with a pinned, **transcription-only Afterquill** package bundled at `Contents/Resources/speech/` (`hewn`, `whisper-cli`, `hewn-whisper-helper`, `LICENSES.txt`, `manifest.json`). No `llama-completion` and no model weights are bundled in the app.
-- Speech models are downloaded or imported only on your explicit action. Curated options: **Whisper Small (q5_1, multilingual)** default (~190 MB download) and **Whisper Large v3 (q5_0, multilingual)** (~1.08 GB download).
+- Windwake replaces Hex with a pinned, **transcription-only Afterquill + Parakeet** package bundled by default at `Contents/Resources/speech/` (`hewn`, `whisper-cli`, `hewn-whisper-helper`, `parakeet-cli`, `LICENSES.txt`, `manifest.json`). No `llama-completion`, no `parakeet-server`, and no model weights are bundled in the app.
+- **Whisper (default):** powered by pinned `whisper.cpp` `v1.9.6` + `hewn`. Speech models are downloaded or imported only on your explicit action. Curated options: **Whisper Small (q5_1, multilingual)** default (~190 MB download) and **Whisper Large v3 (q5_0, multilingual)** (~1.08 GB download).
+- **Parakeet GGUF (bundled by default):** powered by pinned `mudler/parakeet.cpp` `v0.6.1` (`5c9b0fb`, MIT) built from source with pinned `ggml` (`e705c5f`, MIT) and embedded Metal shaders on Apple silicon. Supports user-supplied **Parakeet GGUF (`.gguf`)** models (e.g. `mudler/parakeet-cpp-gguf` TDT v2/v3, CTC, RNN-T, EOU; model weights keep their upstream licenses such as CC-BY-4.0 or NVIDIA Open Model License). No Parakeet weights are bundled or auto-downloaded.
+- **Parakeet limitations:** Parakeet **ONNX** (`sherpa-onnx-offline`) and Parakeet **CoreML** (`.mlmodelc`, `parakeet-coreml-cli`) are detected and validated in Settings, but their runtimes are **not** bundled by default in v0.0.4 (those formats still report `Runtime missing` unless optionally staged at build time). In addition, `parakeet-cli --json` v0.6.1 does not forward `--lang` or emit a detected language field, so `auto` transcripts carry a review-first uncertainty notice.
 - Hex-specific Whisper/Parakeet preferences are migrated cleanly with a notice (`usesParakeet` removed; never silently substitutes Parakeet). Typing works without any speech model installed.
 - Upstream note: Afterquill's `Cargo.toml` and `THIRD_PARTY_NOTICES.md` declare MIT licensing, though no standalone root `LICENSE` file is currently present in `NullKindLabs/afterquill` at pinned commit `239b15e`.
 
@@ -217,7 +219,8 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for development checks, privacy a
 - In **Accessibility** mode (default), apps that expose little or no Accessibility tree (games, custom canvases) cannot be reliably controlled; Windwake asks for guidance or stops instead of guessing coordinates. Enabling **Screenshot**, **Live**, or **Adaptive** mode adds opt-in visual capture subject to Screen Recording permission, exclusions, remote consent, and a vision-capable model.
 - Live capture is task-scoped and bounded (local change detection and frame sampling; no audio). Optional local MP4 replay recording is capped by duration/storage and never uploaded.
 - Builds are not notarized.
-- Speech helper (`scripts/build-speech-helper.sh`) requires Apple silicon build prerequisites (`cmake >= 3.20`, Rust/cargo, Xcode CLT) and upstream root `LICENSE` follow-up in `NullKindLabs/afterquill`.
+- Speech helper (`scripts/build-speech-helper.sh`) requires Apple silicon build prerequisites (`cmake >= 3.20`, `git`, Rust/cargo, Xcode CLT) and upstream root `LICENSE` follow-up in `NullKindLabs/afterquill`.
+- Default Parakeet support covers **GGUF (`.gguf`)** via pinned `parakeet-cli` (`mudler/parakeet.cpp` `v0.6.1`); Parakeet ONNX (`sherpa-onnx-offline`) and CoreML (`.mlmodelc`, `parakeet-coreml-cli`) are detected but not bundled by default. `parakeet-cli --json` v0.6.1 omits language detection and does not accept `--lang` in JSON file mode, so `auto` transcripts ask for review before running.
 - Legacy repository URL (`NullKindLabs/openfall`) and internal Swift module/bundle identifiers remain in place pending any separate repository rename.
 
 ## License
