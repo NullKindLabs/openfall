@@ -6,6 +6,7 @@ import SwiftUI
 /// structured approval details, question prompt, result, or honest error/cancel with retry.
 struct AgentCard: View {
   let loop: AgentLoop
+  var sessionSnapshot: AgentSessionSnapshot? = nil
   var isCard = true
   var isListening: () -> Bool = { false }
   var observationStatus: () -> String = { "" }
@@ -171,7 +172,8 @@ struct AgentCard: View {
         live
       } else {
         let origin = prepOrigin == .unknown ? runOrigin : prepOrigin
-        TaskPhase.providerWait(loop: loop, origin: origin).statusText
+        TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
+          .statusText
       }
     case .acting(let target, let detail, _):
       if !live.isEmpty {
@@ -192,7 +194,8 @@ struct AgentCard: View {
   private var statusSubtitleAccessibility: String {
     if case .preparing = phase, liveStatus.isEmpty {
       let origin = phase.origin == .unknown ? runOrigin : phase.origin
-      return TaskPhase.providerWait(loop: loop, origin: origin).accessibilityLabel
+      return TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
+        .accessibilityLabel
     }
     return statusSubtitle
   }

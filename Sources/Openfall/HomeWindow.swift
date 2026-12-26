@@ -182,6 +182,7 @@ struct HomeWindow: View {
       if showsActiveCard {
         AgentCard(
           loop: task,
+          sessionSnapshot: model.agentSessionSnapshot,
           isCard: false,
           isListening: { bar.isAnswering },
           observationStatus: { model.agent.observationStatus },
@@ -668,7 +669,11 @@ private struct HistoryRow: View {
   @FocusState private var isActionFocused: Bool
 
   private var status: HistoryStatus {
-    HistoryStatus.from(outcome: item.outcome, result: item.result)
+    HistoryStatus.from(
+      outcome: item.outcome,
+      result: item.result,
+      performanceSummary: item.performanceSummary
+    )
   }
 
   private var statusLabel: String { status.label(origin: item.origin) }

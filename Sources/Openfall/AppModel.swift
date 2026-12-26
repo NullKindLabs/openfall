@@ -14,7 +14,7 @@ enum KeyStore {
 @MainActor @Observable final class AppModel {
   /// One request of this session. Kept in memory only.
   struct Activity: Identifiable {
-    enum Outcome { case running, done, stopped }
+    enum Outcome { case running, done, failed, stopped }
     let id = UUID()
     let request: String
     let date = Date()
@@ -36,6 +36,9 @@ enum KeyStore {
   private(set) var activity: [Activity] = []
   /// Origin of the active or most recently started agent task, preserved after `AgentController` clears selection.
   private(set) var lastRunOrigin: TaskOrigin = .unknown
+  /// Latest coherent session snapshot from `AgentLoop.onSessionChange`, stored observably so
+  /// SwiftUI refreshes when observation-ignored inference stages change.
+  private(set) var agentSessionSnapshot: AgentSessionSnapshot?
   /// Latest measured performance feedback from local commands or agent tasks.
   private(set) var lastPerformance: PerformanceFeedback?
   var settingsPage = SettingsPage.general
@@ -275,17 +278,22 @@ enum KeyStore {
     bar.onPerformance = { [weak self] feedback in
       self?.applyPerformance(feedback)
     }
+    agentSessionSnapshot = agent.sessionSnapshot
     agent.onSessionChange = { [weak self] snapshot in
+      self?.agentSessionSnapshot = snapshot
       self?.bar.observeAgentSession(snapshot)
     }
     bar.onInstant = { [weak self] request, result in
-      self?.record(
+      guard let self else { return }
+      let performance = self.bar.performance
+      let failed = performance?.outcomeLabel == "failed"
+      self.record(
         request,
-        .done,
+        failed ? .failed : .done,
         result,
         origin: .localCommand,
-        performanceSummary: self?.bar.performance?.compactSummary,
-        performanceDetail: self?.bar.performance?.detailLine
+        performanceSummary: performance?.compactSummary,
+        performanceDetail: performance?.detailLine
       )
     }
     bar.agentOrigin = { [weak self] in self?.lastRunOrigin ?? .unknown }

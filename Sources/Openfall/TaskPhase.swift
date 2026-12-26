@@ -326,15 +326,16 @@ enum TaskPhase: Equatable, Sendable {
 
   /// Honest provider wait copy from Agent 7's observed session phase. Unknown phases stay neutral;
   /// credentials loading is authorizing, not waiting for a provider response.
-  /// Hook for UI workers: read this from QuickBar/hint surfaces and refresh when Agent 7's
-  /// `AgentSessionPhase` changes (currently `AgentLoop.inferenceStage` is observation-ignored, so
-  /// surfaces must also re-render from `onSessionChange`/an observable phase).
+  /// Pass the observable `AgentSessionSnapshot` from `onSessionChange` because
+  /// `AgentLoop.inferenceStage` is observation-ignored; `loop.sessionPhase` is the fallback.
   @MainActor static func providerWait(
     loop: AgentLoop,
+    sessionSnapshot: AgentSessionSnapshot? = nil,
     origin: TaskOrigin = .unknown
   ) -> ProviderWaitPresentation {
-    ProviderWaitPresentation.resolve(
-      stage: ProviderWaitStage(sessionPhase: loop.sessionPhase),
+    let sessionPhase = sessionSnapshot?.phase ?? loop.sessionPhase
+    return ProviderWaitPresentation.resolve(
+      stage: ProviderWaitStage(sessionPhase: sessionPhase),
       origin: origin)
   }
 
@@ -429,11 +430,10 @@ enum HistoryStatus: Equatable {
   ) -> HistoryStatus {
     switch outcome {
     case .running: .running
+    case .failed: .failed
     case .done:
-      // Local failures are recorded with `.done` by legacy callers; never label a
+      // Local failures were recorded with `.done` by legacy callers; never label a
       // `failed`/`cancelled` performance summary as Completed.
-      // Hook for UI workers: HomeWindow should pass the activity's `performanceSummary`
-      // (and AppModel should preserve a failed outcome for local errors).
       if let summary = performanceSummary {
         let parts = summary.lowercased()
           .split(separator: "·")
