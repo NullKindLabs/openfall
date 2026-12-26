@@ -74,11 +74,15 @@ struct CaptureSettingsSection: View {
     )
   }
 
+  private var resolvedActiveSessionID: UUID? {
+    activeSessionID ?? capture.activeSessionID
+  }
+
   private var eligibleSessionApps: [VisualApprovedApp] {
     if !candidateSessionApps.isEmpty {
       return candidateSessionApps.filter { !$0.isExcluded(by: capture.policy.exclusions) }
     }
-    return capture.candidateSessionApps()
+    return capture.candidateVisualSessionApps.filter { !$0.isExcluded(by: capture.policy.exclusions) }
   }
 
   private var sessionTargetIsDisplay: Bool {
@@ -91,7 +95,7 @@ struct CaptureSettingsSection: View {
   }
 
   private var canApproveSessionInSettings: Bool {
-    guard activeSessionID != nil,
+    guard resolvedActiveSessionID != nil,
       selectedModelSupportsVision,
       capture.policy.mode.usesScreenCapture
     else { return false }
@@ -312,11 +316,7 @@ struct CaptureSettingsSection: View {
               if let onRevokeSessionApp {
                 onRevokeSessionApp(app)
               } else {
-                _ = capture.revokeApprovedSessionApp(
-                  appName: app.appName,
-                  bundleID: app.bundleID,
-                  sessionID: record.sessionID
-                )
+                _ = capture.revokeSessionApp(app, sessionID: record.sessionID)
               }
             }
             .controlSize(.mini)
@@ -350,7 +350,7 @@ struct CaptureSettingsSection: View {
   }
 
   @ViewBuilder private var sessionApprovalControls: some View {
-    if let activeSessionID, capture.policy.mode.usesScreenCapture {
+    if let sessionID = resolvedActiveSessionID, capture.policy.mode.usesScreenCapture {
       VStack(alignment: .leading, spacing: 6) {
         Text("Session visual sharing")
           .font(Look.ours(11.5, .semibold))
@@ -402,7 +402,7 @@ struct CaptureSettingsSection: View {
             ? "Allow selected display for this session"
             : "Allow checked apps for this session"
         ) {
-          approveSessionInSettings(sessionID: activeSessionID)
+          approveSessionInSettings(sessionID: sessionID)
         }
         .controlSize(.small)
         .disabled(!canApproveSessionInSettings || !capture.permissionGranted)
@@ -427,22 +427,23 @@ struct CaptureSettingsSection: View {
         selectedSessionAppKeys = []
         sessionApprovalMessage = nil
       } else {
-        sessionApprovalMessage = "Session visual sharing was not granted. Review the selected model and apps."
+        sessionApprovalMessage =
+          capture.lastError
+          ?? "Session visual sharing was not granted. Review the selected model and apps."
       }
       return
     }
-    let result = capture.grantSessionVisualConsent(
-      sessionID: sessionID,
-      selection: providers.activeSelection,
+    if capture.grantConsentForActiveSession(
       approvedApps: apps,
+      sessionID: sessionID,
       approveCurrentDisplay: sessionTargetIsDisplay
-    )
-    switch result {
-    case .granted:
+    ) {
       selectedSessionAppKeys = []
       sessionApprovalMessage = nil
-    case .rejected(let denial):
-      sessionApprovalMessage = denial.localizedDescription
+    } else {
+      sessionApprovalMessage =
+        capture.lastError
+        ?? "Session visual sharing was not granted. Review the selected model and apps."
     }
   }
 
@@ -611,7 +612,11 @@ struct VisualConsentSheet: View {
         VisualApprovedApp(appName: frame.targetAppName, bundleID: frame.targetBundleID)
       )
     }
-    combined.append(contentsOf: sessionApprovalApps)
+    if sessionApprovalApps.isEmpty {
+      combined.append(contentsOf: capture.candidateVisualSessionApps)
+    } else {
+      combined.append(contentsOf: sessionApprovalApps)
+    }
     return combined.filter { app in
       guard !app.normalizedAppName.isEmpty, !app.isExcluded(by: capture.policy.exclusions) else {
         return false
@@ -631,6 +636,7 @@ struct VisualConsentSheet: View {
 
   private var canGrantSession: Bool {
     guard onGrantSession != nil,
+      capture.activeSessionID != nil,
       let effectiveSelection,
       effectiveSelection.model.isVerified,
       effectiveSelection.model.capabilities.supportsImageInput,
@@ -688,7 +694,9 @@ struct VisualConsentSheet: View {
           .foregroundStyle(Look.amber)
       }
 
-      if onGrantSession != nil && (!availableSessionApps.isEmpty || sessionTargetIsDisplay) {
+      if onGrantSession != nil, capture.activeSessionID != nil,
+        (!availableSessionApps.isEmpty || sessionTargetIsDisplay)
+      {
         VStack(alignment: .leading, spacing: 6) {
           Text(
             sessionTargetIsDisplay

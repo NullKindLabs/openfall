@@ -226,7 +226,29 @@ struct SettingsForm: View {
         Text("Used while the bar listens.")
       }
     }
-    CaptureSettingsSection(capture: model.capture, providers: model.providers)
+    if model.capture.activeSessionID != nil {
+      CaptureSettingsSection(
+        capture: model.capture,
+        providers: model.providers,
+        activeSessionID: model.capture.activeSessionID,
+        candidateSessionApps: model.capture.candidateVisualSessionApps,
+        onGrantSession: { apps in
+          model.capture.grantConsentForActiveSession(
+            approvedApps: apps,
+            sessionID: model.capture.activeSessionID,
+            approveCurrentDisplay: {
+              if case .display = model.capture.policy.target { return true }
+              return false
+            }()
+          )
+        },
+        onRevokeSessionApp: { app in
+          _ = model.capture.revokeSessionApp(app, sessionID: model.capture.activeSessionID)
+        }
+      )
+    } else {
+      CaptureSettingsSection(capture: model.capture, providers: model.providers)
+    }
   }
 }
 

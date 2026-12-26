@@ -26,7 +26,9 @@ import OpenfallCore
 
   /// Truthful sharing status descriptor combining local capture state and active upload consent.
   var visualSharingDescriptor: VisualSharingDescriptor {
-    VisualSharingDescriptor.make(
+    // Touch the observable consent summary so SwiftUI views re-evaluate visibility on consent changes.
+    _ = consentSummary
+    return VisualSharingDescriptor.make(
       consent: consentStore.current(),
       status: status,
       policy: policy,

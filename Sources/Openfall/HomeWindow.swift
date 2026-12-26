@@ -30,7 +30,7 @@ struct HomeWindow: View {
           .padding(.top, 12)
           .padding(.bottom, 10)
 
-        if model.capture.status.showsPill {
+        if model.capture.shouldShowSharingIndicator {
           HStack {
             CaptureStatusPill(capture: model.capture)
             Spacer(minLength: 0)
@@ -104,7 +104,18 @@ struct HomeWindow: View {
     ) {
       VisualConsentSheet(
         capture: model.capture,
-        selection: model.capture.pendingConsentSelection ?? model.providers.activeSelection
+        selection: model.capture.pendingConsentSelection ?? model.providers.activeSelection,
+        sessionApprovalApps: model.capture.candidateVisualSessionApps,
+        onGrantSession: { approvedApps in
+          model.capture.grantConsentForActiveSession(
+            approvedApps: approvedApps,
+            sessionID: model.capture.activeSessionID,
+            approveCurrentDisplay: {
+              if case .display = model.capture.policy.target { return true }
+              return false
+            }()
+          )
+        }
       ) { approved, requestID in
         if let requestID {
           task.resolveVisualConsent(id: requestID, approved: approved)

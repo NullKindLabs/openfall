@@ -6,11 +6,13 @@ Scope of Agent 5 deliverables:
 
 - `Sources/OpenfallCore/VisualConsent.swift` — core consent scopes, session target binding, store expiration/revocation, upload gate, entitlement token, multimodal request builders.
 - `Sources/OpenfallCore/VisualSessionConsent.swift` — prompt deduplication tracker, privacy copy, visible sharing descriptor.
-- `Sources/Openfall/ScreenCaptureController+SessionConsent.swift` — app-side extension API (`@MainActor extension ScreenCaptureController`), safe to compile from a separate file without touching `ScreenCaptureController.swift`.
+- `Sources/Openfall/ScreenCaptureController.swift` — controller lifecycle, task/session boundaries, planning/gate/upload enforcement, prompt tracker, and instant revocation.
+- `Sources/Openfall/ScreenCaptureController+SessionConsent.swift` — app-side extension API (`@MainActor extension ScreenCaptureController`), kept access-control safe in its own file.
 - `Sources/Openfall/ScreenCaptureViews.swift` — settings consent/session approval controls, visible sharing indicator, consent sheet, local replay disclosure.
+- `Sources/Openfall/HomeWindow.swift` / `Sources/Openfall/SettingsPages.swift` — visible sharing pill and explicit session approval/revoke wiring.
 - `Tests/OpenfallCoreTests/VisualConsentSessionTests.swift` — dedicated offline tests (registered in `Tests/OpenfallCoreTests/main.swift`).
 
-**`Sources/Openfall/ScreenCaptureController.swift` is owned by Agent 3 and was not edited by Agent 5.** The committed capture work still needs the wiring below before session-scoped consent works end-to-end in the app.
+Sections 4–5 controller/view wiring is applied in this change. Because `AppModel.swift`/`QuickBar.swift` are concurrently owned by another worker, the remaining app-level session lifecycle and provider-selection callback hooks are documented in section 7 for final integration. Controller-side enforcement already fails closed if those callbacks are missed.
 
 ---
 
@@ -53,7 +55,7 @@ Scope of Agent 5 deliverables:
 | Event | Implementation | Result |
 | --- | --- | --- |
 | User revoke all / Stop & Revoke | `revokeAllConsent()` / `instantRevokeAllSharing()` / `VisualConsentStore.revokeAll(reason:)` | Clears active record (`.once`, `.task`, `.session`, `.provider`), bumps controller consent/state generations, clears pending preview, stops capture; reason `.revokedByUser`. |
-| Session ends | `revokeSession(id)` / extension `expireVisualSession(id, reason: .sessionEnded)` (wiring below) | Clears matching `.session`; reason `.sessionEnded`; provider opt-in preserved. |
+| Session ends | `revokeSession(id)` / `endVisualSession(id:)` / extension `expireVisualSession(id, reason: .sessionEnded)` | Clears matching `.session`; reason `.sessionEnded`; provider opt-in preserved. |
 | Task ends | `revokeTask(taskID)`, `revokeTaskScopedConsent()`, tracker `resetForTaskEnd(taskID)` | Clears task/once only; preserves `.session` and `.provider`. |
 | User removes approved app | `revokeAppFromSession(appName:bundleID:sessionID:)` | Removes one entry; if no apps and no display scope remain, clears session with `.lastApprovedAppRemoved`. Fixed targets contain only the pinned app so removal expires. |
 | Account disconnected | `revokeAccount(account)` (existing `revokeConsent(for:)`) | Clears all consent bound to that account; reason `.accountDisconnected`. |
@@ -190,13 +192,13 @@ Existing methods remain (`grantOnce`, `grantForTask`, `grantForProvider`, `revok
 - `candidateSessionApps(fallbackAppName:allowedApps:) -> [VisualApprovedApp]` — deduped eligible apps from pending frame/available apps/allowed names, filtering exclusions.
 - `authorizeVisualFrame(frame:selection:activeTaskID:activeSessionID:allowedTargetApps:now:)` — convenience wrapper forwarding `activeSessionID` to `VisualUploadGate.authorize`.
 
-Access-control rule: the extension can only read `consentStore`, `policy`, `status`, `pendingPreviewFrame`, `pendingConsentSelection`, `pendingConsentTaskID`, `pendingConsentRequestID`, `showsConsentSheet`, `availableApps`, `currentSelection`, and call `dismissPendingPreview()`, `revokeAllConsent()`, `emergencyStop`, `captureSinglePreview()`. It cannot touch private `clearPendingConsent`, `consentGeneration`, `stateGeneration`, `activeTaskID`, pending-state setters, or `lastAuthorized*`. Session grant/revoke lifecycle methods that must mutate those belong in `ScreenCaptureController.swift` (Agent 3), below. Keep all listed members at least internal (not `private`).
+Access-control rule: the extension can only read `consentStore`, `policy`, `status`, `consentSummary`, `pendingPreviewFrame`, `pendingConsentSelection`, `pendingConsentTaskID`, `pendingConsentRequestID`, `showsConsentSheet`, `availableApps`, `currentSelection`, and call `dismissPendingPreview()`, `revokeAllConsent()`, `emergencyStop`, `captureSinglePreview()`. It cannot touch private `clearPendingConsent`, `consentGeneration`, `stateGeneration`, `activeTaskID`, `activeSessionID`, pending-state setters, tracker mutation, or `lastAuthorized*`. Session grant/revoke lifecycle methods that must mutate those live in `ScreenCaptureController.swift` (see section 4). Keep all listed members at least internal (not `private`).
 
 ---
 
-## 4. Exact required `ScreenCaptureController.swift` wiring (Agent 3)
+## 4. Applied `ScreenCaptureController.swift` wiring (contract preserved)
 
-All snippets assume the existing private fields and helper methods in `ScreenCaptureController.swift`.
+Implemented in `Sources/Openfall/ScreenCaptureController.swift` against the existing private fields/helpers. All invariants below remain required and are covered by regression/static tests.
 
 ### 4.1 Add stored state
 
@@ -323,7 +325,7 @@ func revokeSessionApp(_ app: VisualApprovedApp, sessionID: UUID? = nil) -> Bool 
 
 ### 4.4 Policy `didSet` wiring
 
-Current committed `didSet` still calls `consentStore.revokeNonProviderConsent()` on target change and does not expire on mode switches or prune session apps on exclusion changes. Required changes:
+The applied `didSet` captures `previous`, expires on mode switches, prunes session apps on exclusion changes, and does not call `revokeNonProviderConsent()` on target change:
 
 1. At the start of `didSet` after `persistPolicy()` capture `let previous = oldValue`.
 2. On any `policy.mode` change, reset tracker pending/auto state and expire task/session consent; on target change expire task/session consent; on exclusion change prune session approved apps. Use the extension transition hook once:
@@ -369,7 +371,7 @@ if handleProviderSelectionChange(to: currentSelection()) {
 
 ### 4.6 Task boundaries must preserve session consent
 
-Current committed controller calls `consentStore.revokeNonProviderConsent()` in `beginTask`, `emergencyStop`, `stopCapture(taskID:)` and on target rebind, which destroys `.session` unnecessarily. Required behavior:
+The applied task/session boundaries preserve `.session`/`.provider` (no `revokeNonProviderConsent()` in `beginTask`, `emergencyStop`, `stopCapture(taskID:)`, or target rebind):
 
 - `beginTask`: replace `consentStore.revokeNonProviderConsent()` with `revokeTaskScopedConsent()` (clears old `.once`/`.task`), reset `visualConsentPromptTracker.resetForTaskEnd(previousTaskID)` if known (or preserve session-scoped declined keys; `resetAll` only when session changed), clear pending preview as existing, bump `consentGeneration`/lastAuthorized fields as existing, set new task/target. **Preserve active `.session` and `.provider`.**
 - `stopCapture(taskID:reason:)` / `endTask(taskID:reason:)`: call `consentStore.revokeTask(taskID)`, revoke task-scoped `.once` if needed (`revokeTaskScopedConsent()` when finishing current task), `visualConsentPromptTracker.resetForTaskEnd(taskID)`, bump generations/clear pending as existing. **Do not clear `.session` or `.provider` on task end.** In-flight uploads must fail via generation/consent check.
@@ -503,7 +505,7 @@ Also before setting pending fields on grant paths clear tracker request as descr
 
 ### 4.8 `confirmUploadStillAllowed` pre-upload revalidation (critical instant-revoke fix)
 
-The committed method only checks `lastAuthorizedConsentGeneration` and, when a record exists, `matchesTaskOrProvider`; it returns true when consent was revoked to nil, and it returns false for valid `.session` consent. Replace the final consent block with:
+The applied method fails closed on nil/revoked/expired consent, rechecks selection/policy, active session/task/scope/destination, freshness/exclusions/apps, and one-shot consumption. Final consent block:
 
 ```swift
 // Source/mode checks (keep existing live/screenshot guards; Adaptive accepts both):
@@ -551,9 +553,9 @@ If UI/AgentController calls extension methods directly (`expireVisualSession`, `
 
 ---
 
-## 5. Required SwiftUI/AppModel wiring (outside Agent 5-owned files)
+## 5. Applied SwiftUI / parent wiring
 
-`ScreenCaptureViews.swift` now supports session approval UI, but it is opt-in through parameters and parent gating:
+`ScreenCaptureViews.swift`, `HomeWindow.swift`, and `SettingsPages.swift` now wire session approval directly through the controller's `activeSessionID`/`grantConsentForActiveSession`/`revokeSessionApp` APIs (so pending state, generations, tracker resolution, and errors all update). `HomeWindow` passes `candidateVisualSessionApps` and `onGrantSession` to `VisualConsentSheet`; `SettingsPages` passes session wiring when `capture.activeSessionID != nil` and falls back to the controller's built-in session controls otherwise. Because `AppModel.swift`/`AgentController.swift`/`QuickBar.swift` are owned by another worker, their session lifecycle callbacks remain the integration hooks listed in section 7.
 
 1. **Pass real session ID and callbacks to Settings** in `Sources/Openfall/SettingsPages.swift`:
 
@@ -642,27 +644,38 @@ Coverage includes:
 - Session revocation by ID/nil, observer notifications, per-app removal/expiry, account disconnect, task/once/provider preservation across task/session boundaries (including the `revokeSession` pattern-precedence regression).
 - `approveAppsInSession` never creates/widens fixed targets, rejects excluded/empty, preserves bundle pins, strengthens unpinned entries.
 - One-shot/task/provider semantics (atomic consume, non-consumption on rejected frames/targets/models, repeated task frames, provider target/sensitive/exclusion gates).
-- Prompt tracker dedupe/decline/explicit retry/blocked checks/display/fixed target validation, Live prompt/no-implied-upload/suppression, selection expiry during planning, task reset.
+- Prompt dedupe/decline/explicit retry/blocked checks/display/fixed target validation, Live prompt/no-implied-upload/suppression, selection expiry during planning, task reset.
+- Regression: prompt dedupe across window-title updates/one pending sheet and switching approved vs unapproved (declined) apps without losing approvals.
+- Regression: revoke/account-disconnect between planning and upload fails closed for session/task/once/provider (one-shot not consumed by rejected upload).
+- Regression: switching approved apps across task IDs authorizes without re-prompting; unapproved app and removed app denied; revoking one app preserves narrower remaining approval and revoking last expires.
+- Static controller/view contract: policy/task/target boundaries preserve `.session`/`.provider`, `prepareVisualContext` tracks dedupe/prompt decisions, `confirmUploadStillAllowed` fails closed on nil/revoked/direct-mutated consent, active session/task/scope/destination/freshness/one-shot checks, extension access control, HomeWindow/SettingsPages session wiring.
 - Descriptor/pill/accessibility state + privacy copy (local-only replay vs sampled frames, no implicit Live upload, expiration text, approved apps).
 - Codable round-trip of session records authorizing through the gate.
-- Static source access-control checks: extension imports `OpenfallCore` (not `@testable`), never touches private controller field names/assignments; required controller internal members exist; `AuthorizedVisualFrame` has no public init and retains internal gate-only init. Tests may replace this with a compile-only extension target on macOS if desired.
+- Static source access-control checks: extension imports `OpenfallCore` (not `@testable`), never touches private controller field names/assignments; required controller internal members exist; `AuthorizedVisualFrame` has no public init and retains internal gate-only init.
 
 Offline Swift note: the provided Linux toolchain at `/home/prakhar-pandey/dev/.tools/swift/usr/bin` is Swift 6.1.2 while `Package.swift` declares tools 6.2/macOS 26, so `swift build/test` cannot run directly there. Dedicated core tests can be compiled/run with `swiftc` against `Sources/OpenfallCore` plus the test file and a small main runner using the local Swift compatibility library; on macOS 26/Swift 6.2 run `swift run OpenfallChecks` and `scripts/check-capture-offline.sh`. The SwiftUI app target requires macOS/AppKit/SwiftUI and was not built in the Linux environment.
 
 ---
 
-## 7. Known gaps / integration checklist
+## 7. Status, remaining integration hooks, and verification gaps
 
-- **Controller wiring is not yet applied.** `ScreenCaptureController.swift` is Agent 3-owned and unmodified here; until sections 4.1–4.9 land, session scope is enforced in `OpenfallCore` and unit-tested, but the committed controller:
-  - has no `activeSessionID`/`visualConsentPromptTracker` stored state;
-  - planning still calls `matchesForPlanning` (ignores `.session`);
-  - `VisualUploadGate.authorize` calls omit `activeSessionID` (session consent fails closed);
-  - `confirmUploadStillAllowed` calls `matchesTaskOrProvider` and returns true if consent is nil (needs section 4.8);
-  - task/session boundaries call `revokeNonProviderConsent`, which destroys `.session` on task end/target rebind;
-  - has no `grantConsentForActiveSession` method clearing pending state/resolving tracker;
-  - lacks selection/policy transition hooks and tracker prompt integration.
-- **SwiftUI/AppModel wiring is not yet applied**: `HomeWindow` still hides the pill via `status.showsPill` and doesn't pass `sessionApprovalApps`/`onGrantSession`; `SettingsPages` doesn't pass `activeSessionID`/callbacks; no `activeSessionID` is exposed yet from `AgentSession`/`AppModel`. Views compile on macOS Swift 6.2 only and were syntax/static checked here, not built in Xcode/SwiftUI on Linux.
-- **Provider opt-in persistence:** `.provider` is an explicit user choice to share across tasks/sessions for one account/provider/model; it is preserved across task/session/mode/target changes (still fully gated by exclusions/sensitivity/target/vision checks) and expires on any account/provider/model selection change, disconnect, revoke, or Accessibility. If product wants mode/target changes to expire provider opt-in too, change `expireForModeChange`/`expireForTargetChange` callers to `revokeAll` or add an explicit provider expiry; current tests lock the documented behavior.
-- **Display session UI:** core store/gate supports explicit display approval, views expose display approval when `activeSessionID` and `onGrantSession` are wired with `approveCurrentDisplay`, but no app surface currently selects a display target/session coordinator by default; manual wiring required as in section 5.
+### Applied in this change
+
+- **Controller lifecycle/enforcement:** `activeSessionID`, `visualConsentPromptTracker`, consumed-one-shot snapshot state, `beginVisualSession(id:)`, `endVisualSession(id:)`, `grantConsentForActiveSession(...)`, `revokeSessionApp(_:sessionID:)`, and `candidateVisualSessionApps`. `prepareVisualContext` uses `matchesForSessionPlanning` and session-aware pending-preview matching, forwards `activeSessionID` to `VisualUploadGate.authorize`, evaluates the prompt tracker for both local-only and gate-required flows, and records one-shot consumption. `confirmUploadStillAllowed` fails closed on nil/revoked/direct-mutated consent and rechecks current selection/policy, task, target scope/app/exclusions, freshness, destination account/provider/model, active session binding, and consumed one-shot frame ID/reason. Policy `didSet`, task boundaries, target rebind, and selection/account expiration preserve narrower approvals and never wipe `.session`/`.provider` on task end or target rebuild. Accessibility mode records `.accessibilityMode`; Live mode never grants via escalation or falls back to still capture.
+- **Views:** `HomeWindow` shows `CaptureStatusPill` whenever `capture.shouldShowSharingIndicator` and passes `candidateVisualSessionApps` + `onGrantSession` to `VisualConsentSheet`. `CaptureSettingsSection` resolves `activeSessionID` from the controller, calls `grantConsentForActiveSession`/`revokeSessionApp` directly when parent callbacks are absent, and shows explicit per-app session approvals with remove buttons. `SettingsPages` supplies explicit session wiring whenever a session is active. Consent sheet/session controls disable session approval without a real active session; local replay disclosure remains separate from sampled frames.
+- **Tests:** dedicated core regression tests cover prompt dedupe/pending suppression/decline, revoke between planning/upload for session/task/once/provider/account, switching approved vs unapproved apps across tasks, preserving narrower approvals, and static controller/view/extension wiring including fail-closed confirm logic.
+
+### Remaining hooks for final app integration (owned by concurrent `AppModel.swift` / `QuickBar.swift` / `AgentController.swift` worker)
+
+1. **Real session lifecycle:** expose the actual app/agent session UUID (the `AgentSession` lifetime, **not** `activeTaskID`) and call `capture.beginVisualSession(id:)` when a session starts (before its first task) and `capture.endVisualSession(id:)` on every session end/cancel/quit/reset path. Do not call them per task, or session approvals will be destroyed at task boundaries. The controller's own `willTerminateNotification` observer also expires the active session and stops capture. `AgentController.finish/stopIfUsing` should pair `capture.endVisualSession(id:)` with stopping the task.
+2. **Provider/account/model selection changes:** when the UI/provider controller changes provider, ChatGPT profile/account, or model, call `capture.handleProviderSelectionChange(to: newSelection)` so visible sharing status expires immediately and switching back cannot resurrect consent. `AppModel.onDisconnectAccount` already calls `capture.revokeConsent(for:)`; the controller now expires/matches account-bound consent and invalidates in-flight snapshots. As defense in depth, the controller revalidates selection and policy itself before planning, gate authorization, and upload confirmation, so a missed UI callback still fails closed.
+3. **Other status surfaces:** any remaining QuickBar/toolbar status consumer should use `capture.shouldShowSharingIndicator` / `capture.visualSharingDescriptor` (not `status.showsPill`) so active session consent and pending review stay visible when capture is idle or paused. `AppModel.pendingConsentSummary` already reads the descriptor.
+4. **Session ID observation:** `activeSessionID` is controller-owned with `private(set)`; `beginVisualSession`/`endVisualSession` call `refreshStatus()`, so wired views refresh. Final integration should ensure `AgentSession` creation/end routes through those methods rather than mutating controller state directly.
+
+### Known non-blocking gaps / product notes
+
+- **Provider opt-in persistence:** `.provider` is an explicit user choice to share across tasks/sessions for one account/provider/model; it is preserved across task/session/mode/target changes (still fully gated by exclusions/sensitivity/target/vision checks) and expires on any account/provider/model selection change, disconnect, revoke, or Accessibility. Current tests lock this documented behavior.
 - **Prompt tracker pending model:** only one pending consent prompt exists at a time (by design for one sheet); requesting another scope while a prompt is pending returns `.alreadyPending(existingID)` until resolved rather than stacking sheets.
-- **Access control:** full app compile of `ScreenCaptureController+SessionConsent.swift` against the controller cannot be performed on Linux because `AppKit`/`ScreenCaptureKit` targets are macOS-only; source-level access assertions in dedicated tests verify no private-member access and that extension-required members remain internal. Re-run a macOS Swift 6.2 build after Agent 3 wiring (or our extension will fail to compile if required members are made `private`).
+- **Display approval UI:** core/store/gate and Settings/Sheet support explicit display approval when a display target is selected and `approveCurrentDisplay` is wired; the default/new-user target remains front task window, and no default startup flow auto-selects a display.
+- **macOS verification:** `scripts/check-capture-offline.sh`, `scripts/check-v005-ui.sh`, and core `VisualConsentSessionTests` run on Linux. The SwiftUI/AppKit app target (`ScreenCaptureController.swift` + extension + views) was syntax-parsed and statically checked with the bundled Swift 6.1.2 toolchain, not built with macOS 26/Swift 6.2/ScreenCaptureKit here. Re-run `swift run OpenfallChecks` plus a macOS Xcode/SwiftPM build after final integration, especially to validate `ScreenCaptureKit` conditional compilation around live-session changes.
+- **Access control:** `ScreenCaptureController+SessionConsent.swift` remains separate and access-control tested: it does not touch private controller state/generations/tracker; required controller members remain internal (`activeSessionID` getter, `consentStore`, `policy`, pending preview fields, `dismissPendingPreview`, `revokeAllConsent`, `emergencyStop`, `captureSinglePreview`) so the extension continues to compile against the controller.

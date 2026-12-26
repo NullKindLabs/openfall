@@ -16,17 +16,20 @@ import OpenfallCore
     didSet {
       guard policy != oldValue else { return }
       persistPolicy()
+      let previous = oldValue
       if policy.mode == .accessibility {
         stateGeneration &+= 1
         consentGeneration &+= 1
-        consentStore.revokeAll()
+        consentStore.revokeAll(reason: .accessibilityMode)
         clearPendingConsent(notifyDismissed: true)
         resetLiveStreamState()
         scheduleLiveSessionStop(reason: "Switched to Accessibility-only mode.", abortedForSensitivity: false)
         lastAuthorizedConsentGeneration = nil
         lastAuthorizedStateGeneration = nil
         lastAuthorizedCapturedAt = nil
-      } else if policy.mode == .screenshot && oldValue.mode.streamsLive {
+        lastAuthorizedConsumedOnce = false
+        lastAuthorizedOnceFrameID = nil
+      } else if policy.mode == .screenshot && previous.mode.streamsLive {
         stateGeneration &+= 1
         if pendingPreviewFrame?.source == .liveSample {
           clearPendingConsent(notifyDismissed: true)
@@ -35,7 +38,9 @@ import OpenfallCore
         scheduleLiveSessionStop(reason: "Switched to still Screenshot mode.", abortedForSensitivity: false)
         lastAuthorizedStateGeneration = nil
         lastAuthorizedCapturedAt = nil
-      } else if policy.mode == .live && oldValue.mode != .live {
+        lastAuthorizedConsumedOnce = false
+        lastAuthorizedOnceFrameID = nil
+      } else if policy.mode == .live && previous.mode != .live {
         stateGeneration &+= 1
         if pendingPreviewFrame?.source == .still {
           clearPendingConsent(notifyDismissed: true)
@@ -43,32 +48,41 @@ import OpenfallCore
         resetLiveStreamState()
         lastAuthorizedStateGeneration = nil
         lastAuthorizedCapturedAt = nil
+        lastAuthorizedConsumedOnce = false
+        lastAuthorizedOnceFrameID = nil
         scheduleLiveSessionStop(reason: "Switched to Live capture mode.", abortedForSensitivity: false)
         restartLiveStreamIfTaskActive()
-      } else if policy.mode == .adaptive && oldValue.mode == .live && !policy.effectiveLocalReplayRecordingEnabled {
+      } else if policy.mode == .adaptive && previous.mode == .live && !policy.effectiveLocalReplayRecordingEnabled {
         stateGeneration &+= 1
         resetLiveStreamState()
         lastAuthorizedStateGeneration = nil
         lastAuthorizedCapturedAt = nil
+        lastAuthorizedConsumedOnce = false
+        lastAuthorizedOnceFrameID = nil
         scheduleLiveSessionStop(reason: "Switched to Adaptive mode.", abortedForSensitivity: false)
-      } else if policy.target != oldValue.target {
+      } else if policy.target != previous.target {
         stateGeneration &+= 1
         consentGeneration &+= 1
-        consentStore.revokeNonProviderConsent()
+        // `handleCapturePolicyChange(from:to:)` expires task/once/session consent with
+        // `.targetChanged` while preserving explicit `.provider` opt-in.
         clearPendingConsent(notifyDismissed: true)
         activeTarget = nil
         resetLiveStreamState()
         lastAuthorizedConsentGeneration = nil
         lastAuthorizedStateGeneration = nil
         lastAuthorizedCapturedAt = nil
-        if oldValue.mode.streamsLive {
+        lastAuthorizedConsumedOnce = false
+        lastAuthorizedOnceFrameID = nil
+        if previous.mode.streamsLive {
           scheduleLiveSessionStop(reason: "Capture target changed.", abortedForSensitivity: false)
         }
         restartLiveStreamIfTaskActive()
-      } else if policy.exclusions != oldValue.exclusions {
+      } else if policy.exclusions != previous.exclusions {
         stateGeneration &+= 1
         lastAuthorizedStateGeneration = nil
         lastAuthorizedCapturedAt = nil
+        lastAuthorizedConsumedOnce = false
+        lastAuthorizedOnceFrameID = nil
         resetLiveStreamState()
         if let frame = pendingPreviewFrame,
           policy.exclusions.isExcludedWindow(
@@ -81,16 +95,35 @@ import OpenfallCore
         }
         scheduleLiveSessionStop(reason: "Capture exclusions changed.", abortedForSensitivity: false)
         restartLiveStreamIfTaskActive()
-      } else if policy.requiresLiveStreamRestart(comparedTo: oldValue) {
+      } else if policy.requiresLiveStreamRestart(comparedTo: previous) {
         stateGeneration &+= 1
         lastAuthorizedStateGeneration = nil
         lastAuthorizedCapturedAt = nil
+        lastAuthorizedConsumedOnce = false
+        lastAuthorizedOnceFrameID = nil
         resetLiveStreamState()
-        let reason = policy.effectiveLocalReplayRecordingEnabled != oldValue.effectiveLocalReplayRecordingEnabled
+        let reason = policy.effectiveLocalReplayRecordingEnabled != previous.effectiveLocalReplayRecordingEnabled
           ? (policy.effectiveLocalReplayRecordingEnabled ? "Local replay recording turned on." : "Local replay recording turned off.")
           : "Capture stream settings changed."
         scheduleLiveSessionStop(reason: reason, abortedForSensitivity: false)
         restartLiveStreamIfTaskActive()
+      }
+      let expired = handleCapturePolicyChange(from: previous, to: policy)
+      if expired || previous.mode != policy.mode || previous.target != policy.target
+        || previous.exclusions != policy.exclusions
+      {
+        consentGeneration &+= 1
+        lastAuthorizedConsentGeneration = nil
+        lastAuthorizedStateGeneration = nil
+        lastAuthorizedCapturedAt = nil
+        lastAuthorizedConsumedOnce = false
+        lastAuthorizedOnceFrameID = nil
+      }
+      if previous.mode != policy.mode {
+        visualConsentPromptTracker.resetAll()
+        if pendingConsentRequestID != nil {
+          clearPendingConsent(notifyDismissed: true)
+        }
       }
       refreshConsentSummary()
       refreshStatus()
@@ -127,6 +160,10 @@ import OpenfallCore
   @ObservationIgnored var onConsentSheetRequested: (() -> Void)?
 
   @ObservationIgnored private var activeTaskID: UUID?
+  @ObservationIgnored private(set) var activeSessionID: UUID?
+  @ObservationIgnored let visualConsentPromptTracker = VisualConsentPromptTracker()
+  @ObservationIgnored private var lastAuthorizedConsumedOnce = false
+  @ObservationIgnored private var lastAuthorizedOnceFrameID: UUID?
   @ObservationIgnored private var activeTarget: ActiveCaptureTarget?
   @ObservationIgnored private var activeAllowedApps: Set<String> = []
   @ObservationIgnored private var declinedTaskIDs: Set<UUID> = []
@@ -158,7 +195,12 @@ import OpenfallCore
         object: nil,
         queue: .main
       ) { [weak self] _ in
-        MainActor.assumeIsolated { self?.emergencyStop(reason: "Windwake is quitting.") }
+        MainActor.assumeIsolated {
+          if let sessionID = self?.activeSessionID {
+            self?.endVisualSession(id: sessionID)
+          }
+          self?.emergencyStop(reason: "Windwake is quitting.")
+        }
       }
     #endif
   }
@@ -242,6 +284,142 @@ import OpenfallCore
     #endif
   }
 
+  // MARK: Visual Session Lifecycle
+
+  /// Binds scoped session consent to the real app/agent session ID. Never grants or creates consent.
+  func beginVisualSession(id: UUID) {
+    if let previous = activeSessionID, previous != id {
+      endVisualSession(id: previous)
+    } else if let record = consentStore.current(),
+      case .session(let existingID, _, _, _, _, _) = record.scope,
+      existingID != id
+    {
+      _ = expireVisualSession(existingID, reason: .sessionEnded)
+      visualConsentPromptTracker.resetAll()
+    }
+    if activeSessionID != id {
+      consentGeneration &+= 1
+      lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
+    }
+    activeSessionID = id
+    visualConsentPromptTracker.resetAll()
+    refreshConsentSummary()
+    refreshStatus()
+  }
+
+  /// Ends the active session: expires only matching `.session` consent, preserves explicit `.provider`
+  /// opt-in, invalidates in-flight uploads/previews, and stops live capture.
+  func endVisualSession(id: UUID) {
+    if activeSessionID == id { activeSessionID = nil }
+    visualConsentPromptTracker.resetAll()
+    if expireVisualSession(id, reason: .sessionEnded) {
+      // expireVisualSession already revoked the store and dismissed any pending preview.
+    } else {
+      clearPendingConsent(notifyDismissed: true)
+    }
+    consentGeneration &+= 1
+    stateGeneration &+= 1
+    lastAuthorizedConsentGeneration = nil
+    lastAuthorizedStateGeneration = nil
+    lastAuthorizedCapturedAt = nil
+    lastAuthorizedConsumedOnce = false
+    lastAuthorizedOnceFrameID = nil
+    resetLiveStreamState()
+    scheduleLiveSessionStop(reason: "Session ended.", abortedForSensitivity: false)
+    refreshConsentSummary()
+    refreshStatus()
+  }
+
+  /// Deduplicated, exclusion-filtered candidate apps for active-session approval, including
+  /// the currently pending preview app and every app allowed in the active task.
+  var candidateVisualSessionApps: [VisualApprovedApp] {
+    candidateSessionApps(
+      fallbackAppName: pendingPreviewFrame?.targetAppName ?? activeTarget?.appName,
+      allowedApps: activeAllowedApps
+    )
+  }
+
+  /// Explicitly approves scoped session visual sharing for checked apps (or the selected
+  /// display when `approveCurrentDisplay` is true). Clears pending state and resolves any
+  /// pending prompt tracker request only on success.
+  @discardableResult
+  func grantConsentForActiveSession(
+    approvedApps: [VisualApprovedApp],
+    sessionID: UUID? = nil,
+    approveCurrentDisplay: Bool = false
+  ) -> Bool {
+    guard let sessionID = sessionID ?? activeSessionID else {
+      lastError = "No active session for session-scoped visual sharing."
+      return false
+    }
+    guard let selection = pendingConsentSelection ?? currentSelection() else {
+      lastError = "Select a verified vision-capable model before approving session visual sharing."
+      return false
+    }
+    if let frame = pendingPreviewFrame,
+      !isFrameEligibleForConsent(frame: frame, selection: selection, expectedTaskID: pendingConsentTaskID)
+    {
+      lastError = "This preview is no longer eligible for session approval. Capture a fresh preview."
+      clearPendingConsent(notifyDismissed: false)
+      return false
+    }
+    let result = grantSessionVisualConsent(
+      sessionID: sessionID,
+      selection: selection,
+      approvedApps: approvedApps,
+      approveCurrentDisplay: approveCurrentDisplay
+    )
+    switch result {
+    case .granted:
+      let resolvedID = pendingConsentRequestID
+      pendingConsentReason = nil
+      pendingConsentRequestID = nil
+      showsConsentSheet = false
+      if let resolvedID {
+        _ = visualConsentPromptTracker.resolve(requestID: resolvedID, approved: true)
+      }
+      lastError = nil
+      lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
+      refreshConsentSummary()
+      refreshStatus()
+      return true
+    case .rejected(let denial):
+      lastError = denial.localizedDescription
+      refreshConsentSummary()
+      return false
+    }
+  }
+
+  /// Removes a single approved app from the active session, invalidating in-flight uploads
+  /// and preserving the remaining approvals.
+  @discardableResult
+  func revokeSessionApp(_ app: VisualApprovedApp, sessionID: UUID? = nil) -> Bool {
+    let removed = revokeApprovedSessionApp(
+      appName: app.appName,
+      bundleID: app.bundleID,
+      sessionID: sessionID ?? activeSessionID
+    )
+    if removed {
+      consentGeneration &+= 1
+      lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
+      refreshConsentSummary()
+      refreshStatus()
+    }
+    return removed
+  }
+
   // MARK: Consent Management
 
   var canGrantOnceForPendingFrame: Bool {
@@ -277,10 +455,20 @@ import OpenfallCore
     }
     consentStore.grantOnce(frame: frame, selection: selection, taskID: taskID)
     if let taskID { declinedTaskIDs.remove(taskID) }
+    if let requestID = pendingConsentRequestID {
+      _ = visualConsentPromptTracker.resolve(requestID: requestID, approved: true)
+    }
+    lastError = nil
+    lastAuthorizedConsentGeneration = nil
+    lastAuthorizedStateGeneration = nil
+    lastAuthorizedCapturedAt = nil
+    lastAuthorizedConsumedOnce = false
+    lastAuthorizedOnceFrameID = nil
     pendingConsentReason = nil
     pendingConsentRequestID = nil
     showsConsentSheet = false
     refreshConsentSummary()
+    refreshStatus()
     return true
   }
 
@@ -308,10 +496,20 @@ import OpenfallCore
     let scopeKey = pendingPreviewFrame?.targetScopeKey ?? activeTarget?.scopeKey ?? policy.target.scopeKey
     consentStore.grantForTask(taskID: taskID, selection: selection, targetScopeKey: scopeKey)
     declinedTaskIDs.remove(taskID)
+    if let requestID = pendingConsentRequestID {
+      _ = visualConsentPromptTracker.resolve(requestID: requestID, approved: true)
+    }
+    lastError = nil
+    lastAuthorizedConsentGeneration = nil
+    lastAuthorizedStateGeneration = nil
+    lastAuthorizedCapturedAt = nil
+    lastAuthorizedConsumedOnce = false
+    lastAuthorizedOnceFrameID = nil
     pendingConsentReason = nil
     pendingConsentRequestID = nil
     showsConsentSheet = false
     refreshConsentSummary()
+    refreshStatus()
     return true
   }
 
@@ -325,63 +523,108 @@ import OpenfallCore
       return
     }
     consentStore.grantForProvider(selection: selection)
+    lastError = nil
     let reqID = pendingConsentRequestID
     let pendingSelection = pendingConsentSelection
-    if let reqID, let pendingSelection {
-      if pendingSelection.account == selection.account && pendingSelection.modelID == selection.modelID {
-        if let taskID = activeTaskID { declinedTaskIDs.remove(taskID) }
-        pendingConsentReason = nil
-        pendingConsentRequestID = nil
-        showsConsentSheet = false
+    if let reqID {
+      guard let pendingSelection,
+        pendingSelection.account == selection.account,
+        pendingSelection.provider == selection.provider,
+        pendingSelection.modelID == selection.modelID
+      else {
         refreshConsentSummary()
-        onConsentResolved?(reqID, true)
         return
       }
+      if let taskID = activeTaskID { declinedTaskIDs.remove(taskID) }
+      pendingConsentReason = nil
+      pendingConsentRequestID = nil
+      showsConsentSheet = false
+      _ = visualConsentPromptTracker.resolve(requestID: reqID, approved: true)
+      lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
       refreshConsentSummary()
+      refreshStatus()
+      onConsentResolved?(reqID, true)
       return
     }
     if let taskID = activeTaskID { declinedTaskIDs.remove(taskID) }
     pendingConsentReason = nil
     pendingConsentRequestID = nil
     showsConsentSheet = false
+    lastAuthorizedConsentGeneration = nil
+    lastAuthorizedStateGeneration = nil
+    lastAuthorizedCapturedAt = nil
+    lastAuthorizedConsumedOnce = false
+    lastAuthorizedOnceFrameID = nil
     refreshConsentSummary()
+    refreshStatus()
   }
 
   func dismissPendingPreview() {
+    if let requestID = pendingConsentRequestID ?? visualConsentPromptTracker.pendingRequestID {
+      _ = visualConsentPromptTracker.resolve(requestID: requestID, approved: false)
+    }
     clearPendingConsent(notifyDismissed: true)
   }
 
   func revokeAllConsent() {
     consentGeneration &+= 1
     stateGeneration &+= 1
+    visualConsentPromptTracker.resetAll()
     lastAuthorizedConsentGeneration = nil
     lastAuthorizedStateGeneration = nil
     lastAuthorizedCapturedAt = nil
+    lastAuthorizedConsumedOnce = false
+    lastAuthorizedOnceFrameID = nil
     consentStore.revokeAll()
+    // Defensive cleanliness after full revocation (no-op once the active record is cleared).
+    consentStore.revokeNonProviderConsent()
     clearPendingConsent(notifyDismissed: true)
     refreshConsentSummary()
+    refreshStatus()
   }
 
   func revokeConsent(for account: ProviderAccountRef) {
-    consentGeneration &+= 1
+    let prior = consentStore.current()
+    let affectedConsent = prior?.account == account
+    let affectedPending = pendingConsentSelection?.account == account
     consentStore.revokeAccount(account)
-    if pendingConsentSelection?.account == account {
+    if affectedConsent || affectedPending || lastAuthorizedConsumedOnce {
+      visualConsentPromptTracker.resetAll()
+      consentGeneration &+= 1
       lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
       lastAuthorizedCapturedAt = nil
-      clearPendingConsent(notifyDismissed: true)
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
+      if affectedPending || affectedConsent {
+        clearPendingConsent(notifyDismissed: true)
+      }
     }
     refreshConsentSummary()
+    refreshStatus()
   }
 
   func visualConsentDeclined(taskID: UUID) {
     declinedTaskIDs.insert(taskID)
+    if let requestID = pendingConsentRequestID ?? visualConsentPromptTracker.pendingRequestID {
+      _ = visualConsentPromptTracker.resolve(requestID: requestID, approved: false)
+    }
     consentGeneration &+= 1
     lastAuthorizedConsentGeneration = nil
+    lastAuthorizedStateGeneration = nil
+    lastAuthorizedCapturedAt = nil
+    lastAuthorizedConsumedOnce = false
+    lastAuthorizedOnceFrameID = nil
     if pendingConsentTaskID == taskID || activeTaskID == taskID {
       clearPendingConsent(notifyDismissed: false)
     }
     consentStore.revokeTask(taskID)
     refreshConsentSummary()
+    refreshStatus()
   }
 
   private func clearPendingConsent(notifyDismissed: Bool) {
@@ -393,6 +636,9 @@ import OpenfallCore
     pendingConsentRequestID = nil
     pendingPreviewGeneration = nil
     showsConsentSheet = false
+    if let reqID, visualConsentPromptTracker.pendingRequestID == reqID {
+      _ = visualConsentPromptTracker.cancelPending()
+    }
     if notifyDismissed, let reqID {
       onConsentDismissed?(reqID)
     }
@@ -425,6 +671,46 @@ import OpenfallCore
     consentSummary = consentStore.current()?.summary ?? "Remote visual upload off"
   }
 
+  /// Defensively expires all consent bound to a stale provider/account/model selection.
+  @discardableResult
+  private func expireConsentIfSelectionChanged(selection: ModelSelection?) -> Bool {
+    var expired = handleProviderSelectionChange(to: selection ?? currentSelection())
+    if let selection, let current = currentSelection(),
+      current.account != selection.account || current.provider != selection.provider
+        || current.modelID != selection.modelID
+    {
+      expired = handleProviderSelectionChange(to: current) || expired
+    }
+    if expired {
+      consentGeneration &+= 1
+      lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
+      visualConsentPromptTracker.resetAll()
+      refreshConsentSummary()
+    }
+    return expired
+  }
+
+  /// Defensively expires stale policy-bound consent before planning or upload.
+  @discardableResult
+  private func expireConsentIfPolicyChanged(_ currentPolicy: CapturePolicy) -> Bool {
+    let expired = handleCapturePolicyChange(to: currentPolicy)
+    if expired {
+      consentGeneration &+= 1
+      lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
+      visualConsentPromptTracker.resetAll()
+      refreshConsentSummary()
+    }
+    return expired
+  }
+
   // MARK: Task Lifecycle & Capture
 
   func beginTask(
@@ -432,13 +718,22 @@ import OpenfallCore
     targetAppName: String?,
     allowedApps: Set<String>
   ) {
+    let previousTaskID = activeTaskID
+    if let previousTaskID {
+      visualConsentPromptTracker.resetForTaskEnd(previousTaskID)
+    } else {
+      _ = visualConsentPromptTracker.cancelPending()
+    }
     stateGeneration &+= 1
     consentGeneration &+= 1
     lastAuthorizedConsentGeneration = nil
     lastAuthorizedStateGeneration = nil
     lastAuthorizedCapturedAt = nil
+    lastAuthorizedConsumedOnce = false
+    lastAuthorizedOnceFrameID = nil
     resetLiveStreamState()
-    consentStore.revokeNonProviderConsent()
+    // Task boundaries clear only `.once`/`.task`; active `.session` and `.provider` approvals survive.
+    consentStore.revokeTaskScopedConsent()
     clearPendingConsent(notifyDismissed: true)
     scheduleLiveSessionStop(reason: "Replaced by a new task.", abortedForSensitivity: false)
 
@@ -697,6 +992,8 @@ import OpenfallCore
                 self.stateGeneration &+= 1
                 self.lastAuthorizedStateGeneration = nil
                 self.lastAuthorizedCapturedAt = nil
+                self.lastAuthorizedConsumedOnce = false
+                self.lastAuthorizedOnceFrameID = nil
                 self.clearPendingConsent(notifyDismissed: true)
                 self.liveSession = nil
                 self.liveSessionID = nil
@@ -892,6 +1189,7 @@ import OpenfallCore
           onStatusMessage?(message)
           return
         }
+        clearPendingConsent(notifyDismissed: pendingConsentRequestID != nil)
         pendingPreviewFrame = sampled
         pendingConsentTaskID = taskID
         pendingConsentSelection = currentSelection()
@@ -932,6 +1230,7 @@ import OpenfallCore
           refreshStatus()
           return
         }
+        clearPendingConsent(notifyDismissed: pendingConsentRequestID != nil)
         pendingPreviewFrame = result.frame
         pendingConsentTaskID = taskID
         pendingConsentSelection = selectionSnapshot
@@ -957,15 +1256,23 @@ import OpenfallCore
     lastAuthorizedConsentGeneration = nil
     lastAuthorizedStateGeneration = nil
     lastAuthorizedCapturedAt = nil
+    lastAuthorizedConsumedOnce = false
+    lastAuthorizedOnceFrameID = nil
     resetLiveStreamState()
     let finishedTaskID = activeTaskID
+    if let finishedTaskID {
+      visualConsentPromptTracker.resetForTaskEnd(finishedTaskID)
+    } else {
+      _ = visualConsentPromptTracker.cancelPending()
+    }
     activeTaskID = nil
     activeTarget = nil
     activeAllowedApps = []
     declinedTaskIDs = []
     clearPendingConsent(notifyDismissed: true)
     if let finishedTaskID { consentStore.revokeTask(finishedTaskID) }
-    consentStore.revokeNonProviderConsent()
+    // Preserve active `.session` and `.provider` approvals across task stop; full revoke is explicit.
+    consentStore.revokeTaskScopedConsent()
     refreshConsentSummary()
     status = .stopping
     onStatusMessage?("Stopping capture…")
@@ -995,6 +1302,7 @@ import OpenfallCore
   func stopCapture(taskID: UUID? = nil, reason: String) async {
     if let taskID {
       consentStore.revokeTask(taskID)
+      visualConsentPromptTracker.resetForTaskEnd(taskID)
       declinedTaskIDs.remove(taskID)
       if let activeTaskID, activeTaskID != taskID {
         refreshConsentSummary()
@@ -1011,15 +1319,25 @@ import OpenfallCore
     lastAuthorizedConsentGeneration = nil
     lastAuthorizedStateGeneration = nil
     lastAuthorizedCapturedAt = nil
+    lastAuthorizedConsumedOnce = false
+    lastAuthorizedOnceFrameID = nil
     resetLiveStreamState()
     let finishedTaskID = activeTaskID
     activeTaskID = nil
     activeTarget = nil
     activeAllowedApps = []
     declinedTaskIDs = []
+    if let finishedTaskID {
+      visualConsentPromptTracker.resetForTaskEnd(finishedTaskID)
+    } else if let taskID {
+      visualConsentPromptTracker.resetForTaskEnd(taskID)
+    } else {
+      _ = visualConsentPromptTracker.cancelPending()
+    }
     clearPendingConsent(notifyDismissed: true)
     if let finishedTaskID { consentStore.revokeTask(finishedTaskID) }
-    consentStore.revokeNonProviderConsent()
+    // Task end never clears active `.session` or explicit `.provider` approvals.
+    consentStore.revokeTaskScopedConsent()
     refreshConsentSummary()
     await stopLiveSession(reason: reason, abortedForSensitivity: false)
     replays = replayStore.list()
@@ -1075,6 +1393,17 @@ import OpenfallCore
     guard activeTaskID == taskID, !Task.isCancelled else {
       return .noteOnly("Task is no longer active; skipping visual capture.")
     }
+    let policySnapshot = policy
+    let selectionIsStale: Bool = {
+      guard let selection, let current = currentSelection() else { return false }
+      return current.account != selection.account || current.provider != selection.provider
+        || current.modelID != selection.modelID
+    }()
+    _ = expireConsentIfSelectionChanged(selection: selection)
+    _ = expireConsentIfPolicyChanged(policySnapshot)
+    if selectionIsStale {
+      return .noteOnly("AI provider, account, or model changed; visual consent expired and capture skipped.")
+    }
     checkPermission()
     activeAllowedApps = allowedApps
 
@@ -1083,7 +1412,6 @@ import OpenfallCore
     var isSensitive = ScreenCaptureService.isSecureInputActive() || hasSecureField
     let initialBundleID = running.bundleID
     let initialPID = running.pid
-    let policySnapshot = policy
     var resolvedBundleID = initialBundleID
     var resolvedPID = initialPID
     var resolvedWindowID: UInt32?
@@ -1148,8 +1476,11 @@ import OpenfallCore
           consentGeneration &+= 1
           lastAuthorizedConsentGeneration = nil
           lastAuthorizedStateGeneration = nil
+          lastAuthorizedCapturedAt = nil
+          lastAuthorizedConsumedOnce = false
+          lastAuthorizedOnceFrameID = nil
           clearPendingConsent(notifyDismissed: true)
-          consentStore.revokeNonProviderConsent()
+          consentStore.revokeTaskScopedConsent()
           await stopLiveSession(reason: "Front task window is no longer available.", abortedForSensitivity: false)
           activeTarget = nil
           refreshConsentSummary()
@@ -1223,6 +1554,8 @@ import OpenfallCore
       stateGeneration &+= 1
       lastAuthorizedStateGeneration = nil
       lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
       lastLiveStreamFailureAt = nil
       clearPendingConsent(notifyDismissed: true)
       await stopLiveSession(reason: "Sensitive or excluded target became active.", abortedForSensitivity: true)
@@ -1246,8 +1579,10 @@ import OpenfallCore
       lastAuthorizedConsentGeneration = nil
       lastAuthorizedStateGeneration = nil
       lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
       clearPendingConsent(notifyDismissed: true)
-      consentStore.revokeNonProviderConsent()
+      consentStore.revokeTaskScopedConsent()
       await stopLiveSession(reason: "Active app is not authorized for this task.", abortedForSensitivity: false)
       activeTarget = nil
       resetLiveStreamState()
@@ -1262,9 +1597,12 @@ import OpenfallCore
       lastAuthorizedConsentGeneration = nil
       lastAuthorizedStateGeneration = nil
       lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
       resetLiveStreamState()
       clearPendingConsent(notifyDismissed: true)
-      consentStore.revokeNonProviderConsent()
+      // Switching among approved front-window apps keeps `.session`/`.provider`; only task/once expire.
+      consentStore.revokeTaskScopedConsent()
       await stopLiveSession(reason: "Capture target changed.", abortedForSensitivity: false)
       if policySnapshot.target == .frontTaskWindow {
         activeTarget = currentTarget
@@ -1275,6 +1613,8 @@ import OpenfallCore
       stateGeneration &+= 1
       lastAuthorizedStateGeneration = nil
       lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
       clearPendingConsent(notifyDismissed: true)
       #if canImport(ScreenCaptureKit)
         if let session = liveSession {
@@ -1331,12 +1671,26 @@ import OpenfallCore
       #endif
     }
 
+    _ = expireConsentIfSelectionChanged(selection: selection)
+    _ = expireConsentIfPolicyChanged(policySnapshot)
     let planningScopeKey = currentTarget.scopeKey ?? policySnapshot.target.scopeKey
     let hasVision = selection.map { $0.model.isVerified && $0.model.capabilities.supportsImageInput } ?? false
-    let hasConsent = consentStore.matchesForPlanning(
+    let expectedSource: CaptureFrameSource? = {
+      switch policySnapshot.mode {
+      case .live: .liveSample
+      case .screenshot: .still
+      case .adaptive, .accessibility: nil
+      }
+    }()
+    let hasConsent = consentStore.matchesForSessionPlanning(
       selection: selection,
       taskID: taskID,
+      sessionID: activeSessionID,
+      policy: policySnapshot,
+      appName: currentTarget.appName,
+      bundleID: currentTarget.bundleID,
       targetScopeKey: planningScopeKey,
+      source: expectedSource,
       pendingFrame: pendingPreviewFrame
     )
     let axInsufficient = VisualAdaptationPolicy.isAXInsufficient(screen)
@@ -1359,6 +1713,8 @@ import OpenfallCore
       stateGeneration &+= 1
       lastAuthorizedStateGeneration = nil
       lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
       clearPendingConsent(notifyDismissed: true)
       await stopLiveSession(reason: reason, abortedForSensitivity: true)
       liveStreamState = .pausedSensitive(reason: reason)
@@ -1389,7 +1745,10 @@ import OpenfallCore
           else {
             return .noteOnly("Capture cancelled or target changed; discarded preview.")
           }
+          _ = expireConsentIfSelectionChanged(selection: selection)
+          _ = expireConsentIfPolicyChanged(policySnapshot)
           if !hasVision {
+            clearPendingConsent(notifyDismissed: pendingConsentRequestID != nil)
             pendingPreviewFrame = frame
             pendingConsentTaskID = taskID
             pendingConsentSelection = selection
@@ -1398,19 +1757,46 @@ import OpenfallCore
             pendingConsentReason = reason
             return .noteOnly(reason)
           }
-          let requestID = UUID()
-          pendingPreviewFrame = frame
-          pendingConsentTaskID = taskID
-          pendingConsentSelection = selection
-          pendingConsentRequestID = requestID
-          pendingPreviewGeneration = gen
-          pendingConsentReason = reason
-          showsConsentSheet = true
-          onConsentSheetRequested?()
-          return .requestConsent(
-            id: requestID,
-            prompt: "Captured a local preview of \(frame.targetAppName). Approve sending this frame in Windwake, or decline to continue with Accessibility only."
+          let decision = visualConsentPromptTracker.evaluate(
+            selection: selection,
+            policy: policySnapshot,
+            consentStore: consentStore,
+            sessionID: activeSessionID,
+            taskID: taskID,
+            appName: frame.targetAppName,
+            bundleID: frame.targetBundleID,
+            windowID: frame.targetWindowID,
+            frameScopeKey: frame.targetScopeKey,
+            source: frame.source,
+            isSensitiveContext: frame.isSensitiveContext || ScreenCaptureService.isSecureInputActive(),
+            targetApproved: frame.targetApproved,
+            allowedTargetApps: allowedApps,
+            candidateSessionApps: candidateSessionApps(
+              fallbackAppName: frame.targetAppName, allowedApps: allowedApps),
+            pendingFrame: frame,
+            isExplicitUserAction: false
           )
+          switch decision {
+          case .alreadyAuthorized:
+            // Never attach from the local-only branch; the next planning turn uses the gate.
+            return .noteOnly(reason)
+          case .alreadyPending:
+            return .noteOnly("Visual consent review is already pending; nothing was sent.")
+          case .promptRequired(let requestID, let prompt, _, _):
+            pendingPreviewFrame = frame
+            pendingConsentTaskID = taskID
+            pendingConsentSelection = selection
+            pendingConsentRequestID = requestID
+            pendingPreviewGeneration = gen
+            pendingConsentReason = prompt
+            showsConsentSheet = true
+            onConsentSheetRequested?()
+            return .requestConsent(id: requestID, prompt: prompt)
+          case .declined(let declinedReason):
+            return .noteOnly(declinedReason)
+          case .blocked(let denial):
+            return .noteOnly(denial.localizedDescription)
+          }
         }
       #endif
       return .noteOnly(reason)
@@ -1430,13 +1816,25 @@ import OpenfallCore
       }()
       let approvedPendingFrame: CapturedFrame? = {
         guard let pending = pendingPreviewFrame,
-          pendingPreviewGeneration == gen,
+          pendingPreviewGeneration == gen
+        else { return nil }
+        let matchesSessionPending = consentStore.matchesSession(
+          sessionID: activeSessionID,
+          selection: selection,
+          policy: policySnapshot,
+          appName: pending.targetAppName,
+          bundleID: pending.targetBundleID,
+          targetScopeKey: pending.targetScopeKey,
+          source: pending.source
+        )
+        guard
           consentStore.matchesOnce(frame: pending, selection: selection, taskID: taskID)
             || consentStore.matchesTaskOrProvider(
               selection: selection,
               taskID: taskID,
               targetScopeKey: pending.targetScopeKey
-            ),
+            )
+            || matchesSessionPending,
           LiveObservationRouter.isFrameEligible(
             pending,
             expectedSource: expectedSource,
@@ -1484,13 +1882,20 @@ import OpenfallCore
       guard let frame else {
         return .noteOnly(fallbackReason ?? "No new visual frame was available; continuing with Accessibility only.")
       }
+      _ = expireConsentIfSelectionChanged(selection: selection)
+      _ = expireConsentIfPolicyChanged(policySnapshot)
+      let hadOnce: Bool = {
+        if case .once = consentStore.current()?.scope { return true }
+        return false
+      }()
       let verdict = VisualUploadGate.authorize(
         frame: frame,
         policy: policySnapshot,
         selection: selection,
         consentStore: consentStore,
         activeTaskID: taskID,
-        allowedTargetApps: allowedApps
+        allowedTargetApps: allowedApps,
+        activeSessionID: activeSessionID
       )
       refreshConsentSummary()
       switch verdict {
@@ -1499,22 +1904,51 @@ import OpenfallCore
         lastAuthorizedConsentGeneration = consentGeneration
         lastAuthorizedStateGeneration = stateGeneration
         lastAuthorizedCapturedAt = frame.capturedAt
+        lastAuthorizedConsumedOnce = hadOnce
+        lastAuthorizedOnceFrameID = hadOnce ? frame.id : nil
         return .attached(authorized, note: reason)
       case .failure(let denial):
-        if case .consentRequired(let message) = denial {
-          let requestID = UUID()
-          pendingPreviewFrame = frame
-          pendingConsentTaskID = taskID
-          pendingConsentSelection = selection
-          pendingConsentRequestID = requestID
-          pendingPreviewGeneration = gen
-          pendingConsentReason = message
-          showsConsentSheet = true
-          onConsentSheetRequested?()
-          return .requestConsent(
-            id: requestID,
-            prompt: "\(message) Approve in Windwake or decline to continue with Accessibility only."
+        if case .consentRequired = denial {
+          let decision = visualConsentPromptTracker.evaluate(
+            selection: selection,
+            policy: policySnapshot,
+            consentStore: consentStore,
+            sessionID: activeSessionID,
+            taskID: taskID,
+            appName: frame.targetAppName,
+            bundleID: frame.targetBundleID,
+            windowID: frame.targetWindowID,
+            frameScopeKey: frame.targetScopeKey,
+            source: frame.source,
+            isSensitiveContext: frame.isSensitiveContext || ScreenCaptureService.isSecureInputActive(),
+            targetApproved: frame.targetApproved,
+            allowedTargetApps: allowedApps,
+            candidateSessionApps: candidateSessionApps(
+              fallbackAppName: frame.targetAppName, allowedApps: allowedApps),
+            pendingFrame: frame,
+            isExplicitUserAction: false
           )
+          switch decision {
+          case .alreadyAuthorized:
+            // Consent changed after gate rejection; never send without a fresh gate check.
+            return .noteOnly("Visual consent changed; capture again before upload.")
+          case .alreadyPending:
+            return .noteOnly("Visual consent review is already pending; nothing was sent.")
+          case .promptRequired(let requestID, let prompt, _, _):
+            pendingPreviewFrame = frame
+            pendingConsentTaskID = taskID
+            pendingConsentSelection = selection
+            pendingConsentRequestID = requestID
+            pendingPreviewGeneration = gen
+            pendingConsentReason = prompt
+            showsConsentSheet = true
+            onConsentSheetRequested?()
+            return .requestConsent(id: requestID, prompt: prompt)
+          case .declined(let declinedReason):
+            return .noteOnly(declinedReason)
+          case .blocked(let blockedDenial):
+            return .noteOnly(blockedDenial.localizedDescription)
+          }
         }
         return .noteOnly(denial.localizedDescription)
       }
@@ -1541,26 +1975,59 @@ import OpenfallCore
       lastAuthorizedStateGeneration == stateGeneration
     else { return false }
 
-    if policy.mode == .live && frame.source != .liveSample {
+    // Re-verify current selection/policy and fail closed on any drift or direct store mutation.
+    if let current = currentSelection(),
+      current.account != selection.account || current.provider != selection.provider
+        || current.modelID != selection.modelID
+    {
+      visualConsentPromptTracker.resetAll()
+      consentGeneration &+= 1
+      lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
       return false
     }
-    if policy.mode == .screenshot && frame.source != .still {
+    if expireConsentIfSelectionChanged(selection: selection) { return false }
+    if expireConsentIfPolicyChanged(policy) { return false }
+
+    switch policy.mode {
+    case .live:
+      guard frame.source == .liveSample else { return false }
+    case .screenshot:
+      guard frame.source == .still else { return false }
+    case .adaptive:
+      guard frame.source == .still || frame.source == .liveSample else { return false }
+    case .accessibility:
       return false
     }
-    if let capturedAt = lastAuthorizedCapturedAt {
-      let now = Date()
-      guard capturedAt <= now.addingTimeInterval(5),
-        now.timeIntervalSince(capturedAt) <= policy.maxFrameAgeSeconds
-      else { return false }
+
+    let now = Date()
+    guard frame.authorizedAt <= now.addingTimeInterval(5),
+      now.timeIntervalSince(frame.authorizedAt) <= policy.maxFrameAgeSeconds
+    else { return false }
+    guard let capturedAt = lastAuthorizedCapturedAt,
+      capturedAt <= now.addingTimeInterval(5),
+      now.timeIntervalSince(capturedAt) <= policy.maxFrameAgeSeconds
+    else { return false }
+
+    switch policy.target {
+    case .frontTaskWindow:
+      guard !frame.targetScopeKey.hasPrefix("display:") else { return false }
+    case .window, .application, .display:
+      guard frame.targetScopeKey == policy.target.scopeKey else { return false }
     }
 
     if policy.target == .frontTaskWindow {
       guard CaptureTargetTracker.isAppAllowed(screen.app, allowedApps: allowedApps) else {
         return false
       }
+      let frameApp = frame.targetAppName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let screenApp = screen.app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard frameApp == screenApp else { return false }
       if let target = activeTarget,
-        target.appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-          != screen.app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        target.appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != screenApp
       {
         return false
       }
@@ -1576,17 +2043,37 @@ import OpenfallCore
       return false
     }
 
-    // If task/provider consent is still stored, verify it still matches; for `.once` consent
-    // the token was atomically consumed by `VisualUploadGate.authorize`, and `consentGeneration`
-    // would have bumped if anything was revoked afterwards.
-    if let currentConsent = consentStore.current(), currentConsent.isActive {
-      if !consentStore.matchesTaskOrProvider(
-        selection: selection,
-        taskID: taskID,
-        targetScopeKey: frame.targetScopeKey
-      ) {
+    let current = consentStore.current()
+    if let current, current.isActive {
+      switch current.scope {
+      case .session:
+        guard consentStore.matchesSession(
+          sessionID: activeSessionID,
+          selection: selection,
+          policy: policy,
+          appName: frame.targetAppName,
+          bundleID: running.bundleID,
+          targetScopeKey: frame.targetScopeKey,
+          source: frame.source
+        ) else { return false }
+      case .task, .provider:
+        guard consentStore.matchesTaskOrProvider(
+          selection: selection,
+          taskID: taskID,
+          targetScopeKey: frame.targetScopeKey
+        ) else { return false }
+      case .once:
+        // A fresh active `.once` record here is never the one just consumed by authorize().
+        return false
+      case .none:
         return false
       }
+    } else {
+      // The only valid nil-consent window is the atomic one-shot consumed by this authorize().
+      guard lastAuthorizedConsumedOnce,
+        lastAuthorizedOnceFrameID == frame.frameID,
+        consentStore.lastExpirationReason() == .onceConsumed
+      else { return false }
     }
     return true
   }
